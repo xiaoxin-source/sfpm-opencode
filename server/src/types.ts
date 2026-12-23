@@ -1,0 +1,287 @@
+export const COSMIC_TEMPLATE_14_HEADERS = [
+  '修订标识',
+  '子系统',
+  '一级模块',
+  '二级模块',
+  '三级模块',
+  '功能用户',
+  '功能用户需求',
+  '触发条件',
+  '功能过程',
+  '子过程描述',
+  '数据移动类型',
+  '数据组',
+  '数据属性',
+  'COSMIC功能点数',
+] as const;
+
+export const COSMIC_CORE_13_HEADERS = [
+  '子系统',
+  '一级模块',
+  '二级模块',
+  '三级模块',
+  '功能用户',
+  '功能用户需求',
+  '触发条件',
+  '功能过程',
+  '子过程描述',
+  '数据移动类型',
+  '数据组',
+  '数据属性',
+  'COSMIC功能点数',
+] as const;
+
+export const COSMIC_DEFAULT_INPUT_6_HEADERS = [
+  '子系统',
+  '一级模块',
+  '二级模块',
+  '三级模块',
+  '功能用户',
+  '功能用户需求',
+] as const;
+
+export const COSMIC_GENERATED_7_HEADERS = [
+  '触发条件',
+  '功能过程',
+  '子过程描述',
+  '数据移动类型',
+  '数据组',
+  '数据属性',
+  'COSMIC功能点数',
+] as const;
+
+export type CosmicMoveType = 'E' | 'R' | 'W' | 'X';
+
+export interface ModelProfile {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  modelId: string;
+  isDefault?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TokenUsageSummary {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens?: number;
+  requestCount: number;
+  estimated?: boolean;
+}
+
+export type AttachmentKind = 'excel' | 'docx-template';
+
+export interface UploadedAttachment {
+  id: string;
+  originalName: string;
+  storedName: string;
+  relativePath: string;
+  sizeBytes: number;
+  uploadedAt: string;
+  fileKind?: AttachmentKind;
+}
+
+export interface CosmicStats {
+  inputRowCount: number;
+  outputRowCount: number;
+  functionalProcessCount: number;
+  totalCfp: number;
+  moveCounts: Record<CosmicMoveType, number>;
+  validationPassed: boolean;
+  errorCount: number;
+  warningCount: number;
+}
+
+export type RequirementDocMode = 'doc1' | 'doc2';
+
+export interface RequirementDocStats {
+  docMode: RequirementDocMode;
+  totalSections: number;
+  generatedSections: number;
+  embeddedDiagramCount: number;
+  totalWords: number;
+  templateUsed: string;
+  sourceExcelName: string;
+  validationPassed: boolean;
+}
+
+export type DiagramKind = 'ARCHITECTURE' | 'USE_CASE' | 'SEQUENCE';
+export type DiagramSyntax = 'html' | 'architecture-json' | 'plantuml' | 'plantuml-sequence';
+
+export interface DiagramRevisionEntry {
+  revisionNo: number;
+  feedback?: string;
+  diagramSyntax: DiagramSyntax;
+  diagramCode: string;
+  createdAt: string;
+}
+
+export interface DiagramItemRecord {
+  diagramId: string;
+  kind: DiagramKind;
+  sortOrder: number;
+  title: string;
+  titlePath: string[];
+  diagramSyntax: DiagramSyntax;
+  diagramCode: string;
+  revisionNo: number;
+  lastFeedback?: string;
+  revisions: DiagramRevisionEntry[];
+  updatedAt: string;
+}
+
+export interface DiagramBundleStats {
+  totalDiagrams: number;
+  architectureCount: number;
+  useCaseCount: number;
+  sequenceCount: number;
+  sourceExcelName: string;
+  items: Array<{
+    diagramId: string;
+    kind: DiagramKind;
+    title: string;
+    titlePath: string[];
+    diagramSyntax: DiagramSyntax;
+    diagramCode: string;
+    revisionNo: number;
+  }>;
+}
+
+export type ArtifactType = 'cosmic-excel' | 'requirement-docx' | 'diagram-bundle';
+
+export interface ArtifactSourceLineage {
+  sourceExcelPath?: string;
+  sourceCosmicArtifactId?: string;
+  sourceCosmicVersion?: number;
+  templateDocxPath?: string;
+}
+
+export interface GeneratedArtifact {
+  id: string;
+  artifactType?: ArtifactType;
+  fileName: string;
+  relativePath: string;
+  version: number;
+  createdAt: string;
+  note?: string;
+  lineage?: ArtifactSourceLineage;
+  /** COSMIC Excel 专属统计 */
+  stats?: CosmicStats;
+  /** 需求规格说明书 Word 专属统计 */
+  docStats?: RequirementDocStats;
+  /** 架构图与 UML 图表集专属统计与源码 */
+  diagramStats?: DiagramBundleStats;
+}
+
+export interface InteractiveOptionItem {
+  label: string;
+  description?: string;
+  /** 点击该选项后直接发送给智能体的确认文本（当 action 为 send-reply 或未设时） */
+  replyText?: string;
+  /** 可选特殊前端动作：直接唤起上传 Excel 或上传 Word 模板对话框 */
+  action?: 'send-reply' | 'upload-excel' | 'upload-docx' | 'attach-sample-docx';
+  primary?: boolean;
+}
+
+export interface InteractiveOptionCard {
+  id: string;
+  title: string;
+  description?: string;
+  options: InteractiveOptionItem[];
+}
+
+export interface TraceEventItem {
+  id: string;
+  kind: 'tool' | 'subagent' | 'reasoning' | 'status';
+  title: string;
+  agent?: string;
+  toolName?: string;
+  status: 'running' | 'completed' | 'error';
+  inputPreview?: string;
+  outputPreview?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: string;
+  modelProfileId?: string;
+  modelDisplayName?: string;
+  attachments?: UploadedAttachment[];
+  traces?: TraceEventItem[];
+  artifacts?: GeneratedArtifact[];
+  optionCard?: InteractiveOptionCard;
+  tokenUsage?: TokenUsageSummary;
+  status?: 'streaming' | 'completed' | 'error' | 'aborted';
+  error?: string;
+}
+
+export interface ConversationRecord {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  opencodeSessionId?: string;
+  selectedModelId?: string;
+  uploads: UploadedAttachment[];
+  artifacts: GeneratedArtifact[];
+  messages: ChatMessageRecord[];
+  totalTokenUsage: TokenUsageSummary;
+}
+
+export interface CosmicSourceRow {
+  sequenceNumber: number;
+  excelRowNumber: number;
+  data: Record<string, string>;
+  lockedFields: string[];
+}
+
+export interface CosmicResultRow {
+  rowIndex: number;
+  sequenceNumber: number;
+  sort: number;
+  data: Record<string, string>;
+}
+
+export interface CosmicBlueprint {
+  domainSummary: string;
+  functionalUsers: string[];
+  standardDataGroups: Array<{
+    name: string;
+    description: string;
+    sampleAttributes: string;
+    synonymsToAvoid?: string[];
+  }>;
+  granularityRules: string[];
+  createdAt: string;
+}
+
+export interface RequirementBlueprint {
+  systemPositioning: string;
+  standardActors: string[];
+  domainTerminology: Array<{ term: string; definition: string }>;
+  writingTone: string;
+  createdAt: string;
+}
+
+export interface PlannedDocSection {
+  sectionId: string;
+  level: number;
+  numberLabel: string;
+  title: string;
+  titlePath: string[];
+  generateEnabled: boolean;
+  targetWordCount: number;
+  validationFields: string[];
+  content: string;
+  displayRows: Array<Record<string, string>>;
+  sourceRecords: Array<Record<string, string>>;
+}

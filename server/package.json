@@ -1,0 +1,25 @@
+{
+  "name": "sfpm-opencode-studio-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Standalone Chat-first OpenCode Agent Studio backend + sfpm-cosmic MCP Server (0 Java, 0 DB)",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "start": "node dist/src/main.js",
+    "mcp": "node dist/src/mcp-cosmic-server.js",
+    "test": "npm run build && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "docx": "^9.19.0",
+    "exceljs": "^4.4.0",
+    "xlsx": "^0.18.5",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3"
+  }
+}

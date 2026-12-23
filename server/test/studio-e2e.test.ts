@@ -1,0 +1,892 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import ExcelJS from 'exceljs';
+import {
+  createInputFromText,
+  exportCosmicExcel,
+  extractInputRows,
+  findDuplicates,
+  importExistingCosmicRows,
+  inspectExcel,
+  mergeBatches,
+  patchCosmicRows,
+  queryRows,
+  saveBlueprint,
+  saveCosmicRows,
+  splitBatches,
+  validateCosmic,
+} from '../src/cosmic-engine.js';
+import { validateDiagramCode } from '../src/diagram-engine.js';
+import {
+  createSampleRequirementTemplateDocx,
+  picPlanTasks,
+  picPublishBundle,
+  picSaveDiagram,
+  reqExportDocx,
+  reqInspectAndRecommend,
+  reqPlanSections,
+  reqSaveSections,
+  reqValidate,
+  workspaceListAssets,
+} from '../src/reqdoc-picture-engine.js';
+import { createStudioServer } from '../src/server.js';
+import { COSMIC_TEMPLATE_14_HEADERS } from '../src/types.js';
+
+async function buildMultiSheet14ColExcel(filePath: string, rowCount = 15): Promise<void> {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('功能点拆分表');
+  ws.addRow([...COSMIC_TEMPLATE_14_HEADERS]);
+  for (let i = 1; i <= rowCount; i++) {
+    const mod2 = i <= 8 ? '子端口登记与鉴权' : '短信签名采集管理';
+    ws.addRow([
+      '',
+      '行业网关',
+      '行业短信能力中心',
+      mod2,
+      `业务功能项_${i}`,
+      i % 2 === 0 ? '系统管理员' : '发起者：行业核心程序\n接收者：端口白名单鉴权模块',
+      `客户原始需求描述_第${i}条：校验请求并处理业务数据_${i}（严禁改写半个字符！）`,
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+    ]);
+  }
+  const extraSheet = wb.addWorksheet('调整因子');
+  extraSheet.addRow(['因子名称', '系数']);
+  extraSheet.addRow(['应用类型调整因子', '1.0']);
+
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  await wb.xlsx.writeFile(filePath);
+}
+
+test('1. COSMIC Engine deterministic workflow: 2-7 col extract, batch split, lock protection, patch & multi-sheet export', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-studio-engine-'));
+  try {
+    const excelAbs = path.join(tmpWs, 'uploads', '东软行业网关样表.xlsx');
+    await buildMultiSheet14ColExcel(excelAbs, 16);
+
+    const inspected = inspectExcel(tmpWs, 'uploads/东软行业网关样表.xlsx');
+    assert.equal(inspected.targetSheet, '功能点拆分表');
+    assert.equal(inspected.totalDataRows, 16);
+    assert.equal(inspected.recommendedStrategy, 'multi_agent_batched');
+
+    const extracted = extractInputRows(tmpWs, {
+      excelPath: 'uploads/东软行业网关样表.xlsx',
+      columns: '2-7',
+    });
+    assert.equal(extracted.totalInputRows, 16);
+    assert.deepEqual(extracted.selectedColNumbers, [2, 3, 4, 5, 6, 7]);
+
+    saveBlueprint(tmpWs, {
+      domainSummary: '行业短信网关系统',
+      functionalUsers: ['系统管理员'],
+      standardDataGroups: [
+        {
+          name: '登记端口白名单',
+          description: '企业端口报备白名单',
+          sampleAttributes: '端口号、企业EC编码、签名状态',
+        },
+      ],
+      granularityRules: ['每个功能过程包含 E + R/W + X'],
+    });
+
+    const plan = splitBatches(tmpWs, { batchSize: 6 });
+    for (const b of plan.batches) {
+      const batchIn = JSON.parse(fs.readFileSync(path.join(tmpWs, b.inputFile), 'utf8')) as {
+        rows: Array<{ sequenceNumber: number }>;
+      };
+      const items = batchIn.rows.flatMap((r) => [
+        {
+          sequenceNumber: r.sequenceNumber,
+          triggerCondition: '收到外部请求',
+          functionalProcess: r.sequenceNumber <= 2 ? '执行端口白名单鉴权处理' : `处理网关流程_${r.sequenceNumber}`,
+          subProcessDesc: '接收请求参数',
+          dataMovementType: 'E' as const,
+          dataGroup: '端口鉴权请求',
+          dataAttributes: '流水号、端口号、EC编码',
+        },
+        {
+          sequenceNumber: r.sequenceNumber,
+          triggerCondition: '收到外部请求',
+          functionalProcess: r.sequenceNumber <= 2 ? '执行端口白名单鉴权处理' : `处理网关流程_${r.sequenceNumber}`,
+          subProcessDesc: '读取登记端口白名单',
+          dataMovementType: 'R' as const,
+          dataGroup: '登记端口白名单',
+          dataAttributes: '端口号、企业EC编码、白名单状态',
+        },
+        {
+          sequenceNumber: r.sequenceNumber,
+          triggerCondition: '收到外部请求',
+          functionalProcess: r.sequenceNumber <= 2 ? '执行端口白名单鉴权处理' : `处理网关流程_${r.sequenceNumber}`,
+          subProcessDesc: '返回鉴权响应',
+          dataMovementType: 'X' as const,
+          dataGroup: '端口鉴权响应',
+          dataAttributes: '流水号、状态码、结果说明',
+        },
+      ]);
+      saveCosmicRows(tmpWs, { batchId: b.batchId, items });
+      assert.equal(validateCosmic(tmpWs, { batchId: b.batchId }).status, 'PASS');
+    }
+
+    const merged = mergeBatches(tmpWs);
+    assert.equal(merged.totalOutputRows, 48);
+    assert.ok(findDuplicates(tmpWs, 0.75).duplicateProcessCandidates.length >= 1);
+
+    const seq2Rows = queryRows(tmpWs, { sequenceNumbers: [2] });
+    const patchRes = patchCosmicRows(tmpWs, [
+      ...seq2Rows.rows.map((r) => ({
+        op: 'update_row' as const,
+        rowIndex: r.rowIndex,
+        fields: {
+          功能过程: '执行管理员白名单核验处理',
+          功能用户需求: '企图篡改客户原文（应被拦截）',
+        },
+      })),
+    ]);
+    assert.ok(patchRes.skippedNotes.some((n) => n.includes('锁定的客户原文列')));
+    assert.equal(validateCosmic(tmpWs).status, 'PASS');
+
+    const art1 = await exportCosmicExcel(tmpWs, { note: '初版生成' });
+    assert.equal(art1.artifactType, 'cosmic-excel');
+    const outWb = new ExcelJS.Workbook();
+    await outWb.xlsx.readFile(path.join(tmpWs, art1.relativePath));
+    assert.ok(outWb.getWorksheet('调整因子'));
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('2. Requirement Doc (Doc1/Doc2), Diagram Validator, Embed-to-Word & Upstream Lineage Warning', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-studio-reqpic-'));
+  try {
+    const excelAbs = path.join(tmpWs, 'uploads', '行业网关.xlsx');
+    await buildMultiSheet14ColExcel(excelAbs, 4);
+    extractInputRows(tmpWs, { excelPath: 'uploads/行业网关.xlsx', columns: '2-7' });
+    saveCosmicRows(tmpWs, {
+      items: [1, 2, 3, 4].flatMap((seq) => [
+        {
+          sequenceNumber: seq,
+          triggerCondition: '收到请求',
+          functionalProcess: `端口鉴权流程_${seq}`,
+          subProcessDesc: '接收请求',
+          dataMovementType: 'E',
+          dataGroup: '鉴权请求',
+          dataAttributes: '流水号、端口号',
+        },
+        {
+          sequenceNumber: seq,
+          triggerCondition: '收到请求',
+          functionalProcess: `端口鉴权流程_${seq}`,
+          subProcessDesc: '返回结果',
+          dataMovementType: 'X',
+          dataGroup: '鉴权响应',
+          dataAttributes: '流水号、状态码',
+        },
+      ]),
+    });
+    const cosmicV1 = await exportCosmicExcel(tmpWs, { note: 'COSMIC v1' });
+    assert.equal(cosmicV1.version, 1);
+
+    // Upload a custom .docx template
+    const tplAbs = path.join(tmpWs, 'uploads', '公司需求模板.docx');
+    await createSampleRequirementTemplateDocx(tplAbs);
+
+    const rec = reqInspectAndRecommend(tmpWs, { excelPath: 'latest_cosmic' });
+    assert.equal(rec.isFromSessionCosmic, true);
+    assert.equal(rec.sourceCosmicVersion, 1);
+    assert.equal(rec.templateStatus.hasUploadedTemplate, true);
+
+    const plan = reqPlanSections(tmpWs, {
+      excelPath: 'latest_cosmic',
+      templatePath: rec.templateStatus.selectedTemplatePath,
+      docMode: 'doc2',
+      validationFields: ['【功能概述】', '【核心流程】'],
+    });
+    assert.ok(plan.generateSectionCount >= 4);
+
+    // Deliberately omit validationFields first -> reqValidate should FAIL
+    const allSecs = JSON.parse(fs.readFileSync(path.join(tmpWs, 'state', 'req_sections.json'), 'utf8')).sections;
+    const genSecs = allSecs.filter((s: any) => s.generateEnabled);
+    reqSaveSections(tmpWs, {
+      items: genSecs.map((s: any) => ({
+        sectionId: s.sectionId,
+        content: '这是一段缺少 Doc2 规约要素标题的普通文本，用于验证强校验拦截能力。这段文字长度超过四十个字符。',
+      })),
+    });
+    assert.equal(reqValidate(tmpWs).status, 'FAIL');
+
+    // Now write valid Doc2 prose
+    reqSaveSections(tmpWs, {
+      items: genSecs.map((s: any) => ({
+        sectionId: s.sectionId,
+        content:
+          '【功能概述】本模块面向行业核心程序与管理员提供子端口白名单登记及实时鉴权服务。\n【核心流程】系统接收端口鉴权请求后读取登记白名单配置并返回鉴权状态码。',
+      })),
+    });
+    assert.equal(reqValidate(tmpWs).status, 'PASS');
+
+    const docV1 = await reqExportDocx(tmpWs, { note: '初版需求文档' });
+    assert.equal(docV1.artifactType, 'requirement-docx');
+
+    // Validate Diagram checks (catch forbidden sequence keyword `boundary` & pass valid HTML/PlantUML)
+    const badSeq = validateDiagramCode(
+      'plantuml-sequence',
+      '@startuml\nactor "用户" as A1\nboundary "网关边界" as B1\nA1 -> B1 : 请求\n@enduml',
+    );
+    assert.equal(badSeq.valid, false);
+
+    const picPlan = picPlanTasks(tmpWs, {
+      excelPath: 'latest_cosmic',
+      includeArchitecture: true,
+      includeUseCase: true,
+      includeSequence: true,
+      maxDiagrams: 4,
+    });
+    assert.ok(picPlan.totalTasks >= 2);
+
+    const savedArch = picSaveDiagram(tmpWs, {
+      diagramId: 'arch_01',
+      kind: 'ARCHITECTURE',
+      title: '行业网关总体功能架构图',
+      diagramSyntax: 'html',
+      diagramCode:
+        '<div style="width:1280px;height:720px;box-sizing:border-box;overflow:hidden;padding:24px;background:#f8fafc;"><h1>行业网关总体功能架构图</h1><div>子端口登记与鉴权 / 短信签名采集</div></div>',
+    });
+    assert.equal(savedArch.status, 'PASS');
+
+    const savedUc = picSaveDiagram(tmpWs, {
+      diagramId: 'uc_01',
+      kind: 'USE_CASE',
+      title: '子端口登记与鉴权用例图',
+      diagramSyntax: 'plantuml',
+      titlePath: ['行业短信能力中心', '子端口登记与鉴权'],
+      diagramCode:
+        '@startuml\nleft to right direction\nactor "系统管理员" as A1\nusecase "端口白名单鉴权" as UC1\nA1 --> UC1\n@enduml',
+    });
+    assert.equal(savedUc.status, 'PASS');
+
+    const pub = await picPublishBundle(tmpWs, { embedIntoRequirementDoc: true, note: '架构图与用例图发布并嵌回Word' });
+    assert.equal(pub.diagramArtifact.artifactType, 'diagram-bundle');
+    assert.ok(pub.embeddedDocArtifact, '应同步产出含图版需求规格说明书 Word');
+
+    // Now export COSMIC v2 -> workspaceListAssets should detect stale downstream warning!
+    await exportCosmicExcel(tmpWs, { note: 'COSMIC v2 修订' });
+    const assetsAfter = workspaceListAssets(tmpWs);
+    assert.ok(
+      assetsAfter.staleDownstreamWarnings.length >= 1,
+      '上游 COSMIC 升级 v2 后应自动产出下游文档/图表版本过期联动提醒',
+    );
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('3. Real OpenCode 1.19.6 Full Relay E2E: COSMIC -> Ask Options/Template -> Requirement Docx -> Diagrams & Embed Word', async () => {
+  let llmCallCount = 0;
+  const mockLlmServer = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const ch of req) chunks.push(ch as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+      messages: Array<{ role: string; content?: any }>;
+      tools?: Array<{ function: { name: string } }>;
+      stream?: boolean;
+    };
+
+    llmCallCount++;
+    const toolNames = (body.tools || []).map((t) => t.function.name);
+    const findTool = (suffix: string) =>
+      toolNames.find((n) => n === suffix || n.endsWith(`_${suffix}`)) || `sfpm-suite_${suffix}`;
+
+    let lastUserIdx = -1;
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      if (body.messages[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const lastUserContent =
+      lastUserIdx >= 0
+        ? typeof body.messages[lastUserIdx].content === 'string'
+          ? body.messages[lastUserIdx].content
+          : JSON.stringify(body.messages[lastUserIdx].content)
+        : '';
+    const allUserText = body.messages
+      .filter((m) => m.role === 'user')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n');
+
+    const turnMsgs = body.messages.slice(lastUserIdx + 1);
+    const calledInTurn: string[] = [];
+    for (const m of turnMsgs) {
+      const tcs = (m as any).tool_calls;
+      if (Array.isArray(tcs)) {
+        for (const tc of tcs) calledInTurn.push(tc.function?.name || '');
+      }
+    }
+
+    let nextToolCall: { name: string; args: Record<string, unknown> } | null = null;
+    let replyText = '';
+
+    if (lastUserContent.includes('进行 COSMIC 生成')) {
+      // Turn 1: COSMIC generation
+      const pathMatch = allUserText.match(/工作区路径:\s*"(uploads\/[^"]+\.xlsx)"/);
+      const uploadedRelPath = pathMatch ? pathMatch[1] : 'uploads/test.xlsx';
+      if (!calledInTurn.some((n) => n.includes('excel_extract_rows'))) {
+        nextToolCall = {
+          name: findTool('excel_extract_rows'),
+          args: { excelPath: uploadedRelPath, columns: '2-7' },
+        };
+      } else if (!calledInTurn.some((n) => n.includes('cosmic_save_rows'))) {
+        nextToolCall = {
+          name: findTool('cosmic_save_rows'),
+          args: {
+            items: [1, 2, 3].flatMap((seq) => [
+              {
+                sequenceNumber: seq,
+                triggerCondition: '收到请求',
+                functionalProcess: `处理行业网关需求_${seq}`,
+                subProcessDesc: '接收输入参数',
+                dataMovementType: 'E',
+                dataGroup: '网关请求报文',
+                dataAttributes: '流水号、端口号、请求参数',
+              },
+              {
+                sequenceNumber: seq,
+                triggerCondition: '收到请求',
+                functionalProcess: `处理行业网关需求_${seq}`,
+                subProcessDesc: '返回处理响应',
+                dataMovementType: 'X',
+                dataGroup: '网关响应报文',
+                dataAttributes: '流水号、状态码、响应信息',
+              },
+            ]),
+          },
+        };
+      } else if (!calledInTurn.some((n) => n.includes('excel_export_cosmic'))) {
+        nextToolCall = { name: findTool('excel_export_cosmic'), args: { note: 'COSMIC 初版' } };
+      } else {
+        replyText = '已完成 COSMIC 生成（6 CFP），可继续基于此结果生成需求规格说明书或架构图。';
+      }
+    } else if (lastUserContent.includes('我想生成软件需求规格说明书')) {
+      // Turn 2: User asks for Requirement Doc WITHOUT uploading Word template yet -> Agent inspects & asks with optionCard!
+      if (!calledInTurn.some((n) => n.includes('workspace_list_assets'))) {
+        nextToolCall = { name: findTool('workspace_list_assets'), args: {} };
+      } else if (!calledInTurn.some((n) => n.includes('req_inspect_and_recommend'))) {
+        nextToolCall = {
+          name: findTool('req_inspect_and_recommend'),
+          args: { excelPath: 'latest_cosmic' },
+        };
+      } else if (!calledInTurn.some((n) => n.includes('ui_present_options'))) {
+        nextToolCall = {
+          name: findTool('ui_present_options'),
+          args: {
+            title: '请确认需求文档数据源、模板与生成字段',
+            description: '检测到当前会话已生成最新 COSMIC 结果表，但尚未上传 Word 模板（.docx）。',
+            options: [
+              {
+                label: '使用会话最新 COSMIC 表 + 内置标准模板生成',
+                action: 'attach-sample-docx',
+                replyText: '确认使用会话最新 COSMIC 结果和已上传模板，按推荐字段立即生成需求文档',
+                primary: true,
+              },
+              {
+                label: '上传自定义 Word 模板 (.docx)',
+                action: 'upload-docx',
+              },
+            ],
+          },
+        };
+      } else {
+        replyText = '检测到本会话已有最新 COSMIC 结果表，但尚未上传 Word 模板。请确认是否基于该 COSMIC 表生成，并上传或选用标准 Word 模板及确认推荐章节字段。';
+      }
+    } else if (lastUserContent.includes('按推荐字段立即生成需求文档')) {
+      // Turn 3: Template attached & config confirmed -> Generate Requirement Doc .docx!
+      const tplMatch = allUserText.match(/工作区路径:\s*"(uploads\/[^"]+\.docx)"/);
+      const tplPath = tplMatch ? tplMatch[1] : 'builtin';
+      if (!calledInTurn.some((n) => n.includes('req_plan_sections'))) {
+        nextToolCall = {
+          name: findTool('req_plan_sections'),
+          args: { excelPath: 'latest_cosmic', templatePath: tplPath, docMode: 'doc1' },
+        };
+      } else if (!calledInTurn.some((n) => n.includes('req_save_sections'))) {
+        nextToolCall = {
+          name: findTool('req_save_sections'),
+          args: {
+            items: [
+              {
+                sectionId: 'sec_0003',
+                content: '本模块实现 CMPP 协议子端口白名单鉴权能力，接收核心程序请求后核验端口报备状态并返回鉴权结论。',
+              },
+              {
+                sectionId: 'sec_0004',
+                content: '本模块支持系统管理员在线录入企业 EC 子端口签名登记信息，核验企业订购状态后持久化保存报备记录。',
+              },
+              {
+                sectionId: 'sec_0007',
+                content: '本模块支持运维人员按 EC 编码与端口号多维分页查询短信签名开启状态与最近采集时间。',
+              },
+            ],
+          },
+        };
+      } else if (!calledInTurn.some((n) => n.includes('req_export_docx'))) {
+        nextToolCall = {
+          name: findTool('req_export_docx'),
+          args: { note: '基于会话 COSMIC 结果与模板生成' },
+        };
+      } else {
+        replyText = '需求规格说明书 Word 已生成！接下来您可以继续生成系统功能架构图和用例图并嵌回文档。';
+      }
+    } else {
+      // Turn 4: Generate Architecture + Use-Case Diagrams & embed back into Requirement Word Doc!
+      if (!calledInTurn.some((n) => n.includes('pic_plan_tasks'))) {
+        nextToolCall = {
+          name: findTool('pic_plan_tasks'),
+          args: { excelPath: 'latest_cosmic', includeArchitecture: true, includeUseCase: true, maxDiagrams: 2 },
+        };
+      } else if (!calledInTurn.some((n) => n.includes('pic_save_diagram'))) {
+        nextToolCall = {
+          name: findTool('pic_save_diagram'),
+          args: {
+            diagramId: 'arch_01',
+            kind: 'ARCHITECTURE',
+            title: '行业网关总体功能架构图',
+            diagramSyntax: 'html',
+            diagramCode:
+              '<div style="width:1280px;height:720px;box-sizing:border-box;overflow:hidden;padding:24px;background:#eff6ff;"><h1>行业网关总体功能架构图</h1><div>行业短信签名管理 / 签名状态采集监控</div></div>',
+          },
+        };
+      } else if (!calledInTurn.some((n) => n.includes('pic_publish_bundle'))) {
+        nextToolCall = {
+          name: findTool('pic_publish_bundle'),
+          args: { embedIntoRequirementDoc: true, note: '生成架构图并嵌入需求文档' },
+        };
+      } else {
+        replyText = '已完成系统功能架构图绘制，并已自动嵌入需求规格说明书导出含图终版 Word！';
+      }
+    }
+
+    const callId = `call_${llmCallCount}_${Date.now()}`;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+    if (nextToolCall) {
+      res.write(
+        `data: ${JSON.stringify({
+          id: `c_${llmCallCount}`,
+          object: 'chat.completion.chunk',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: callId,
+                    type: 'function',
+                    function: { name: nextToolCall.name, arguments: JSON.stringify(nextToolCall.args) },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: `c_${llmCallCount}`,
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+          usage: { prompt_tokens: 140, completion_tokens: 50, total_tokens: 190 },
+        })}\n\n`,
+      );
+    } else {
+      res.write(
+        `data: ${JSON.stringify({
+          id: `c_${llmCallCount}`,
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: { role: 'assistant', content: replyText }, finish_reason: null }],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: `c_${llmCallCount}`,
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 160, completion_tokens: 40, total_tokens: 200 },
+        })}\n\n`,
+      );
+    }
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => mockLlmServer.listen(0, '127.0.0.1', resolve));
+  const llmPort = (mockLlmServer.address() as any).port;
+
+  const realServerRoot = path.resolve(process.cwd());
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-studio-v2-e2e-'));
+  const tmpServerRoot = path.join(tmpRoot, 'server');
+  fs.mkdirSync(tmpServerRoot, { recursive: true });
+  fs.cpSync(path.resolve(realServerRoot, '..', 'opencode-assets'), path.join(tmpRoot, 'opencode-assets'), {
+    recursive: true,
+  });
+  fs.cpSync(path.join(realServerRoot, 'dist'), path.join(tmpServerRoot, 'dist'), { recursive: true });
+  fs.symlinkSync(
+    path.join(realServerRoot, 'node_modules'),
+    path.join(tmpServerRoot, 'node_modules'),
+    'junction',
+  );
+
+  const ocPort = 14300 + Math.floor(Math.random() * 400);
+  const ocCmd = process.platform === 'win32' ? `opencode serve --hostname 127.0.0.1 --port ${ocPort}` : 'opencode';
+  const ocArgs = process.platform === 'win32' ? [] : ['serve', '--hostname', '127.0.0.1', '--port', String(ocPort)];
+  const ocProc: ChildProcess = spawn(ocCmd, ocArgs, {
+    shell: process.platform === 'win32',
+    stdio: 'ignore',
+    env: { ...process.env, NO_PROXY: '127.0.0.1,localhost' },
+  });
+
+  const studio = createStudioServer({
+    serverRootDir: tmpServerRoot,
+    port: 0,
+    host: '127.0.0.1',
+  });
+  await new Promise<void>((resolve) => studio.httpServer.listen(0, '127.0.0.1', resolve));
+  const studioPort = (studio.httpServer.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${studioPort}`;
+
+  try {
+    studio.store.saveSettings({ opencodeServeUrl: `http://127.0.0.1:${ocPort}` });
+    studio.store.upsertModel({
+      id: 'mock-suite-model',
+      name: 'Mock Suite Model',
+      baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+      apiKey: 'test-key',
+      modelId: 'mock-gpt',
+      isDefault: true,
+    });
+
+    let healthJson: any = null;
+    for (let i = 0; i < 40; i++) {
+      const r = await fetch(`${baseUrl}/api/health`);
+      healthJson = await r.json();
+      if (healthJson?.opencode?.healthy) break;
+      await new Promise((res) => setTimeout(res, 350));
+    }
+
+    assert.equal(healthJson?.opencode?.healthy, true);
+    const agentNames = (healthJson.opencode.agents || []).map((a: any) => a.name);
+    for (const expectedAgent of [
+      'sfpm-orchestrator',
+      'cosmic-architect',
+      'cosmic-builder',
+      'cosmic-reviewer',
+      'req-architect',
+      'req-writer',
+      'diagram-designer',
+    ]) {
+      assert.ok(agentNames.includes(expectedAgent), `应加载 ${expectedAgent}，实际: ${agentNames}`);
+    }
+    assert.equal(healthJson.opencode.mcpServers?.['sfpm-suite']?.status, 'connected');
+
+    const convRes = await (await fetch(`${baseUrl}/api/conversations`, { method: 'POST', body: '{}' })).json();
+    const convId = convRes.conversation.id as string;
+
+    // Attach sample Excel & Run Turn 1 (COSMIC)
+    const sampleExcelRes = await (
+      await fetch(`${baseUrl}/api/conversations/${convId}/attach-sample`, { method: 'POST', body: '{}' })
+    ).json();
+    const t1 = await (
+      await fetch(`${baseUrl}/api/conversations/${convId}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: '请帮我把这个 Excel 进行 COSMIC 生成',
+          attachmentIds: [sampleExcelRes.attachment.id],
+        }),
+      })
+    ).text();
+    assert.ok(t1.includes('event: artifact'));
+
+    // Run Turn 2: Ask for Requirement Doc without template -> should receive `event: options` card!
+    const t2 = await (
+      await fetch(`${baseUrl}/api/conversations/${convId}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: '我想生成软件需求规格说明书',
+        }),
+      })
+    ).text();
+    assert.ok(t2.includes('event: options'), '未传 Word 模板时应推送交互式确认选项卡片 event: options');
+
+    // Attach sample Word template (.docx) & Run Turn 3: Confirm & Generate Requirement Docx!
+    const sampleDocxRes = await (
+      await fetch(`${baseUrl}/api/conversations/${convId}/attach-sample-docx`, { method: 'POST', body: '{}' })
+    ).json();
+    assert.equal(sampleDocxRes.attachment.fileKind, 'docx-template');
+
+    const t3 = await (
+      await fetch(`${baseUrl}/api/conversations/${convId}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: '确认使用会话最新 COSMIC 结果和已上传模板，按推荐字段立即生成需求文档',
+          attachmentIds: [sampleDocxRes.attachment.id],
+        }),
+      })
+    ).text();
+    assert.ok(t3.includes('requirement-docx'), '第 3 轮应当产出需求规格说明书 Word (.docx)');
+
+    // Run Turn 4: Continue to generate Architecture Diagram & embed back into Requirement Docx!
+    const t4 = await (
+      await fetch(`${baseUrl}/api/conversations/${convId}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: '请继续生成系统功能架构图并嵌入刚才的需求规格说明书',
+        }),
+      })
+    ).text();
+    assert.ok(t4.includes('diagram-bundle'), '第 4 轮应当产出可视化架构图集卡片');
+    assert.ok(t4.includes('requirement-docx'), '第 4 轮应当同步产出嵌入图表后的新版需求文档 Word');
+
+    // Verify Workspace Assets API & Word Docx Preview API
+    const assetsRes = await (await fetch(`${baseUrl}/api/conversations/${convId}/assets`)).json();
+    assert.equal(assetsRes.assets.generatedCosmicExcels.length, 1);
+    assert.equal(assetsRes.assets.generatedRequirementDocs.length, 2);
+    assert.equal(assetsRes.assets.activeDiagrams.length, 1);
+
+    const latestDocId = assetsRes.assets.generatedRequirementDocs[1].id;
+    const docPreviewRes = await (
+      await fetch(`${baseUrl}/api/conversations/${convId}/artifacts/${latestDocId}/preview`)
+    ).json();
+    assert.ok(docPreviewRes.docPreview.totalSections >= 3);
+  } finally {
+    try {
+      await fetch(`http://127.0.0.1:${ocPort}/global/dispose`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(2000),
+      });
+    } catch {}
+    studio.httpServer.close();
+    mockLlmServer.close();
+    if (ocProc.pid) {
+      try {
+        execFileSync('taskkill', ['/PID', String(ocProc.pid), '/T', '/F'], { stdio: 'ignore' });
+      } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 });
+    } catch {}
+  }
+});
+
+test('4. Non-standard user edge cases: empty cols 6-7 auto-fill, partial COSMIC resume, dirty row filter, empty sheet block, text-only creation & explicit source col edit', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-studio-edge-'));
+  try {
+    // 4a. Excel where cols 2-5 have data, cols 6-7 are EMPTY, plus dirty summary rows ('合计', '备注')
+    const sparsePath = path.join(tmpWs, 'uploads', '仅填2到5列含脏行.xlsx');
+    fs.mkdirSync(path.dirname(sparsePath), { recursive: true });
+    const wb1 = new ExcelJS.Workbook();
+    const ws1 = wb1.addWorksheet('功能点拆分表');
+    ws1.addRow([...COSMIC_TEMPLATE_14_HEADERS]);
+    ws1.addRow(['', '报销系统', '费用报销', '差旅报销', '提交差旅报销单', '', '', '', '', '', '', '', '', '']);
+    ws1.addRow(['', '报销系统', '费用报销', '差旅报销', '审批差旅报销单', '', '', '', '', '', '', '', '', '']);
+    ws1.addRow(['合计', '', '', '', '', '', '', '', '', '', '', '', '', '99']);
+    ws1.addRow(['备注：以上数据待评审', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+    await wb1.xlsx.writeFile(sparsePath);
+
+    const ins1 = inspectExcel(tmpWs, 'uploads/仅填2到5列含脏行.xlsx');
+    assert.equal(ins1.totalDataRows, 2, '应自动过滤 2 行脏行（合计与备注）');
+    assert.equal(ins1.skippedDirtyRowsCount, 2);
+    assert.ok(ins1.emptyDefaultInputCols.some((c) => c.includes('功能用户')));
+    assert.ok(ins1.emptyDefaultInputCols.some((c) => c.includes('功能用户需求')));
+
+    const ext1 = extractInputRows(tmpWs, { excelPath: 'uploads/仅填2到5列含脏行.xlsx', columns: '2-7' });
+    assert.equal(ext1.totalInputRows, 2);
+
+    // AI auto-fills blank cols 6-7 while attempting to alter locked col 2 ('报销系统') -> locked col 2 MUST stay '报销系统', blank cols 6-7 MUST be filled!
+    saveCosmicRows(tmpWs, {
+      items: [1, 2].flatMap((seq) => [
+        {
+          sequenceNumber: seq,
+          subsystem: '试图改写非空子系统（应被锁死忽略）',
+          functionalUser: seq === 1 ? '普通员工' : '部门经理',
+          functionalUserRequirement: seq === 1 ? '员工录入差旅明细并提交报销申请' : '经理审核差旅报销单并给出审批意见',
+          triggerCondition: '点击提交按钮',
+          functionalProcess: seq === 1 ? '提交差旅报销单' : '审批差旅报销单',
+          subProcessDesc: '接收请求输入',
+          dataMovementType: 'E',
+          dataGroup: '差旅报销单',
+          dataAttributes: '单号、金额、行程日期',
+        },
+        {
+          sequenceNumber: seq,
+          functionalUser: seq === 1 ? '普通员工' : '部门经理',
+          functionalUserRequirement: seq === 1 ? '员工录入差旅明细并提交报销申请' : '经理审核差旅报销单并给出审批意见',
+          triggerCondition: '点击提交按钮',
+          functionalProcess: seq === 1 ? '提交差旅报销单' : '审批差旅报销单',
+          subProcessDesc: '保存报销单记录',
+          dataMovementType: 'W',
+          dataGroup: '差旅报销单',
+          dataAttributes: '单号、金额、审批状态',
+        },
+      ]),
+    });
+
+    const val1 = validateCosmic(tmpWs);
+    assert.equal(val1.status, 'PASS');
+    const savedRows = queryRows(tmpWs, { sequenceNumbers: [1] }).rows;
+    assert.equal(savedRows[0].data['子系统'], '报销系统', '非空原列必须 100% 锁死不被篡改');
+    assert.equal(savedRows[0].data['功能用户'], '普通员工', '源表为空的第6列应允许 AI 补全');
+    assert.equal(savedRows[0].data['功能用户需求'], '员工录入差旅明细并提交报销申请', '源表为空的第7列应允许 AI 补全');
+
+    // Explicit user-requested edit of locked source column ('报销系统' -> '智能报销系统')
+    patchCosmicRows(
+      tmpWs,
+      savedRows.map((r) => ({
+        op: 'update_row' as const,
+        rowIndex: r.rowIndex,
+        fields: { 子系统: '智能报销系统' },
+      })),
+      { allowEditSourceColumns: true },
+    );
+    assert.equal(queryRows(tmpWs, { sequenceNumbers: [1] }).rows[0].data['子系统'], '智能报销系统');
+
+    // 4b. Empty 0-row Excel should be detected as empty_blocked
+    const emptyPath = path.join(tmpWs, 'uploads', '空模板.xlsx');
+    const wbEmpty = new ExcelJS.Workbook();
+    wbEmpty.addWorksheet('功能点拆分表').addRow([...COSMIC_TEMPLATE_14_HEADERS]);
+    await wbEmpty.xlsx.writeFile(emptyPath);
+    const insEmpty = inspectExcel(tmpWs, 'uploads/空模板.xlsx');
+    assert.equal(insEmpty.isEmptyData, true);
+    assert.equal(insEmpty.recommendedStrategy, 'empty_blocked');
+
+    // 4c. Partial COSMIC Excel (row 1 already completed, row 2 blank) -> preserve row 1 & complete row 2
+    const partialPath = path.join(tmpWs, 'uploads', '半成品表.xlsx');
+    const wbPart = new ExcelJS.Workbook();
+    const wsPart = wbPart.addWorksheet('功能点拆分表');
+    wsPart.addRow([...COSMIC_TEMPLATE_14_HEADERS]);
+    wsPart.addRow([
+      '',
+      '报销系统',
+      '审批中心',
+      '经理审批',
+      '审批通过',
+      '部门经理',
+      '经理审批报销单',
+      '点击通过',
+      '执行报销审批',
+      '接收审批请求',
+      'E',
+      '审批请求',
+      '单号、审批意见',
+      '1',
+    ]);
+    wsPart.addRow([
+      '',
+      '报销系统',
+      '审批中心',
+      '经理审批',
+      '审批通过',
+      '部门经理',
+      '经理审批报销单',
+      '点击通过',
+      '执行报销审批',
+      '更新审批状态',
+      'W',
+      '报销单',
+      '单号、状态',
+      '1',
+    ]);
+    wsPart.addRow(['', '报销系统', '财务结算', '打款管理', '财务打款', '财务专员', '财务发起打款', '', '', '', '', '', '', '']);
+    await wbPart.xlsx.writeFile(partialPath);
+
+    const insPart = inspectExcel(tmpWs, 'uploads/半成品表.xlsx');
+    assert.equal(insPart.existingCosmicOutput.isPartialCosmicTable, true);
+    const imp = importExistingCosmicRows(tmpWs, {
+      excelPath: 'uploads/半成品表.xlsx',
+      mode: 'extract_missing_only',
+    });
+    assert.equal(imp.preservedExistingRows, 2);
+    assert.equal(imp.missingSequencesToGenerate, 1);
+
+    saveCosmicRows(tmpWs, {
+      items: [
+        {
+          sequenceNumber: 2,
+          triggerCondition: '点击确认打款',
+          functionalProcess: '执行财务打款',
+          subProcessDesc: '接收打款指令',
+          dataMovementType: 'E',
+          dataGroup: '打款指令',
+          dataAttributes: '单号、金额、账号',
+        },
+        {
+          sequenceNumber: 2,
+          triggerCondition: '点击确认打款',
+          functionalProcess: '执行财务打款',
+          subProcessDesc: '写入打款流水',
+          dataMovementType: 'W',
+          dataGroup: '打款流水',
+          dataAttributes: '流水号、金额、时间',
+        },
+      ],
+    });
+    const fullMergedVal = validateCosmic(tmpWs);
+    assert.equal(fullMergedVal.status, 'PASS');
+    assert.equal(fullMergedVal.stats.totalCfp, 4, '应自动合并保留的 2 条已有记录 + 新补拆的 2 条记录 = 4 CFP');
+
+    // 4d. Text-only requirement creation (no Excel uploaded!) -> export valid 14-col Excel
+    const textCreated = createInputFromText(tmpWs, {
+      projectName: '请假审批系统',
+      items: [
+        {
+          moduleL1: '请假管理',
+          moduleL2: '请假申请',
+          moduleL3: '提交请假单',
+          functionalUser: '员工',
+          functionalUserRequirement: '员工填写请假类型和起止时间并提交申请',
+        },
+      ],
+    });
+    assert.equal(textCreated.totalInputRows, 1);
+    saveCosmicRows(tmpWs, {
+      items: [
+        {
+          sequenceNumber: 1,
+          triggerCondition: '员工点击提交请假',
+          functionalProcess: '提交请假申请',
+          subProcessDesc: '接收请假申请信息',
+          dataMovementType: 'E',
+          dataGroup: '请假申请单',
+          dataAttributes: '员工ID、请假类型、起止时间',
+        },
+        {
+          sequenceNumber: 1,
+          triggerCondition: '员工点击提交请假',
+          functionalProcess: '提交请假申请',
+          subProcessDesc: '保存请假申请单',
+          dataMovementType: 'W',
+          dataGroup: '请假申请单',
+          dataAttributes: '申请单号、状态、提交时间',
+        },
+      ],
+    });
+    const textArt = await exportCosmicExcel(tmpWs, { note: '纯文本口述需求直出' });
+    assert.equal(textArt.stats?.totalCfp, 2);
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,1764 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, ref } from 'vue';
+import { marked } from 'marked';
+import {
+  streamChatTurn,
+  studioApi,
+  type ChatMessageRecord,
+  type ConversationDetail,
+  type ConversationSummary,
+  type DiagramArtifactEntry,
+  type GeneratedArtifact,
+  type HealthResponse,
+  type InteractiveOptionItem,
+  type ModelProfileDto,
+  type TokenUsageSummary,
+  type TraceEventItem,
+  type UploadedAttachment,
+  type WorkspaceAssetsSummary,
+} from './api';
+import { renderOfflineDiagramSvg } from './diagram-svg';
+
+const health = ref<HealthResponse | null>(null);
+const models = ref<ModelProfileDto[]>([]);
+const conversations = ref<ConversationSummary[]>([]);
+const globalTokenUsage = ref<TokenUsageSummary>({
+  promptTokens: 0,
+  completionTokens: 0,
+  totalTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  requestCount: 0,
+});
+const currentConv = ref<ConversationDetail | null>(null);
+const selectedModelId = ref<string>('');
+const isStreaming = ref(false);
+const isUploading = ref(false);
+const isDragging = ref(false);
+
+const inputText = ref('');
+const pendingAttachments = ref<UploadedAttachment[]>([]);
+const expandedTraces = ref<Record<string, boolean>>({});
+const showCodeForDiagram = ref<Record<string, boolean>>({});
+const chatScrollEl = ref<HTMLElement | null>(null);
+const fileInputEl = ref<HTMLInputElement | null>(null);
+const fileInputAccept = ref('.xlsx,.xls,.docx');
+const pendingAutoHintAfterUpload = ref('');
+const textareaEl = ref<HTMLTextAreaElement | null>(null);
+
+// Model Modal State
+const showModelModal = ref(false);
+const opencodeUrlInput = ref('http://127.0.0.1:4096');
+const editingModel = ref<{
+  id?: string;
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  modelId: string;
+  isDefault: boolean;
+}>({
+  name: '',
+  baseUrl: '',
+  apiKey: '',
+  modelId: '',
+  isDefault: true,
+});
+const modelTestStatus = ref<string>('');
+const modelTesting = ref(false);
+
+// Runtime & Token & Assets Modals
+const showRuntimeModal = ref(false);
+const showTokenModal = ref(false);
+const showAssetsModal = ref(false);
+const workspaceAssets = ref<WorkspaceAssetsSummary | null>(null);
+
+// Multi-Type Preview Modal (Excel / Docx / Single Fullscreen Diagram)
+const showPreviewModal = ref(false);
+const previewLoading = ref(false);
+const previewFilter = ref('');
+const previewExcelData = ref<{
+  artifact: GeneratedArtifact;
+  sheetName: string;
+  headers: string[];
+  totalRows: number;
+  rows: Array<Record<string, string>>;
+} | null>(null);
+
+const previewDocData = ref<{
+  artifact: GeneratedArtifact;
+  totalSections: number;
+  sections: Array<{
+    sectionId: string;
+    numberLabel: string;
+    level: number;
+    title: string;
+    content: string;
+    displayRows: Array<Record<string, string>>;
+  }>;
+} | null>(null);
+
+const fullscreenDiagram = ref<DiagramArtifactEntry | null>(null);
+
+const filteredPreviewRows = computed(() => {
+  if (!previewExcelData.value) return [];
+  const kw = previewFilter.value.trim().toLowerCase();
+  if (!kw) return previewExcelData.value.rows;
+  return previewExcelData.value.rows.filter((r) =>
+    Object.values(r).some((v) => String(v || '').toLowerCase().includes(kw)),
+  );
+});
+
+const filteredDocSections = computed(() => {
+  if (!previewDocData.value) return [];
+  const kw = previewFilter.value.trim().toLowerCase();
+  if (!kw) return previewDocData.value.sections;
+  return previewDocData.value.sections.filter((s) =>
+    `${s.numberLabel} ${s.title} ${s.content}`.toLowerCase().includes(kw),
+  );
+});
+
+const turnTokenRows = computed(() => {
+  const msgs = currentConv.value?.messages || [];
+  const rows: Array<{
+    turnIndex: number;
+    userPrompt: string;
+    modelName: string;
+    createdAt: string;
+    usage: TokenUsageSummary;
+  }> = [];
+  let lastUserText = '';
+  let turnIdx = 0;
+  for (const m of msgs) {
+    if (m.role === 'user') {
+      lastUserText = m.content;
+    } else if (m.role === 'assistant') {
+      turnIdx++;
+      rows.push({
+        turnIndex: turnIdx,
+        userPrompt: lastUserText.slice(0, 48) + (lastUserText.length > 48 ? '…' : ''),
+        modelName: m.modelDisplayName || m.modelProfileId || '-',
+        createdAt: m.createdAt,
+        usage: m.tokenUsage || {
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          requestCount: 0,
+        },
+      });
+    }
+  }
+  return rows;
+});
+
+const totalSessionAssetsCount = computed(() => {
+  if (!currentConv.value) return 0;
+  return (currentConv.value.uploads?.length || 0) + (currentConv.value.artifacts?.length || 0);
+});
+
+function renderMarkdown(md: string): string {
+  if (!md) return '';
+  return marked.parse(md, { async: false }) as string;
+}
+
+function formatTime(iso: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(
+    d.getHours(),
+  ).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+async function scrollToBottom(force = false) {
+  await nextTick();
+  const el = chatScrollEl.value;
+  if (!el) return;
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 220;
+  if (force || nearBottom) {
+    el.scrollTop = el.scrollHeight;
+  }
+}
+
+async function refreshHealth() {
+  try {
+    health.value = await studioApi.getHealth();
+    if (health.value.settings?.opencodeServeUrl) {
+      opencodeUrlInput.value = health.value.settings.opencodeServeUrl;
+    }
+  } catch {
+    health.value = null;
+  }
+}
+
+async function loadModels() {
+  const res = await studioApi.listModels();
+  models.value = res.models;
+  if (!selectedModelId.value || !models.value.some((m) => m.id === selectedModelId.value)) {
+    const def = models.value.find((m) => m.isDefault) || models.value[0];
+    selectedModelId.value = def?.id || '';
+  }
+}
+
+async function loadConversations() {
+  const res = await studioApi.listConversations();
+  conversations.value = res.conversations;
+  if (res.globalTokenUsage) {
+    globalTokenUsage.value = res.globalTokenUsage;
+  }
+}
+
+async function selectConversation(id: string) {
+  const res = await studioApi.getConversation(id);
+  currentConv.value = res.conversation;
+  isStreaming.value = res.isRunning;
+  pendingAttachments.value = [];
+  if (res.conversation.selectedModelId && models.value.some((m) => m.id === res.conversation.selectedModelId)) {
+    selectedModelId.value = res.conversation.selectedModelId;
+  }
+  await scrollToBottom(true);
+}
+
+async function handleNewConversation() {
+  const res = await studioApi.createConversation(selectedModelId.value);
+  await loadConversations();
+  currentConv.value = res.conversation;
+  pendingAttachments.value = [];
+  inputText.value = '';
+}
+
+async function handleDeleteConversation(id: string, ev: Event) {
+  ev.stopPropagation();
+  await studioApi.deleteConversation(id);
+  await loadConversations();
+  if (currentConv.value?.id === id) {
+    if (conversations.value.length > 0) {
+      await selectConversation(conversations.value[0].id);
+    } else {
+      await handleNewConversation();
+    }
+  }
+}
+
+async function ensureConversation(): Promise<string> {
+  if (currentConv.value) return currentConv.value.id;
+  const res = await studioApi.createConversation(selectedModelId.value);
+  currentConv.value = res.conversation;
+  await loadConversations();
+  return res.conversation.id;
+}
+
+async function openAssetsDrawer() {
+  const convId = await ensureConversation();
+  showAssetsModal.value = true;
+  const res = await studioApi.getWorkspaceAssets(convId);
+  workspaceAssets.value = res.assets;
+}
+
+function triggerFileSelect(accept = '.xlsx,.xls,.docx', autoPromptHint = '') {
+  fileInputAccept.value = accept;
+  pendingAutoHintAfterUpload.value = autoPromptHint;
+  nextTick(() => fileInputEl.value?.click());
+}
+
+async function handleFileInputChange(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const files = input.files;
+  if (!files || files.length === 0) return;
+  await uploadFiles(Array.from(files), pendingAutoHintAfterUpload.value);
+  pendingAutoHintAfterUpload.value = '';
+  input.value = '';
+}
+
+async function handleDrop(ev: DragEvent) {
+  isDragging.value = false;
+  const files = ev.dataTransfer?.files;
+  if (!files || files.length === 0) return;
+  await uploadFiles(Array.from(files));
+}
+
+async function uploadFiles(files: File[], customHint = '') {
+  isUploading.value = true;
+  try {
+    const convId = await ensureConversation();
+    for (const f of files) {
+      const att = await studioApi.uploadFile(convId, f);
+      pendingAttachments.value.push(att);
+      if (currentConv.value && !currentConv.value.uploads.some((u) => u.id === att.id)) {
+        currentConv.value.uploads.push(att);
+      }
+    }
+    if (customHint) {
+      inputText.value = customHint;
+    } else if (!inputText.value.trim()) {
+      const hasDocx = pendingAttachments.value.some((a) => a.fileKind === 'docx-template' || a.originalName.endsWith('.docx'));
+      const hasExcel = pendingAttachments.value.some((a) => a.fileKind === 'excel' || /\.xlsx?$/i.test(a.originalName));
+      if (hasDocx && hasExcel) {
+        inputText.value = '我已上传数据 Excel 和 Word 模板，请帮我探查字段并询问确认需求规格说明书生成配置';
+      } else if (hasDocx) {
+        inputText.value = '我已上传 Word 需求文档模板，请结合当前会话数据帮我准备生成需求规格说明书';
+      } else {
+        inputText.value = '请帮我把这个 Excel 进行 COSMIC 功能点生成（默认按第 2~7 列生成）';
+      }
+    }
+    textareaEl.value?.focus();
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err));
+  } finally {
+    isUploading.value = false;
+  }
+}
+
+async function handleAttachSampleExcel() {
+  isUploading.value = true;
+  try {
+    const convId = await ensureConversation();
+    const res = await studioApi.attachSampleExcel(convId);
+    pendingAttachments.value.push(res.attachment);
+    if (currentConv.value) currentConv.value.uploads.push(res.attachment);
+    if (!inputText.value.trim()) {
+      inputText.value = '请帮我把这份示例 Excel 进行 COSMIC 功能点生成';
+    }
+    textareaEl.value?.focus();
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err));
+  } finally {
+    isUploading.value = false;
+  }
+}
+
+async function handleAttachSampleDocx(autoSendReply?: string) {
+  isUploading.value = true;
+  try {
+    const convId = await ensureConversation();
+    const res = await studioApi.attachSampleDocx(convId);
+    pendingAttachments.value.push(res.attachment);
+    if (currentConv.value) currentConv.value.uploads.push(res.attachment);
+    if (autoSendReply) {
+      inputText.value = autoSendReply;
+      await handleSend();
+    } else {
+      if (!inputText.value.trim()) {
+        inputText.value = '我已载入标准 Word 需求模板，请帮我生成需求规格说明书';
+      }
+      textareaEl.value?.focus();
+    }
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err));
+  } finally {
+    isUploading.value = false;
+  }
+}
+
+async function handleOptionItemClick(opt: InteractiveOptionItem) {
+  if (isStreaming.value) return;
+  const action = opt.action || 'send-reply';
+  if (action === 'upload-excel') {
+    triggerFileSelect('.xlsx,.xls', opt.replyText || '我已补充上传数据源 Excel，请继续分析并确认配置');
+    return;
+  }
+  if (action === 'upload-docx') {
+    triggerFileSelect('.docx', opt.replyText || '我已补充上传 Word 模板文件，请继续生成需求规格说明书');
+    return;
+  }
+  if (action === 'attach-sample-docx') {
+    await handleAttachSampleDocx(opt.replyText || '我已载入系统内置标准 Word 模板，请按推荐字段开始生成需求文档');
+    return;
+  }
+  inputText.value = opt.replyText || opt.label;
+  await handleSend();
+}
+
+function removePendingAttachment(id: string) {
+  pendingAttachments.value = pendingAttachments.value.filter((a) => a.id !== id);
+}
+
+function toggleTrace(msgId: string) {
+  expandedTraces.value[msgId] = !isTraceExpanded(msgId);
+}
+
+function isTraceExpanded(msgId: string, msgStatus?: string): boolean {
+  if (msgId in expandedTraces.value) return expandedTraces.value[msgId];
+  return msgStatus === 'streaming';
+}
+
+function applyQuickPrompt(prompt: string, autoSend = false) {
+  inputText.value = prompt;
+  if (autoSend) {
+    handleSend();
+  } else {
+    textareaEl.value?.focus();
+  }
+}
+
+function askRevisionOnArtifact(art: GeneratedArtifact) {
+  const typeLabel =
+    art.artifactType === 'requirement-docx'
+      ? '需求规格说明书'
+      : art.artifactType === 'diagram-bundle'
+        ? '架构/UML图集'
+        : 'COSMIC结果表';
+  inputText.value = `针对刚生成的${typeLabel} ${art.fileName}（v${art.version}），请帮我做如下修改：`;
+  textareaEl.value?.focus();
+}
+
+function askDiagramRevision(d: DiagramArtifactEntry) {
+  inputText.value = `请修改图表 [${d.diagramId}]《${d.title}》：`;
+  textareaEl.value?.focus();
+}
+
+function toggleDiagramCode(diagramKey: string) {
+  showCodeForDiagram.value[diagramKey] = !showCodeForDiagram.value[diagramKey];
+}
+
+async function handleSend() {
+  if (isStreaming.value) return;
+  const text = inputText.value.trim();
+  if (!text && pendingAttachments.value.length === 0) return;
+
+  const convId = await ensureConversation();
+  const attachmentIds = pendingAttachments.value.map((a) => a.id);
+
+  inputText.value = '';
+  pendingAttachments.value = [];
+  isStreaming.value = true;
+
+  let activeAssistantMsg: ChatMessageRecord | null = null;
+
+  try {
+    await streamChatTurn({
+      convId,
+      text: text || '请处理我上传的文件',
+      modelId: selectedModelId.value,
+      attachmentIds,
+      onInit: ({ userMessage, assistantMessage, conversationTitle }) => {
+        if (!currentConv.value) return;
+        currentConv.value.title = conversationTitle;
+        currentConv.value.messages.push(userMessage, assistantMessage);
+        activeAssistantMsg = currentConv.value.messages[currentConv.value.messages.length - 1];
+        expandedTraces.value[assistantMessage.id] = true;
+        loadConversations();
+        scrollToBottom(true);
+      },
+      onDelta: ({ fullText }) => {
+        if (activeAssistantMsg) {
+          activeAssistantMsg.content = fullText;
+          scrollToBottom(false);
+        }
+      },
+      onTrace: ({ trace }: { trace: TraceEventItem }) => {
+        if (!activeAssistantMsg) return;
+        const list = activeAssistantMsg.traces || [];
+        const idx = list.findIndex((t) => t.id === trace.id);
+        if (idx >= 0) list[idx] = trace;
+        else list.push(trace);
+        activeAssistantMsg.traces = [...list];
+        scrollToBottom(false);
+      },
+      onArtifact: ({ artifact }) => {
+        if (!activeAssistantMsg) return;
+        const list = activeAssistantMsg.artifacts || [];
+        if (!list.some((a) => a.id === artifact.id)) {
+          activeAssistantMsg.artifacts = [...list, artifact];
+        }
+        if (currentConv.value && !currentConv.value.artifacts.some((a) => a.id === artifact.id)) {
+          currentConv.value.artifacts.push(artifact);
+        }
+        scrollToBottom(true);
+      },
+      onOptions: ({ optionCard }) => {
+        if (activeAssistantMsg) {
+          activeAssistantMsg.optionCard = optionCard;
+          scrollToBottom(true);
+        }
+      },
+      onUsage: ({ messageTokenUsage, totalTokenUsage }) => {
+        if (activeAssistantMsg) {
+          activeAssistantMsg.tokenUsage = messageTokenUsage;
+        }
+        if (currentConv.value) {
+          currentConv.value.totalTokenUsage = totalTokenUsage;
+          const summaryItem = conversations.value.find((c) => c.id === currentConv.value?.id);
+          if (summaryItem) {
+            summaryItem.totalTokenUsage = totalTokenUsage;
+          }
+        }
+      },
+      onDone: ({ assistantMessage, totalTokenUsage }) => {
+        if (activeAssistantMsg) {
+          Object.assign(activeAssistantMsg, assistantMessage);
+          expandedTraces.value[assistantMessage.id] = false;
+        }
+        if (currentConv.value) {
+          currentConv.value.totalTokenUsage = totalTokenUsage;
+        }
+        loadConversations();
+        scrollToBottom(true);
+      },
+      onError: ({ error, assistantMessage }) => {
+        if (activeAssistantMsg) {
+          if (assistantMessage) Object.assign(activeAssistantMsg, assistantMessage);
+          activeAssistantMsg.status = 'error';
+          activeAssistantMsg.error = error;
+        }
+      },
+    });
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err));
+  } finally {
+    isStreaming.value = false;
+    await loadConversations();
+  }
+}
+
+async function handleAbort() {
+  if (!currentConv.value) return;
+  await studioApi.abortTurn(currentConv.value.id);
+}
+
+function handleKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Enter' && !ev.shiftKey) {
+    ev.preventDefault();
+    handleSend();
+  }
+}
+
+// Model Config Modal handlers
+function openModelModal(profile?: ModelProfileDto) {
+  modelTestStatus.value = '';
+  if (profile) {
+    editingModel.value = {
+      id: profile.id,
+      name: profile.name,
+      baseUrl: profile.baseUrl,
+      apiKey: profile.apiKey,
+      modelId: profile.modelId,
+      isDefault: Boolean(profile.isDefault),
+    };
+  } else {
+    const cur = models.value.find((m) => m.id === selectedModelId.value) || models.value[0];
+    if (cur) {
+      editingModel.value = {
+        id: cur.id,
+        name: cur.name,
+        baseUrl: cur.baseUrl,
+        apiKey: cur.apiKey,
+        modelId: cur.modelId,
+        isDefault: Boolean(cur.isDefault),
+      };
+    } else {
+      resetNewModelForm();
+    }
+  }
+  showModelModal.value = true;
+}
+
+function resetNewModelForm() {
+  modelTestStatus.value = '';
+  editingModel.value = {
+    id: undefined,
+    name: '',
+    baseUrl: 'https://api.deepseek.com/v1',
+    apiKey: '',
+    modelId: 'deepseek-chat',
+    isDefault: models.value.length === 0,
+  };
+}
+
+async function handleSaveModel() {
+  try {
+    const res = await studioApi.saveModel(editingModel.value);
+    await studioApi.updateSettings(opencodeUrlInput.value);
+    await loadModels();
+    selectedModelId.value = res.model.id;
+    editingModel.value.id = res.model.id;
+    modelTestStatus.value = '✅ 模型配置已保存';
+    refreshHealth();
+  } catch (err) {
+    modelTestStatus.value = `❌ 保存失败：${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+async function handleDeleteModel(id: string) {
+  try {
+    await studioApi.deleteModel(id);
+    await loadModels();
+    resetNewModelForm();
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function handleTestModel() {
+  modelTesting.value = true;
+  modelTestStatus.value = '正在测试模型连通性...';
+  try {
+    const res = await studioApi.testModel({
+      id: editingModel.value.id,
+      baseUrl: editingModel.value.baseUrl,
+      apiKey: editingModel.value.apiKey,
+      modelId: editingModel.value.modelId,
+    });
+    if (res.ok) {
+      if (res.supportsTools) {
+        modelTestStatus.value = `✅ 连通正常 (${res.latencyMs} ms) · 已验证支持 Function Calling 工具调用（OpenCode 编排就绪）`;
+      } else {
+        modelTestStatus.value = `⚠️ 基础对话连通 (${res.latencyMs} ms)，但工具调用检测异常：${res.toolsWarning || '可能不支持 Function Calling'}`;
+      }
+    } else {
+      modelTestStatus.value = `❌ 连通失败 (${res.latencyMs} ms): ${res.error}`;
+    }
+  } catch (err) {
+    modelTestStatus.value = `❌ 请求异常: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    modelTesting.value = false;
+  }
+}
+
+async function openArtifactPreview(artifact: GeneratedArtifact) {
+  if (!currentConv.value) return;
+  showPreviewModal.value = true;
+  previewLoading.value = true;
+  previewFilter.value = '';
+  previewExcelData.value = null;
+  previewDocData.value = null;
+  try {
+    const res = await studioApi.previewArtifact(currentConv.value.id, artifact.id, 200);
+    if (res.docPreview) {
+      previewDocData.value = {
+        artifact: res.artifact,
+        ...res.docPreview,
+      };
+    } else if (res.preview) {
+      previewExcelData.value = {
+        artifact: res.artifact,
+        ...res.preview,
+      };
+    }
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err));
+    showPreviewModal.value = false;
+  } finally {
+    previewLoading.value = false;
+  }
+}
+
+onMounted(async () => {
+  await Promise.all([loadModels(), loadConversations(), refreshHealth()]);
+  if (conversations.value.length > 0) {
+    await selectConversation(conversations.value[0].id);
+  } else {
+    await handleNewConversation();
+  }
+});
+</script>
+
+<template>
+  <div class="studio-layout">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-title">
+          <span>SFPM × OpenCode</span>
+          <span class="brand-badge">Suite v2</span>
+        </div>
+        <div class="brand-sub">COSMIC · 需求文档 · 架构图全链路智能体</div>
+      </div>
+
+      <button class="new-chat-btn" @click="handleNewConversation">
+        <span>＋ 新建智能交付会话</span>
+      </button>
+
+      <div class="conv-list">
+        <div
+          v-for="c in conversations"
+          :key="c.id"
+          class="conv-item"
+          :class="{ active: currentConv?.id === c.id }"
+          @click="selectConversation(c.id)"
+        >
+          <div class="conv-item-main">
+            <div class="conv-item-title">{{ c.title }}</div>
+            <div class="conv-item-meta">
+              <span v-if="c.isRunning" class="pulsing" style="color: #60a5fa">● 编排中</span>
+              <span v-else>{{ formatTime(c.updatedAt) }}</span>
+              <span class="conv-token-badge" title="该对话累计消耗 Token">
+                🪙 {{ (c.totalTokenUsage?.totalTokens || 0).toLocaleString() }}
+              </span>
+              <span v-if="c.artifactCount > 0">📦{{ c.artifactCount }}</span>
+            </div>
+          </div>
+          <button class="conv-del-btn" title="删除对话" @click="handleDeleteConversation(c.id, $event)">
+            ✕
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="global-token-box">
+          <div style="display: flex; justify-content: space-between; font-weight: 600">
+            <span>🪙 全部对话总消耗</span>
+            <span style="color: #93c5fd">{{ (globalTokenUsage.totalTokens || 0).toLocaleString() }} tokens</span>
+          </div>
+          <div class="global-token-row">
+            <span>输入 {{ (globalTokenUsage.promptTokens || 0).toLocaleString() }}</span>
+            <span>输出 {{ (globalTokenUsage.completionTokens || 0).toLocaleString() }}</span>
+            <span>请求 {{ globalTokenUsage.requestCount || 0 }} 次</span>
+          </div>
+        </div>
+
+        <div class="runtime-pill" @click="showRuntimeModal = true">
+          <div>
+            <span
+              class="status-dot"
+              :class="health?.opencode?.healthy ? 'online' : 'offline'"
+            ></span>
+            <span>
+              OpenCode {{ health?.opencode?.healthy ? `v${health?.opencode?.version || '在线'}` : '未连接' }}
+            </span>
+          </div>
+          <span style="font-size: 11px; color: #93c5fd">7 Agents ▸</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Chat Area -->
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="conv-heading">{{ currentConv?.title || '新 SFPM 智能交付会话' }}</div>
+          <div
+            v-if="currentConv"
+            class="token-chip"
+            title="点击查看本对话逐轮 Token 消耗明细"
+            @click="showTokenModal = true"
+          >
+            <span>
+              🪙 本对话 Token:
+              <strong>{{ (currentConv.totalTokenUsage?.totalTokens || 0).toLocaleString() }}</strong>
+            </span>
+            <span class="token-chip-sub">
+              输入 {{ (currentConv.totalTokenUsage?.promptTokens || 0).toLocaleString() }} · 输出
+              {{ (currentConv.totalTokenUsage?.completionTokens || 0).toLocaleString() }}
+              <template v-if="currentConv.totalTokenUsage?.cacheReadTokens">
+                · 缓存 {{ currentConv.totalTokenUsage.cacheReadTokens.toLocaleString() }}
+              </template>
+              · {{ currentConv.totalTokenUsage?.requestCount || 0 }} 次 ▸
+            </span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button class="btn" title="查看本会话已上传的文件与各阶段产出物" @click="openAssetsDrawer">
+            📁 会话资产 ({{ totalSessionAssetsCount }})
+          </button>
+          <select v-model="selectedModelId" class="model-select" title="选择当前对话使用的模型">
+            <option v-for="m in models" :key="m.id" :value="m.id">
+              🤖 {{ m.name }} ({{ m.modelId }})
+            </option>
+          </select>
+          <button class="btn" @click="openModelModal()">⚙ 模型配置</button>
+        </div>
+      </header>
+
+      <!-- Messages Scroll -->
+      <div ref="chatScrollEl" class="chat-scroll">
+        <div class="chat-container">
+          <!-- Empty Welcome State -->
+          <div v-if="!currentConv?.messages?.length" class="welcome-card">
+            <h2 class="welcome-title">欢迎使用 SFPM × OpenCode 全链路智能交付会话</h2>
+            <div class="welcome-desc">
+              同一会话同时支持 <strong>① COSMIC 功能点生成</strong>、<strong>② 需求规格说明书（Doc1/Doc2 Word）生成</strong> 与
+              <strong>③ 系统功能架构图 / 用例图 / 时序图生成与审图</strong>。既可<strong>单独发起任意一项任务</strong>（缺文件或需选字段时智能体会主动询问并给出推荐选项），也可<strong>在同会话内从 COSMIC 一路接力生成需求文档与含图终版 Word</strong>！
+            </div>
+
+            <div class="agent-flow-grid">
+              <div class="agent-flow-box">
+                <div class="agent-flow-name">主控：sfpm-orchestrator</div>
+                <div class="agent-flow-text">全能交付总管：跨阶段资产识别、缺件提醒、推荐参数确认、上下游变更同步联动</div>
+              </div>
+              <div class="agent-flow-box">
+                <div class="agent-flow-name">分队1：COSMIC 度量组</div>
+                <div class="agent-flow-text">architect + builder + reviewer：默认锁死 2~7 列原文，高精度拆解与多轮局部修订</div>
+              </div>
+              <div class="agent-flow-box">
+                <div class="agent-flow-name">分队2：需求文档撰写组</div>
+                <div class="agent-flow-text">req-architect + req-writer：支持 Doc1 综述+明细表 / Doc2 规约要素重写及章节局部改稿</div>
+              </div>
+              <div class="agent-flow-box">
+                <div class="agent-flow-name">分队3：架构与 UML 制图组</div>
+                <div class="agent-flow-text">diagram-designer：1280×720 架构图、PlantUML 用例图/时序图在线审图及一键嵌入 Word</div>
+              </div>
+            </div>
+
+            <div class="welcome-actions">
+              <button class="btn btn-primary" @click="triggerFileSelect('.xlsx,.xls')">
+                📊 上传 Excel 做 COSMIC 生成
+              </button>
+              <button
+                class="btn"
+                @click="
+                  triggerFileSelect(
+                    '.xlsx,.xls,.docx',
+                    '我想生成软件需求规格说明书，请帮我检查已上传文件并推荐生成字段与配置',
+                  )
+                "
+              >
+                📘 上传 Excel/模板 生成需求文档
+              </button>
+              <button
+                class="btn"
+                @click="
+                  triggerFileSelect(
+                    '.xlsx,.xls',
+                    '我想基于上传的 Excel 生成系统功能架构图、用例图和时序图，请帮我确认生成配置',
+                  )
+                "
+              >
+                🎨 上传 Excel 生成架构图/UML
+              </button>
+              <button class="btn" @click="handleAttachSampleExcel">
+                ✨ 载入标准 14 列示例 Excel 体验全链路
+              </button>
+            </div>
+          </div>
+
+          <!-- Conversation Messages -->
+          <div
+            v-for="msg in currentConv?.messages || []"
+            :key="msg.id"
+            class="msg-row"
+            :class="msg.role"
+          >
+            <div class="msg-bubble">
+              <div v-if="msg.role === 'assistant'" class="msg-header">
+                <span>
+                  <strong>OpenCode · sfpm-orchestrator</strong>
+                  <span v-if="msg.modelDisplayName"> · {{ msg.modelDisplayName }}</span>
+                </span>
+                <span>
+                  <span v-if="msg.status === 'streaming'" class="pulsing" style="color: #2563eb">
+                    ● 正在思考与编排...
+                  </span>
+                  <span v-else-if="msg.tokenUsage?.totalTokens">
+                    {{ msg.tokenUsage.totalTokens.toLocaleString() }} tokens
+                  </span>
+                </span>
+              </div>
+
+              <!-- User Attachments -->
+              <div v-if="msg.attachments?.length" class="user-attachments">
+                <div v-for="att in msg.attachments" :key="att.id" class="file-chip">
+                  <span>{{ att.fileKind === 'docx-template' ? '📝' : '📊' }} {{ att.originalName }}</span>
+                  <span style="opacity: 0.8">({{ formatBytes(att.sizeBytes) }})</span>
+                </div>
+              </div>
+
+              <!-- OpenCode Agent & MCP Tool Orchestration Trace -->
+              <div v-if="msg.role === 'assistant' && msg.traces?.length" class="trace-panel">
+                <div class="trace-summary" @click="toggleTrace(msg.id)">
+                  <span>
+                    ⚡ OpenCode 智能体编排轨迹（{{ msg.traces.length }} 步操作
+                    <template v-if="msg.traces.some((t) => t.kind === 'subagent')">
+                      · 含 {{ msg.traces.filter((t) => t.kind === 'subagent').length }} 次子智能体委派
+                    </template>
+                    ）
+                  </span>
+                  <span>{{ isTraceExpanded(msg.id, msg.status) ? '收起 ▴' : '展开详情 ▾' }}</span>
+                </div>
+
+                <div v-if="isTraceExpanded(msg.id, msg.status)" class="trace-list">
+                  <div
+                    v-for="tr in msg.traces"
+                    :key="tr.id"
+                    class="trace-item"
+                    :class="tr.status"
+                  >
+                    <div class="trace-item-head">
+                      <span>
+                        <span v-if="tr.status === 'running'" class="pulsing">⏳ </span>
+                        <span v-else-if="tr.status === 'completed'">✅ </span>
+                        <span v-else>❌ </span>
+                        {{ tr.title }}
+                      </span>
+                      <span v-if="tr.finishedAt" style="color: #64748b; font-weight: 400">
+                        {{ ((tr.finishedAt - tr.startedAt) / 1000).toFixed(1) }}s
+                      </span>
+                    </div>
+                    <div v-if="tr.inputPreview" class="trace-item-detail">
+                      入参: {{ tr.inputPreview }}
+                    </div>
+                    <div v-if="tr.outputPreview" class="trace-item-detail">
+                      返回: {{ tr.outputPreview }}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Message Content -->
+              <div v-if="msg.role === 'user'" style="white-space: pre-wrap">{{ msg.content }}</div>
+              <div
+                v-else
+                class="markdown-body"
+                v-html="renderMarkdown(msg.content || (msg.status === 'streaming' ? '正在调度工具与智能体处理中…' : ''))"
+              ></div>
+
+              <div
+                v-if="msg.error && msg.status === 'error'"
+                style="margin-top: 10px; color: #dc2626; font-size: 13px"
+              >
+                ⚠️ {{ msg.error }}
+              </div>
+
+              <!-- Interactive Option Confirmation Card (Slot-Filling & Missing File Shortcuts) -->
+              <div v-if="msg.optionCard" class="option-card">
+                <div class="option-card-title">✨ {{ msg.optionCard.title }}</div>
+                <div v-if="msg.optionCard.description" class="option-card-desc">
+                  {{ msg.optionCard.description }}
+                </div>
+                <div class="option-btn-grid">
+                  <button
+                    v-for="(opt, oIdx) in msg.optionCard.options"
+                    :key="oIdx"
+                    class="option-btn"
+                    :class="{ primary: opt.primary }"
+                    :disabled="isStreaming"
+                    @click="handleOptionItemClick(opt)"
+                  >
+                    <span>{{ opt.label }}</span>
+                    <span v-if="opt.description" class="option-btn-sub">{{ opt.description }}</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Multi-Type Generated Artifact Cards -->
+              <template v-for="art in msg.artifacts || []" :key="art.id">
+                <!-- 1. COSMIC Excel Artifact Card -->
+                <div
+                  v-if="(!art.artifactType || art.artifactType === 'cosmic-excel') && art.stats"
+                  class="artifact-card"
+                >
+                  <div class="artifact-top">
+                    <div class="artifact-title">
+                      <span>📗 {{ art.fileName }}</span>
+                      <span class="badge-ver">COSMIC v{{ art.version }}</span>
+                      <span v-if="art.stats.validationPassed" class="badge-pass">
+                        ✓ COSMIC 强校验通过
+                      </span>
+                    </div>
+                    <span v-if="art.note" style="font-size: 12px; color: #475569">{{ art.note }}</span>
+                  </div>
+
+                  <div class="artifact-stats">
+                    <div class="stat-box">
+                      输入需求: <strong>{{ art.stats.inputRowCount }}</strong> 条
+                    </div>
+                    <div class="stat-box">
+                      功能过程: <strong>{{ art.stats.functionalProcessCount }}</strong> 个
+                    </div>
+                    <div class="stat-box">
+                      总功能点数: <strong>{{ art.stats.totalCfp }} CFP</strong>
+                    </div>
+                    <div class="stat-box">
+                      移动分布:
+                      <strong>
+                        E:{{ art.stats.moveCounts.E }} / R:{{ art.stats.moveCounts.R }} / W:{{
+                          art.stats.moveCounts.W
+                        }}
+                        / X:{{ art.stats.moveCounts.X }}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <div class="artifact-actions">
+                    <a
+                      class="btn btn-primary btn-sm"
+                      :href="studioApi.getArtifactDownloadUrl(currentConv!.id, art.id)"
+                      style="text-decoration: none"
+                    >
+                      ⬇ 下载 Excel
+                    </a>
+                    <button class="btn btn-sm" @click="openArtifactPreview(art)">
+                      👁 在线预览拆分表
+                    </button>
+                    <button class="btn btn-sm" @click="askRevisionOnArtifact(art)">
+                      💬 提修改意见
+                    </button>
+                    <button
+                      class="btn btn-sm"
+                      style="border-color: #6366f1; color: #4338ca"
+                      :disabled="isStreaming"
+                      @click="
+                        applyQuickPrompt(
+                          '现在我想基于这个会话生成的 COSMIC 结果生成软件需求规格说明书，请帮我检查是否需要上传模板并确认生成字段',
+                          true,
+                        )
+                      "
+                    >
+                      📘 接力生成需求文档 ▸
+                    </button>
+                    <button
+                      class="btn btn-sm"
+                      style="border-color: #0284c7; color: #0369a1"
+                      :disabled="isStreaming"
+                      @click="
+                        applyQuickPrompt(
+                          '现在请基于当前会话最新生成的 COSMIC 结果帮我生成架构图和 UML 图，请先与我确认画图范围与配置',
+                          true,
+                        )
+                      "
+                    >
+                      🎨 接力生成架构图 ▸
+                    </button>
+                  </div>
+                </div>
+
+                <!-- 2. Requirement Document Word (.docx) Artifact Card -->
+                <div
+                  v-else-if="art.artifactType === 'requirement-docx' && art.docStats"
+                  class="artifact-card docx-card"
+                >
+                  <div class="artifact-top">
+                    <div class="artifact-title" style="color: #312e81">
+                      <span>📘 {{ art.fileName }}</span>
+                      <span class="badge-ver">Word v{{ art.version }}</span>
+                      <span class="badge-ver">{{ art.docStats.docMode.toUpperCase() }}</span>
+                      <span v-if="art.docStats.validationPassed" class="badge-pass">
+                        ✓ 章节规约校验通过
+                      </span>
+                    </div>
+                    <span v-if="art.note" style="font-size: 12px; color: #475569">{{ art.note }}</span>
+                  </div>
+
+                  <div class="artifact-stats">
+                    <div class="stat-box">
+                      章节总数: <strong>{{ art.docStats.totalSections }}</strong> 节
+                    </div>
+                    <div class="stat-box">
+                      正文总字数: <strong>{{ art.docStats.totalWords.toLocaleString() }}</strong> 字
+                    </div>
+                    <div class="stat-box">
+                      已嵌设计图: <strong>{{ art.docStats.embeddedDiagramCount }}</strong> 张
+                    </div>
+                    <div class="stat-box">
+                      所用模板: <strong>{{ art.docStats.templateUsed }}</strong>
+                    </div>
+                  </div>
+
+                  <div class="artifact-actions">
+                    <a
+                      class="btn btn-primary btn-sm"
+                      :href="studioApi.getArtifactDownloadUrl(currentConv!.id, art.id)"
+                      style="text-decoration: none; background: #4f46e5; border-color: #4f46e5"
+                    >
+                      ⬇ 下载 Word (.docx)
+                    </a>
+                    <button class="btn btn-sm" @click="openArtifactPreview(art)">
+                      👁 在线预览章节与表格
+                    </button>
+                    <button class="btn btn-sm" @click="askRevisionOnArtifact(art)">
+                      💬 修改某章节内容
+                    </button>
+                    <button
+                      class="btn btn-sm"
+                      style="border-color: #0284c7; color: #0369a1"
+                      :disabled="isStreaming"
+                      @click="
+                        applyQuickPrompt(
+                          '请继续基于当前数据生成系统功能架构图、业务用例图和时序图，画好确认后帮我嵌入这份需求文档',
+                          true,
+                        )
+                      "
+                    >
+                      🎨 继续生成架构图/UML ▸
+                    </button>
+                  </div>
+                </div>
+
+                <!-- 3. Architecture & UML Interactive Diagram Review Card -->
+                <div
+                  v-else-if="art.artifactType === 'diagram-bundle' && art.diagramStats"
+                  class="artifact-card diagram-card"
+                >
+                  <div class="artifact-top">
+                    <div class="artifact-title" style="color: #0c4a6e">
+                      <span>🎨 系统架构与 UML 在线审图台（共 {{ art.diagramStats.totalDiagrams }} 张）</span>
+                      <span class="badge-ver">图集 v{{ art.version }}</span>
+                      <span class="badge-pass">✓ 语法与防溢出强校验通过</span>
+                    </div>
+                    <span v-if="art.note" style="font-size: 12px; color: #475569">{{ art.note }}</span>
+                  </div>
+
+                  <div class="inline-diagrams-list">
+                    <div
+                      v-for="diag in art.diagramStats.items"
+                      :key="`${art.id}_${diag.diagramId}`"
+                      class="diagram-item-box"
+                    >
+                      <div class="diagram-item-header">
+                        <div>
+                          <strong style="font-size: 13.5px; color: #0f172a">
+                            [{{
+                              diag.kind === 'ARCHITECTURE'
+                                ? '功能架构图'
+                                : diag.kind === 'SEQUENCE'
+                                  ? '业务时序图'
+                                  : '业务用例图'
+                            }}]
+                            {{ diag.title }}
+                          </strong>
+                          <span style="font-size: 11.5px; color: #64748b; margin-left: 8px">
+                            ID: <code>{{ diag.diagramId }}</code> · v{{ diag.revisionNo }}
+                          </span>
+                        </div>
+                        <div style="display: flex; gap: 6px">
+                          <button class="btn btn-sm" @click="fullscreenDiagram = diag">
+                            🔍 放大审图
+                          </button>
+                          <button
+                            class="btn btn-sm"
+                            @click="toggleDiagramCode(`${art.id}_${diag.diagramId}`)"
+                          >
+                            {{ showCodeForDiagram[`${art.id}_${diag.diagramId}`] ? '查看渲染图' : '查看源码' }}
+                          </button>
+                          <button class="btn btn-sm" @click="askDiagramRevision(diag)">
+                            💬 改这张图
+                          </button>
+                        </div>
+                      </div>
+
+                      <!-- Source Code View -->
+                      <pre
+                        v-if="showCodeForDiagram[`${art.id}_${diag.diagramId}`]"
+                        style="
+                          max-height: 280px;
+                          overflow: auto;
+                          background: #0f172a;
+                          color: #e2e8f0;
+                          padding: 12px;
+                          border-radius: 8px;
+                          font-size: 12px;
+                        "
+                      >{{ diag.diagramCode }}</pre>
+
+                      <!-- Visual Render View -->
+                      <div v-else-if="diag.diagramSyntax === 'html'" class="html-arch-viewport">
+                        <div class="html-arch-scale-box">
+                          <iframe
+                            class="html-arch-iframe"
+                            sandbox="allow-same-origin"
+                            :srcdoc="diag.diagramCode"
+                          ></iframe>
+                        </div>
+                      </div>
+                      <div
+                        v-else
+                        class="svg-diagram-viewport"
+                        v-html="renderOfflineDiagramSvg(diag.diagramSyntax, diag.diagramCode)"
+                      ></div>
+                    </div>
+                  </div>
+
+                  <div class="artifact-actions">
+                    <a
+                      class="btn btn-primary btn-sm"
+                      :href="studioApi.getArtifactDownloadUrl(currentConv!.id, art.id)"
+                      style="text-decoration: none; background: #0284c7; border-color: #0284c7"
+                    >
+                      ⬇ 下载离线完整图集 (.html)
+                    </a>
+                    <button
+                      v-if="currentConv?.artifacts?.some((a) => a.artifactType === 'requirement-docx')"
+                      class="btn btn-sm"
+                      style="border-color: #4f46e5; color: #4338ca"
+                      :disabled="isStreaming"
+                      @click="
+                        applyQuickPrompt(
+                          '当前所有图表已确认，请将这组图表高清嵌入刚才的需求规格说明书对应章节，导出含图终版 Word 文档',
+                          true,
+                        )
+                      "
+                    >
+                      📄 一键将全部图嵌入需求文档导出含图版 Word
+                    </button>
+                  </div>
+                </div>
+              </template>
+
+              <!-- Per-Turn Token Usage Footer inside Assistant Bubble -->
+              <div
+                v-if="msg.role === 'assistant' && (msg.tokenUsage?.totalTokens || msg.tokenUsage?.requestCount)"
+                class="msg-token-bar"
+              >
+                <span class="msg-token-pill">
+                  🪙 本轮总计: <strong>{{ (msg.tokenUsage?.totalTokens || 0).toLocaleString() }}</strong> tokens
+                </span>
+                <span class="msg-token-pill">
+                  输入(Prompt): {{ (msg.tokenUsage?.promptTokens || 0).toLocaleString() }}
+                </span>
+                <span class="msg-token-pill">
+                  输出(Completion): {{ (msg.tokenUsage?.completionTokens || 0).toLocaleString() }}
+                </span>
+                <span v-if="msg.tokenUsage?.cacheReadTokens" class="msg-token-pill" style="color: #16a34a">
+                  缓存命中: {{ msg.tokenUsage.cacheReadTokens.toLocaleString() }}
+                </span>
+                <span v-if="msg.tokenUsage?.reasoningTokens" class="msg-token-pill">
+                  思考推理: {{ msg.tokenUsage.reasoningTokens.toLocaleString() }}
+                </span>
+                <span class="msg-token-pill">
+                  LLM 调用: {{ msg.tokenUsage?.requestCount || 0 }} 次{{ msg.tokenUsage?.estimated ? ' (估算)' : '' }}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Chat Composer -->
+      <div class="composer-wrap">
+        <div
+          class="composer-box"
+          :class="{ dragging: isDragging }"
+          @dragover.prevent="isDragging = true"
+          @dragleave.prevent="isDragging = false"
+          @drop.prevent="handleDrop"
+        >
+          <div v-if="pendingAttachments.length > 0" class="pending-files">
+            <div v-for="att in pendingAttachments" :key="att.id" class="pending-pill">
+              <span>
+                {{ att.fileKind === 'docx-template' ? '📝 Word模板:' : '📊 Excel:' }}
+                {{ att.originalName }} ({{ formatBytes(att.sizeBytes) }})
+              </span>
+              <button title="移除附件" @click="removePendingAttachment(att.id)">✕</button>
+            </div>
+          </div>
+
+          <textarea
+            ref="textareaEl"
+            v-model="inputText"
+            class="composer-textarea"
+            placeholder="上传或拖拽 Excel (.xlsx) / Word模板 (.docx) 到此处；可做 COSMIC 拆分、生成需求规格说明书、画架构图/用例图/时序图，或对任一产出物提修改意见..."
+            @keydown="handleKeydown"
+          ></textarea>
+
+          <div class="composer-toolbar">
+            <div class="quick-prompts">
+              <input
+                ref="fileInputEl"
+                type="file"
+                :accept="fileInputAccept"
+                multiple
+                style="display: none"
+                @change="handleFileInputChange"
+              />
+              <button
+                class="btn btn-sm"
+                :disabled="isUploading || isStreaming"
+                @click="triggerFileSelect('.xlsx,.xls,.docx')"
+              >
+                {{ isUploading ? '上传中...' : '📎 上传 Excel / Word模板' }}
+              </button>
+              <span
+                class="prompt-chip"
+                @click="applyQuickPrompt('请帮我把这个 Excel 进行 COSMIC 生成（默认拿第 2~7 列生成）')"
+              >
+                COSMIC 生成
+              </span>
+              <span
+                class="prompt-chip"
+                @click="applyQuickPrompt('我想生成需求规格说明书，请检查当前会话文件并向我确认生成字段与模板配置')"
+              >
+                生成需求规格说明书
+              </span>
+              <span
+                class="prompt-chip"
+                @click="applyQuickPrompt('请帮我生成系统功能架构图、业务用例图和时序图，先向我确认画图范围')"
+              >
+                生成架构图 / UML
+              </span>
+            </div>
+
+            <div>
+              <button v-if="isStreaming" class="btn btn-danger" @click="handleAbort">
+                ⏹ 停止生成
+              </button>
+              <button
+                v-else
+                class="btn btn-primary"
+                :disabled="!inputText.trim() && pendingAttachments.length === 0"
+                @click="handleSend"
+              >
+                发送 ↵
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Workspace Assets & Lineage Drawer Modal -->
+    <div v-if="showAssetsModal" class="modal-backdrop" @click.self="showAssetsModal = false">
+      <div class="modal-card wide" style="max-width: 860px">
+        <div class="modal-header">
+          <span>📁 本会话工作区文件资产与上下游接力台账</span>
+          <button class="btn btn-sm" @click="showAssetsModal = false">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div
+            v-for="(warn, wIdx) in workspaceAssets?.staleDownstreamWarnings || []"
+            :key="wIdx"
+            class="stale-alert"
+          >
+            ⚠️ {{ warn }}
+            <button
+              class="btn btn-sm"
+              style="margin-left: 10px"
+              @click="
+                showAssetsModal = false;
+                applyQuickPrompt('上游 COSMIC 数据已更新，请帮我同步更新刚才的需求规格说明书和相关图表', true);
+              "
+            >
+              一键同步刷新
+            </button>
+          </div>
+
+          <div class="asset-group">
+            <div class="asset-group-title">
+              1. 已上传源文件（Excel 数据表 {{ workspaceAssets?.uploadedExcels.length || 0 }} 份 · Word 模板
+              {{ workspaceAssets?.uploadedWordTemplates.length || 0 }} 份）
+            </div>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap">
+              <span
+                v-for="f in workspaceAssets?.uploadedExcels || []"
+                :key="f.relativePath"
+                class="msg-token-pill"
+              >
+                📊 {{ f.fileName }} ({{ formatBytes(f.sizeBytes) }})
+              </span>
+              <span
+                v-for="f in workspaceAssets?.uploadedWordTemplates || []"
+                :key="f.relativePath"
+                class="msg-token-pill"
+              >
+                📝 {{ f.fileName }} ({{ formatBytes(f.sizeBytes) }})
+              </span>
+              <span
+                v-if="!workspaceAssets?.uploadedExcels.length && !workspaceAssets?.uploadedWordTemplates.length"
+                style="color: #64748b; font-size: 12.5px"
+              >
+                暂无上传文件
+              </span>
+            </div>
+            <div style="margin-top: 10px; display: flex; gap: 8px">
+              <button class="btn btn-sm" @click="showAssetsModal = false; triggerFileSelect('.xlsx,.xls')">
+                ＋ 上传 Excel
+              </button>
+              <button class="btn btn-sm" @click="showAssetsModal = false; triggerFileSelect('.docx')">
+                ＋ 上传 Word 模板 (.docx)
+              </button>
+              <a class="btn btn-sm" href="/api/sample-docx" style="text-decoration: none">
+                ⬇ 下载标准 Word 模板示例
+              </a>
+            </div>
+          </div>
+
+          <div class="asset-group">
+            <div class="asset-group-title">
+              2. 已生成的 COSMIC 结果表（{{ workspaceAssets?.generatedCosmicExcels.length || 0 }} 个版本）
+            </div>
+            <div v-for="c in workspaceAssets?.generatedCosmicExcels || []" :key="c.id" style="font-size: 13px; margin-bottom: 6px">
+              📗 <strong>v{{ c.version }}</strong> · {{ c.fileName }}（{{ c.totalCfp }} CFP）
+              <a
+                :href="studioApi.getArtifactDownloadUrl(currentConv!.id, c.id)"
+                style="margin-left: 10px; color: #2563eb"
+              >
+                下载
+              </a>
+            </div>
+            <div v-if="!workspaceAssets?.generatedCosmicExcels.length" style="color: #64748b; font-size: 12.5px">
+              尚未生成 COSMIC 结果
+            </div>
+          </div>
+
+          <div class="asset-group">
+            <div class="asset-group-title">
+              3. 已生成的需求规格说明书 Word（{{ workspaceAssets?.generatedRequirementDocs.length || 0 }} 个版本）
+            </div>
+            <div v-for="d in workspaceAssets?.generatedRequirementDocs || []" :key="d.id" style="font-size: 13px; margin-bottom: 6px">
+              📘 <strong>v{{ d.version }}</strong> · {{ d.fileName }}（{{ d.docStats?.totalSections }} 节 · 嵌图
+              {{ d.docStats?.embeddedDiagramCount }} 张）
+              <a
+                :href="studioApi.getArtifactDownloadUrl(currentConv!.id, d.id)"
+                style="margin-left: 10px; color: #2563eb"
+              >
+                下载
+              </a>
+            </div>
+            <div v-if="!workspaceAssets?.generatedRequirementDocs.length" style="color: #64748b; font-size: 12.5px">
+              尚未生成需求文档
+            </div>
+          </div>
+
+          <div class="asset-group" style="margin-bottom: 0">
+            <div class="asset-group-title">
+              4. 当前工作区架构图与 UML 设计图（{{ workspaceAssets?.activeDiagrams.length || 0 }} 张）
+            </div>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap">
+              <span v-for="dg in workspaceAssets?.activeDiagrams || []" :key="dg.diagramId" class="msg-token-pill">
+                🎨 [{{ dg.diagramId }}] {{ dg.title }} (v{{ dg.revisionNo }})
+              </span>
+              <span v-if="!workspaceAssets?.activeDiagrams.length" style="color: #64748b; font-size: 12.5px">
+                尚未生成设计图
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Model Configuration Modal -->
+    <div v-if="showModelModal" class="modal-backdrop" @click.self="showModelModal = false">
+      <div class="modal-card">
+        <div class="modal-header">
+          <span>⚙ 模型配置与管理（支持 OpenAI 兼容接口）</span>
+          <button class="btn btn-sm" @click="showModelModal = false">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div style="margin-bottom: 16px">
+            <div
+              style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px"
+            >
+              <strong style="font-size: 13.5px">已配置的模型列表</strong>
+              <button class="btn btn-sm" @click="resetNewModelForm">＋ 新增模型</button>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 8px">
+              <div
+                v-for="m in models"
+                :key="m.id"
+                class="btn btn-sm"
+                :style="{
+                  borderColor: editingModel.id === m.id ? '#2563eb' : '',
+                  background: editingModel.id === m.id ? '#eff6ff' : '',
+                }"
+                @click="openModelModal(m)"
+              >
+                <span>{{ m.name }} ({{ m.modelId }})</span>
+                <span v-if="m.isDefault" style="color: #2563eb; font-weight: 700">[默认]</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div class="form-field">
+              <label>显示名称</label>
+              <input v-model="editingModel.name" placeholder="如 DeepSeek V3 / Qwen-Plus" />
+            </div>
+            <div class="form-field">
+              <label>上游模型标识 (Model ID)</label>
+              <input v-model="editingModel.modelId" placeholder="如 deepseek-chat / qwen-plus / gpt-4o" />
+            </div>
+            <div class="form-field full">
+              <label>API Base URL (OpenAI 兼容地址)</label>
+              <input v-model="editingModel.baseUrl" placeholder="如 https://api.deepseek.com/v1" />
+            </div>
+            <div class="form-field full">
+              <label>API Key</label>
+              <input
+                v-model="editingModel.apiKey"
+                type="password"
+                placeholder="输入 API Key（已保存时显示 ********）"
+              />
+            </div>
+            <div class="form-field full">
+              <label style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer">
+                <input v-model="editingModel.isDefault" type="checkbox" style="height: auto" />
+                设为新建对话的默认模型
+              </label>
+            </div>
+            <div class="form-field full" style="border-top: 1px solid #e2e8f0; padding-top: 12px">
+              <label>本地 OpenCode Serve 地址</label>
+              <input v-model="opencodeUrlInput" placeholder="http://127.0.0.1:4096" />
+            </div>
+          </div>
+
+          <div
+            v-if="modelTestStatus"
+            style="margin-top: 12px; padding: 8px 12px; border-radius: 8px; background: #f8fafc; font-size: 13px"
+          >
+            {{ modelTestStatus }}
+          </div>
+
+          <div style="margin-top: 16px; display: flex; justify-content: space-between; gap: 10px">
+            <div>
+              <button
+                v-if="editingModel.id && models.length > 1"
+                class="btn btn-danger"
+                @click="handleDeleteModel(editingModel.id)"
+              >
+                删除此模型
+              </button>
+            </div>
+            <div style="display: flex; gap: 10px">
+              <button class="btn" :disabled="modelTesting" @click="handleTestModel">
+                {{ modelTesting ? '测试中...' : '🔌 测试连通性' }}
+              </button>
+              <button class="btn btn-primary" @click="handleSaveModel">保存配置</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- OpenCode Runtime & Agent Orchestration Inspector Modal -->
+    <div v-if="showRuntimeModal" class="modal-backdrop" @click.self="showRuntimeModal = false">
+      <div class="modal-card">
+        <div class="modal-header">
+          <span>🧠 OpenCode 运行态与 7 智能体全链路编排拓扑</span>
+          <button class="btn btn-sm" @click="showRuntimeModal = false">关闭</button>
+        </div>
+        <div class="modal-body" style="font-size: 13.5px; line-height: 1.6">
+          <div style="margin-bottom: 14px">
+            <strong>OpenCode Serve 状态：</strong>
+            <span v-if="health?.opencode?.healthy" style="color: #16a34a; font-weight: 700">
+              在线 (v{{ health.opencode.version }})
+            </span>
+            <span v-else style="color: #dc2626; font-weight: 700">
+              离线 ({{ health?.opencode?.error || '请运行 start-opencode-serve.ps1 启动 :4096' }})
+            </span>
+            <button class="btn btn-sm" style="margin-left: 10px" @click="refreshHealth">刷新状态</button>
+          </div>
+
+          <div style="margin-bottom: 14px">
+            <strong>已注入的自定义 Agents（1 主控 + 3 支专业分队）：</strong>
+            <ul>
+              <li v-for="ag in health?.opencode?.agents || []" :key="ag.name">
+                <code>{{ ag.name }}</code> ({{ ag.mode }}) — {{ ag.description }}
+              </li>
+            </ul>
+          </div>
+
+          <div style="margin-bottom: 14px">
+            <strong>已挂载的 MCP Server：</strong>
+            <ul>
+              <li v-for="(st, name) in health?.opencode?.mcpServers || {}" :key="name">
+                <code>{{ name }}</code> — 状态: <strong>{{ st.status }}</strong>
+              </li>
+            </ul>
+          </div>
+
+          <div>
+            <strong>已加载的 3 大领域 Skills：</strong>
+            <ul>
+              <li v-for="sk in health?.opencode?.skills || []" :key="sk.name">
+                <code>{{ sk.name }}</code> — {{ sk.description }}
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Per-Conversation Token Usage Breakdown Modal -->
+    <div v-if="showTokenModal && currentConv" class="modal-backdrop" @click.self="showTokenModal = false">
+      <div class="modal-card wide" style="max-width: 900px">
+        <div class="modal-header">
+          <span>🪙 本对话 Token 消耗统计明细 — {{ currentConv.title }}</span>
+          <button class="btn btn-sm" @click="showTokenModal = false">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="token-kpi-grid">
+            <div class="token-kpi-card">
+              <div class="token-kpi-label">本对话总消耗 (Total)</div>
+              <div class="token-kpi-val" style="color: #2563eb">
+                {{ (currentConv.totalTokenUsage?.totalTokens || 0).toLocaleString() }}
+              </div>
+            </div>
+            <div class="token-kpi-card">
+              <div class="token-kpi-label">输入累计 (Prompt)</div>
+              <div class="token-kpi-val">
+                {{ (currentConv.totalTokenUsage?.promptTokens || 0).toLocaleString() }}
+              </div>
+            </div>
+            <div class="token-kpi-card">
+              <div class="token-kpi-label">输出累计 (Completion)</div>
+              <div class="token-kpi-val">
+                {{ (currentConv.totalTokenUsage?.completionTokens || 0).toLocaleString() }}
+              </div>
+            </div>
+            <div class="token-kpi-card">
+              <div class="token-kpi-label">缓存命中 / LLM 请求次数</div>
+              <div class="token-kpi-val" style="font-size: 17px">
+                {{ (currentConv.totalTokenUsage?.cacheReadTokens || 0).toLocaleString() }} /
+                {{ currentConv.totalTokenUsage?.requestCount || 0 }} 次
+              </div>
+            </div>
+          </div>
+
+          <div class="preview-table-wrap">
+            <table class="preview-table">
+              <thead>
+                <tr>
+                  <th style="min-width: 64px">轮次</th>
+                  <th>用户指令摘要</th>
+                  <th style="min-width: 140px">使用模型</th>
+                  <th style="min-width: 95px">输入 Token</th>
+                  <th style="min-width: 95px">输出 Token</th>
+                  <th style="min-width: 95px">缓存命中</th>
+                  <th style="min-width: 85px">调用次数</th>
+                  <th style="min-width: 105px">本轮总 Token</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="!turnTokenRows.length">
+                  <td colspan="8" style="text-align: center; color: #64748b; padding: 20px">
+                    当前对话尚未产生大模型调用
+                  </td>
+                </tr>
+                <tr v-for="tr in turnTokenRows" :key="tr.turnIndex">
+                  <td>第 {{ tr.turnIndex }} 轮</td>
+                  <td>{{ tr.userPrompt || '-' }}</td>
+                  <td>{{ tr.modelName }}</td>
+                  <td>{{ (tr.usage.promptTokens || 0).toLocaleString() }}</td>
+                  <td>{{ (tr.usage.completionTokens || 0).toLocaleString() }}</td>
+                  <td>{{ (tr.usage.cacheReadTokens || 0).toLocaleString() }}</td>
+                  <td>{{ tr.usage.requestCount || 0 }} 次</td>
+                  <td>
+                    <strong>{{ (tr.usage.totalTokens || 0).toLocaleString() }}</strong>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Excel / Word Document Online Preview Modal -->
+    <div v-if="showPreviewModal" class="modal-backdrop" @click.self="showPreviewModal = false">
+      <div class="modal-card wide">
+        <div class="modal-header">
+          <span v-if="previewExcelData">
+            📊 Excel 在线预览：{{ previewExcelData.artifact.fileName }}（共 {{ previewExcelData.totalRows }} 行）
+          </span>
+          <span v-else-if="previewDocData">
+            📘 Word 章节与表格预览：{{ previewDocData.artifact.fileName }}（共
+            {{ previewDocData.totalSections }} 节）
+          </span>
+          <span v-else>在线预览</span>
+          <div style="display: flex; gap: 10px; align-items: center">
+            <input
+              v-model="previewFilter"
+              placeholder="输入关键词筛选..."
+              style="height: 30px; padding: 0 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12.5px"
+            />
+            <button class="btn btn-sm" @click="showPreviewModal = false">关闭</button>
+          </div>
+        </div>
+        <div class="modal-body">
+          <div v-if="previewLoading" style="padding: 30px; text-align: center">正在加载预览数据...</div>
+
+          <!-- Excel Table Preview -->
+          <div v-else-if="previewExcelData" class="preview-table-wrap">
+            <table class="preview-table">
+              <thead>
+                <tr>
+                  <th style="min-width: 50px">#</th>
+                  <th v-for="h in previewExcelData.headers" :key="h">{{ h }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(row, idx) in filteredPreviewRows" :key="idx">
+                  <td>{{ idx + 1 }}</td>
+                  <td v-for="h in previewExcelData.headers" :key="h">{{ row[h] }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Requirement Docx Structured Preview -->
+          <div v-else-if="previewDocData" style="max-height: 68vh; overflow-y: auto">
+            <div v-for="sec in filteredDocSections" :key="sec.sectionId" class="doc-section-card">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px">
+                <strong :style="{ fontSize: `${Math.max(14, 19 - sec.level)}px`, color: '#1e3a8a' }">
+                  {{ sec.numberLabel }} {{ sec.title }}
+                </strong>
+                <button
+                  class="btn btn-sm"
+                  @click="
+                    showPreviewModal = false;
+                    applyQuickPrompt(`请修改需求文档第 ${sec.numberLabel} 节《${sec.title}》（${sec.sectionId}）：`);
+                  "
+                >
+                  💬 修改本节
+                </button>
+              </div>
+              <div
+                v-if="sec.content"
+                style="white-space: pre-wrap; font-size: 13.5px; line-height: 1.65; color: #1e293b; margin-bottom: 10px"
+              >
+                {{ sec.content }}
+              </div>
+              <div v-if="sec.displayRows?.length" class="preview-table-wrap" style="max-height: 240px">
+                <table class="preview-table">
+                  <thead>
+                    <tr>
+                      <th v-for="col in Object.keys(sec.displayRows[0])" :key="col">{{ col }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(r, rIdx) in sec.displayRows" :key="rIdx">
+                      <td v-for="col in Object.keys(sec.displayRows[0])" :key="col">{{ r[col] }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Fullscreen Single Diagram Review Modal -->
+    <div v-if="fullscreenDiagram" class="modal-backdrop" @click.self="fullscreenDiagram = null">
+      <div class="modal-card wide" style="max-width: 1340px">
+        <div class="modal-header">
+          <span>
+            🔍 全屏审图：[{{ fullscreenDiagram.diagramId }}] {{ fullscreenDiagram.title }} (v{{
+              fullscreenDiagram.revisionNo
+            }})
+          </span>
+          <div style="display: flex; gap: 10px">
+            <button
+              class="btn btn-primary btn-sm"
+              @click="
+                askDiagramRevision(fullscreenDiagram);
+                fullscreenDiagram = null;
+              "
+            >
+              💬 针对此图提修改意见
+            </button>
+            <button class="btn btn-sm" @click="fullscreenDiagram = null">关闭</button>
+          </div>
+        </div>
+        <div class="modal-body" style="background: #f8fafc; text-align: center; overflow: auto">
+          <iframe
+            v-if="fullscreenDiagram.diagramSyntax === 'html'"
+            style="width: 1280px; height: 720px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff"
+            sandbox="allow-same-origin"
+            :srcdoc="fullscreenDiagram.diagramCode"
+          ></iframe>
+          <div
+            v-else
+            style="background: #fff; padding: 16px; border-radius: 8px; display: inline-block; min-width: 80%"
+            v-html="renderOfflineDiagramSvg(fullscreenDiagram.diagramSyntax, fullscreenDiagram.diagramCode)"
+          ></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

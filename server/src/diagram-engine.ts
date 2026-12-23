@@ -1,0 +1,572 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { DiagramItemRecord, DiagramSyntax } from './types.js';
+
+export function stripMarkdownCodeFences(raw: string): string {
+  let code = String(raw || '').trim();
+  const fenceMatch = code.match(/^```[\w-]*\r?\n([\s\S]*?)\r?\n```$/);
+  if (fenceMatch) {
+    code = fenceMatch[1].trim();
+  }
+  return code;
+}
+
+export function validateDiagramCode(
+  syntax: DiagramSyntax,
+  rawCode: string,
+): {
+  valid: boolean;
+  status: 'PASS' | 'FAIL';
+  syntax: DiagramSyntax;
+  normalizedCode: string;
+  errors: string[];
+  warnings: string[];
+} {
+  const code = stripMarkdownCodeFences(rawCode);
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  if (!code) {
+    return {
+      valid: false,
+      status: 'FAIL',
+      syntax,
+      normalizedCode: '',
+      errors: ['图表源码不能为空'],
+      warnings: [],
+    };
+  }
+
+  if (code.includes('```')) {
+    errors.push('图表源码中不得残留 Markdown 代码块围栏 ```');
+  }
+
+  if (syntax === 'html') {
+    const forbidden: Array<[RegExp, string]> = [
+      [/<\s*script\b/i, 'HTML 架构图禁止 <script> 标签'],
+      [/<\s*link\b/i, 'HTML 架构图禁止外部 <link> 标签'],
+      [/<\s*iframe\b/i, 'HTML 架构图禁止 <iframe> 标签'],
+      [/<\s*img\b/i, 'HTML 架构图禁止 <img> 标签'],
+      [/<\s*svg\b/i, 'HTML 架构图禁止 <svg> 标签'],
+      [/\bon[a-z]+\s*=/i, 'HTML 架构图禁止内联 on* 事件属性'],
+      [/https?:\/\//i, 'HTML 架构图禁止外部 http(s):// 资源链接'],
+      [/@import\b/i, 'HTML 架构图禁止 CSS @import'],
+      [/\burl\s*\(/i, 'HTML 架构图禁止 CSS url()'],
+      [/\bdata\s*:/i, 'HTML 架构图禁止 data: URI'],
+    ];
+    for (const [re, msg] of forbidden) {
+      if (re.test(code)) errors.push(msg);
+    }
+    if (!/<\s*(?:!doctype\s+html|html|div|section)\b/i.test(code)) {
+      errors.push('HTML 架构图缺少有效的 HTML 容器标签');
+    }
+    if (!code.includes('1280') || !code.includes('720')) {
+      errors.push('HTML 架构图必须固定声明 1280px × 720px 画布尺寸');
+    }
+    const liMatches = code.match(/<\s*li\b/gi) || [];
+    if (liMatches.length > 36) {
+      errors.push(
+        `HTML 架构图列表项 <li> 过多（当前 ${liMatches.length} 个，上限 36 个），会导致 1280×720 画布纵向溢出裁切，请归并细碎功能项或使用多列紧凑芯片标签`,
+      );
+    }
+  } else if (syntax === 'architecture-json') {
+    try {
+      const obj = JSON.parse(code) as any;
+      if (!obj || typeof obj !== 'object' || !Array.isArray(obj.groups)) {
+        errors.push('architecture-json 根节点必须包含 groups 数组');
+      } else {
+        if (obj.groups.length !== 1) {
+          errors.push(`architecture-json 的 groups 长度必须严格为 1，当前为 ${obj.groups.length}`);
+        }
+        obj.groups.forEach((g: any, gi: number) => {
+          if (!Array.isArray(g?.sections) || g.sections.length === 0) {
+            errors.push(`groups[${gi}] 缺少非空 sections 数组`);
+            return;
+          }
+          g.sections.forEach((s: any, si: number) => {
+            if (!Array.isArray(s?.nodes) || s.nodes.length === 0) {
+              errors.push(`sections[${si}] 缺少非空 nodes 数组`);
+              return;
+            }
+            s.nodes.forEach((n: any, ni: number) => {
+              if (!n || typeof n !== 'object') {
+                errors.push(`nodes[${ni}] 必须为对象`);
+                return;
+              }
+              if ('nodes' in n) {
+                errors.push(`nodes[${ni}] 禁止嵌套 nodes（最多四层结构）`);
+              }
+              if (!Array.isArray(n.items)) {
+                errors.push(`nodes[${ni}] 缺少 items 字符串数组`);
+              }
+            });
+          });
+        });
+      }
+    } catch (err) {
+      errors.push(`architecture-json 不是合法 JSON: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else if (syntax === 'plantuml' || syntax === 'plantuml-sequence') {
+    if (!/^\s*@startuml\b/m.test(code)) {
+      errors.push('PlantUML 必须以 @startuml 开头');
+    }
+    if (!/^\s*@enduml\s*$/m.test(code)) {
+      errors.push('PlantUML 必须以 @enduml 结尾');
+    }
+
+    if (syntax === 'plantuml') {
+      if (!/\bactor\b/i.test(code)) {
+        errors.push('用例图缺少 actor 角色定义（示例：actor "系统管理员" as A1）');
+      }
+      if (!/\busecase\b|\([^)\n]+\)/i.test(code)) {
+        errors.push('用例图缺少 usecase 用例定义（示例：usecase "端口白名单报备" as UC1）');
+      }
+      if (!/[-.<>]+/.test(code)) {
+        errors.push('用例图缺少角色与用例间的连线');
+      }
+      const ucMatches = Array.from(code.matchAll(/^\s*usecase\s+"[^"]+"\s+as\s+([\w-]+)/gim)).map((m) => m[1]);
+      if (ucMatches.length > 12) {
+        errors.push(`单张用例图包含 ${ucMatches.length} 个用例（上限 12 个），请仅提炼核心业务用例，不要把底层校验/日志拆成独立用例`);
+      }
+      if (ucMatches.length > 0) {
+        const linked = new Set<string>();
+        for (const line of code.split(/\r?\n/)) {
+          const m = line.trim().match(/^([\w-]+)\s*(?:-{1,2}|\.{1,2})>?\s*([\w-]+)/);
+          if (m) {
+            linked.add(m[1]);
+            linked.add(m[2]);
+          }
+        }
+        const orphans = ucMatches.filter((u) => !linked.has(u));
+        if (orphans.length > 0) {
+          errors.push(`用例图存在未连线的孤立用例: ${orphans.join(', ')}，请补充如 A1 --> ${orphans[0]}`);
+        }
+      }
+    } else {
+      const badKw = Array.from(
+        code.matchAll(/^\s*(boundary|control|entity|collections|queue)\s+/gim),
+      ).map((m) => m[1].toLowerCase());
+      if (badKw.length > 0) {
+        const uniq = Array.from(new Set(badKw));
+        errors.push(
+          `时序图包含离线 SVG 渲染器不支持的关键字 [${uniq.join(', ')}]，请统一使用 actor / participant / database`,
+        );
+      }
+      if (!/->|-->|<-|<--/.test(code)) {
+        errors.push('时序图缺少参与者之间的消息箭头 (-> 或 -->)');
+      }
+      const opens = (code.match(/^\s*(?:alt|opt|loop|par|break|critical|group)\b/gm) || []).length;
+      const ends = (code.match(/^\s*end\s*$/gm) || []).length;
+      if (opens !== ends) {
+        errors.push(`时序图条件/循环块未配对：开始块 ${opens} 个 vs end ${ends} 个`);
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    status: errors.length === 0 ? 'PASS' : 'FAIL',
+    syntax,
+    normalizedCode: code,
+    errors,
+    warnings,
+  };
+}
+
+// ==================== Offline SVG Renderer (Shared Server & Client Logic) ====================
+
+const escapeXml = (value: unknown) =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+const charUnit = (ch: string) => (ch.charCodeAt(0) > 0x2e7f ? 12 : 6.5);
+
+function wrapLabelByWidth(value: string, maxWidth: number, maxLines: number): string[] {
+  const chars = Array.from(String(value || '-'));
+  const rows: string[] = [];
+  let row = '';
+  let rowWidth = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const w = charUnit(chars[i]);
+    if (row && rowWidth + w > maxWidth) {
+      if (rows.length === maxLines - 1) {
+        rows.push(`${row.slice(0, Math.max(1, row.length - 1))}…`);
+        row = '';
+        break;
+      }
+      rows.push(row);
+      row = '';
+      rowWidth = 0;
+    }
+    row += chars[i];
+    rowWidth += w;
+  }
+  if (row) rows.push(row);
+  return rows.slice(0, maxLines);
+}
+
+function svgText(value: string, x: number, y: number, className: string, max = 12, lineHeight = 16): string {
+  const text = String(value || '-');
+  const raw = Array.from({ length: Math.max(1, Math.ceil(text.length / max)) }, (_, idx) =>
+    text.slice(idx * max, (idx + 1) * max),
+  );
+  const values =
+    raw.length > 3
+      ? raw.slice(0, 3).map((line, idx) => (idx === 2 ? `${line.slice(0, Math.max(1, line.length - 1))}…` : line))
+      : raw;
+  const startY = y - ((values.length - 1) * lineHeight) / 2;
+  return `<text class="${className}" text-anchor="middle" x="${x}">${values
+    .map((line, idx) => `<tspan x="${x}" y="${(startY + idx * lineHeight).toFixed(1)}">${escapeXml(line)}</tspan>`)
+    .join('')}</text>`;
+}
+
+function drawStickActor(cx: number, cy: number, scale = 1): string {
+  return (
+    `<g>` +
+    `<circle class="actor-head" cx="${cx}" cy="${cy - 17 * scale}" r="${8 * scale}"/>` +
+    `<line class="actor-line" x1="${cx}" y1="${cy - 9 * scale}" x2="${cx}" y2="${cy + 5 * scale}"/>` +
+    `<line class="actor-line" x1="${cx - 12 * scale}" y1="${cy - 1 * scale}" x2="${cx + 12 * scale}" y2="${cy - 1 * scale}"/>` +
+    `<line class="actor-line" x1="${cx}" y1="${cy + 5 * scale}" x2="${cx - 9 * scale}" y2="${cy + 18 * scale}"/>` +
+    `<line class="actor-line" x1="${cx}" y1="${cy + 5 * scale}" x2="${cx + 9 * scale}" y2="${cy + 18 * scale}"/>` +
+    `</g>`
+  );
+}
+
+export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { svg: string; width: number; height: number } | null {
+  const code = stripMarkdownCodeFences(rawCode);
+  if (!code) return null;
+
+  if (syntax === 'architecture-json') {
+    let source: any;
+    try {
+      source = JSON.parse(code);
+    } catch {
+      return null;
+    }
+    const group = Array.isArray(source?.groups) ? source.groups[0] : null;
+    if (!group) return null;
+    const sections: any[] = Array.isArray(group.sections) ? group.sections : [];
+    const width = 1200;
+    let y = 72;
+    const parts: string[] = [];
+
+    for (const sec of sections) {
+      const nodes: any[] = Array.isArray(sec.nodes) ? sec.nodes : [];
+      const cols = Math.min(3, Math.max(1, nodes.length));
+      const rows = Math.ceil(Math.max(1, nodes.length) / cols);
+      const colW = (width - 72 - (cols - 1) * 14) / cols;
+      const nodeH = 110;
+      const secH = 44 + rows * nodeH + Math.max(0, rows - 1) * 12 + 14;
+      parts.push(`<rect x="24" y="${y}" width="${width - 48}" height="${secH}" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>`);
+      parts.push(`<text x="42" y="${y + 28}" font-family="Arial,'Microsoft YaHei',sans-serif" font-size="15" font-weight="700" fill="#1d4ed8">${escapeXml(sec.title || '业务域')}</text>`);
+      nodes.forEach((node: any, idx: number) => {
+        const c = idx % cols;
+        const r = Math.floor(idx / cols);
+        const nx = 36 + c * (colW + 14);
+        const ny = y + 42 + r * (nodeH + 12);
+        const items: string[] = Array.isArray(node.items) ? node.items : [];
+        parts.push(`<rect x="${nx}" y="${ny}" width="${colW}" height="${nodeH}" rx="8" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.2"/>`);
+        parts.push(`<text x="${nx + 12}" y="${ny + 24}" font-family="Arial,'Microsoft YaHei',sans-serif" font-size="13" font-weight="700" fill="#0f172a">${escapeXml(node.title || '模块')}</text>`);
+        const lines = wrapLabelByWidth(items.slice(0, 6).join(' ｜ ') || '-', colW - 24, 3);
+        lines.forEach((line, li) => {
+          parts.push(`<text x="${nx + 12}" y="${ny + 48 + li * 18}" font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12" fill="#334155">${escapeXml(line)}</text>`);
+        });
+      });
+      y += secH + 16;
+    }
+    const height = Math.max(320, y + 16);
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+      <rect width="100%" height="100%" fill="#f8fafc"/>
+      <text x="${width / 2}" y="42" text-anchor="middle" font-family="Arial,'Microsoft YaHei',sans-serif" font-size="20" font-weight="700" fill="#1e3a8a">${escapeXml(group.title || '系统功能架构图')}</text>
+      ${parts.join('')}
+    </svg>`;
+    return { svg, width, height };
+  }
+
+  if (syntax !== 'plantuml' && syntax !== 'plantuml-sequence') {
+    return null;
+  }
+
+  // Parse PlantUML
+  const titleMatch = code.match(/^\s*title\s+(.+)$/im);
+  const title = titleMatch ? titleMatch[1].trim() : '';
+  const actors: Array<{ alias: string; label: string; type: string }> = [];
+  const actorMap = new Map<string, { alias: string; label: string; type: string }>();
+  const useCases: Array<{ alias: string; label: string }> = [];
+  const ucLinks: Array<{ from: string; to: string; dashed: boolean }> = [];
+  const messages: Array<{ from: string; to: string; label: string; dashed: boolean }> = [];
+  const regions: Array<{ title: string; start: number }> = [];
+
+  const addActor = (type: string, label: string, alias: string) => {
+    if (!actorMap.has(alias)) {
+      const entry = { type, label, alias };
+      actorMap.set(alias, entry);
+      actors.push(entry);
+    }
+  };
+
+  for (const rawLine of code.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("'") || /^@(?:start|end)uml/i.test(trimmed)) continue;
+
+    const blockStart = trimmed.match(/^(alt|else|opt|loop)\s*(.*)$/i);
+    if (blockStart) {
+      const kw = blockStart[1].toLowerCase();
+      const lbl = blockStart[2]?.trim();
+      regions.push({ title: lbl ? `[${kw}] ${lbl}` : `[${kw}]`, start: messages.length });
+      continue;
+    }
+
+    const actorQuoted = trimmed.match(/^(actor|participant|database)\s+"([^"]+)"(?:\s+as\s+([\w-]+))?/i);
+    if (actorQuoted) {
+      addActor(actorQuoted[1].toLowerCase(), actorQuoted[2], actorQuoted[3] || actorQuoted[2]);
+      continue;
+    }
+    const actorPlain = trimmed.match(/^(actor|participant|database)\s+([\w\u4e00-\u9fa5-]+)(?:\s+as\s+([\w-]+))?$/i);
+    if (actorPlain) {
+      addActor(actorPlain[1].toLowerCase(), actorPlain[2], actorPlain[3] || actorPlain[2]);
+      continue;
+    }
+    const ucQuoted = trimmed.match(/^usecase\s+"([^"]+)"(?:\s+as\s+([\w-]+))?/i);
+    if (ucQuoted) {
+      useCases.push({ label: ucQuoted[1], alias: ucQuoted[2] || ucQuoted[1] });
+      continue;
+    }
+    const msgWithLabel = trimmed.match(/^([\w-]+)\s*((?:-{1,2}|\.{1,2})>)\s*([\w-]+)\s*:\s*(.+)$/);
+    if (msgWithLabel) {
+      const dashed = msgWithLabel[2].includes('--') || msgWithLabel[2].includes('..');
+      messages.push({ from: msgWithLabel[1], to: msgWithLabel[3], label: msgWithLabel[4].trim(), dashed });
+      ucLinks.push({ from: msgWithLabel[1], to: msgWithLabel[3], dashed });
+      continue;
+    }
+    const simpleLink = trimmed.match(/^([\w-]+)\s*((?:-{1,2}|\.{1,2})>?)\s*([\w-]+)$/);
+    if (simpleLink) {
+      ucLinks.push({ from: simpleLink[1], to: simpleLink[3], dashed: simpleLink[2].includes('.') });
+    }
+  }
+
+  const isSeq = syntax === 'plantuml-sequence' || (messages.length > 0 && useCases.length === 0);
+
+  if (isSeq) {
+    const participants =
+      actors.length > 0
+        ? actors
+        : [
+            { alias: 'A1', label: '发起角色', type: 'actor' },
+            { alias: 'S1', label: '业务服务', type: 'participant' },
+          ];
+    const width = Math.max(920, participants.length * 200);
+    const positions = new Map(
+      participants.map((p, i) => [p.alias, 130 + i * ((width - 260) / Math.max(participants.length - 1, 1))]),
+    );
+    const TITLE_H = title ? 34 : 0;
+    const TOP_H = 104 + TITLE_H;
+    const ROW_H = 54;
+    const height = Math.max(280, TOP_H + messages.length * ROW_H + 80);
+
+    const pTop = participants
+      .map((p) => {
+        const x = positions.get(p.alias)!;
+        const life = `<line stroke="#94a3b8" stroke-dasharray="5 4" x1="${x}" y1="${90 + TITLE_H}" x2="${x}" y2="${height - 46}"/>`;
+        if (p.type === 'actor') {
+          return `<g>${drawStickActor(x, 48 + TITLE_H, 1)}${svgText(p.label, x, 80 + TITLE_H, 'label', 10)}${life}</g>`;
+        }
+        const fill = p.type === 'database' ? '#f0fdf4' : '#eff6ff';
+        const stroke = p.type === 'database' ? '#16a34a' : '#3b82f6';
+        return `<g><rect fill="${fill}" stroke="${stroke}" stroke-width="1.5" x="${x - 66}" y="${22 + TITLE_H}" width="132" height="44" rx="6"/>${svgText(p.label, x, 46 + TITLE_H, 'label', 10)}${life}</g>`;
+      })
+      .join('');
+
+    const msgSvg = messages
+      .map((m, idx) => {
+        const from = positions.get(m.from) ?? 130;
+        const to = positions.get(m.to) ?? width - 130;
+        const y = TOP_H + idx * ROW_H;
+        const dir = from <= to ? 1 : -1;
+        const dashAttr = m.dashed ? ' stroke-dasharray="6 4"' : '';
+        const lx = Math.min(from, to) + 18;
+        const maxW = Math.max(90, Math.abs(to - from) - 32);
+        const lines = wrapLabelByWidth(`${idx + 1}. ${m.label}`, maxW, 2);
+        return (
+          `<g>` +
+          `<line stroke="#1d4ed8" stroke-width="2"${dashAttr} x1="${from}" y1="${y}" x2="${to}" y2="${y}"/>` +
+          `<path fill="none" stroke="#1d4ed8" stroke-width="2" d="M ${to} ${y} l ${-dir * 8} -5 M ${to} ${y} l ${-dir * 8} 5"/>` +
+          lines
+            .map(
+              (ln, li) =>
+                `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12" fill="#1e293b" x="${lx}" y="${y - 8 - (lines.length - 1 - li) * 14}">${escapeXml(ln)}</text>`,
+            )
+            .join('') +
+          `</g>`
+        );
+      })
+      .join('');
+
+    const titleEl = title
+      ? `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#0f172a" x="${width / 2}" y="26" text-anchor="middle">${escapeXml(title)}</text>`
+      : '';
+
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+      <style>
+        .actor-head{fill:#fff;stroke:#1e293b;stroke-width:1.6}
+        .actor-line{fill:none;stroke:#1e293b;stroke-width:2;stroke-linecap:round}
+        .label{font-family:Arial,'Microsoft YaHei',sans-serif;font-size:12px;font-weight:600;fill:#1e293b}
+      </style>
+      <rect width="100%" height="100%" fill="#ffffff"/>
+      ${titleEl}${pTop}${msgSvg}
+    </svg>`;
+    return { svg, width, height };
+  }
+
+  // Use-Case Diagram
+  const effActors = actors.length > 0 ? actors : [{ alias: 'A1', label: '业务角色', type: 'actor' }];
+  const effUcs = useCases.length > 0 ? useCases : [{ alias: 'UC1', label: '核心用例' }];
+  const TITLE_H = title ? 34 : 0;
+  const cols = effUcs.length > 6 ? 2 : 1;
+  const perCol = Math.ceil(effUcs.length / cols);
+  const width = cols === 2 ? 1040 : 820;
+  const height = Math.max(360, perCol * 74 + 110 + TITLE_H);
+
+  const actorCoords = new Map<string, { x: number; y: number }>();
+  const actorStep = (height - 110 - TITLE_H) / Math.max(1, effActors.length);
+  const actorSvg = effActors
+    .map((a, i) => {
+      const y = 85 + TITLE_H + i * actorStep + (effActors.length === 1 ? (height - 190 - TITLE_H) / 2 : 0);
+      actorCoords.set(a.alias, { x: 146, y });
+      return `<g>${drawStickActor(120, y, 1.15)}${svgText(a.label, 120, y + 40, 'label', 10)}</g>`;
+    })
+    .join('');
+
+  const ucCoords = new Map<string, { left: number; cy: number }>();
+  const ucSvg = effUcs
+    .map((uc, idx) => {
+      const c = Math.floor(idx / perCol);
+      const r = idx % perCol;
+      const cx = 460 + c * 330;
+      const cy = 92 + TITLE_H + r * 74;
+      ucCoords.set(uc.alias, { left: cx - 135, cy });
+      return `<g><ellipse fill="#eff6ff" stroke="#2563eb" stroke-width="1.6" cx="${cx}" cy="${cy}" rx="135" ry="26"/>${svgText(uc.label, cx, cy + 4, 'uc-label', 15, 14)}</g>`;
+    })
+    .join('');
+
+  const linkSvg = ucLinks
+    .map((l) => {
+      const a = actorCoords.get(l.from);
+      const u = ucCoords.get(l.to);
+      if (!a || !u) return '';
+      return `<line stroke="#475569" stroke-width="1.5" x1="${a.x}" y1="${a.y}" x2="${u.left}" y2="${u.cy}"/>`;
+    })
+    .join('');
+
+  const titleEl = title
+    ? `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#0f172a" x="${width / 2}" y="26" text-anchor="middle">${escapeXml(title)}</text>`
+    : '';
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+    <style>
+      .actor-head{fill:#fff;stroke:#1e293b;stroke-width:1.6}
+      .actor-line{fill:none;stroke:#1e293b;stroke-width:2;stroke-linecap:round}
+      .label{font-family:Arial,'Microsoft YaHei',sans-serif;font-size:13px;font-weight:600;fill:#1e293b}
+      .uc-label{font-family:Arial,'Microsoft YaHei',sans-serif;font-size:12px;fill:#1e3a8a}
+    </style>
+    <rect width="100%" height="100%" fill="#ffffff"/>
+    ${titleEl}
+    <rect fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="6 4" x="275" y="${44 + TITLE_H}" width="${width - 305}" height="${height - 68 - TITLE_H}" rx="10"/>
+    ${linkSvg}${actorSvg}${ucSvg}
+  </svg>`;
+
+  return { svg, width, height };
+}
+
+function findLocalHeadlessBrowser(): string | null {
+  const candidates = [
+    process.env.SFPM_BROWSER_PATH,
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  ].filter(Boolean) as string[];
+
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function readPngDimensions(buf: Buffer): { width: number; height: number } {
+  if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return {
+      width: buf.readUInt32BE(16),
+      height: buf.readUInt32BE(20),
+    };
+  }
+  return { width: 1280, height: 720 };
+}
+
+export function renderDiagramToPngBuffer(
+  diagram: Pick<DiagramItemRecord, 'diagramSyntax' | 'diagramCode'>,
+): { pngBuffer: Buffer; width: number; height: number } | null {
+  const browser = findLocalHeadlessBrowser();
+  if (!browser) return null;
+
+  let htmlContent = '';
+  let viewportW = 1280;
+  let viewportH = 720;
+
+  if (diagram.diagramSyntax === 'html') {
+    const raw = stripMarkdownCodeFences(diagram.diagramCode);
+    htmlContent = /<html\b/i.test(raw)
+      ? raw
+      : `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><style>html,body{margin:0;padding:0;background:#fff;overflow:hidden;}</style></head><body>${raw}</body></html>`;
+  } else {
+    const renderedSvg = renderDiagramToSvg(diagram.diagramSyntax, diagram.diagramCode);
+    if (!renderedSvg) return null;
+    viewportW = Math.max(600, renderedSvg.width);
+    viewportH = Math.max(320, renderedSvg.height);
+    htmlContent = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><style>html,body{margin:0;padding:0;background:#fff;overflow:hidden;}</style></head><body>${renderedSvg.svg}</body></html>`;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-diag-shot-'));
+  const htmlPath = path.join(tmpDir, 'view.html');
+  const pngPath = path.join(tmpDir, 'shot.png');
+  const profileDir = path.join(tmpDir, 'profile');
+
+  try {
+    fs.writeFileSync(htmlPath, htmlContent, 'utf8');
+    execFileSync(
+      browser,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-sandbox',
+        '--hide-scrollbars',
+        `--user-data-dir=${profileDir}`,
+        '--force-device-scale-factor=2',
+        `--window-size=${viewportW},${viewportH}`,
+        `--screenshot=${pngPath}`,
+        pathToFileURL(htmlPath).toString(),
+      ],
+      { timeout: 22000, stdio: 'ignore' },
+    );
+    if (fs.existsSync(pngPath)) {
+      const buf = fs.readFileSync(pngPath);
+      if (buf.length > 32) {
+        const dim = readPngDimensions(buf);
+        return { pngBuffer: buf, width: dim.width, height: dim.height };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch {}
+  }
+}

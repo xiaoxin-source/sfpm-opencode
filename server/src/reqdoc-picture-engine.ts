@@ -1,0 +1,1631 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import XLSX from 'xlsx';
+import {
+  AlignmentType,
+  BorderStyle,
+  Document,
+  HeadingLevel,
+  ImageRun,
+  Packer,
+  Paragraph,
+  ShadingType,
+  Table,
+  TableCell,
+  TableRow,
+  TextRun,
+  WidthType,
+} from 'docx';
+import { normalizeHeaderAlias } from './cosmic-engine.js';
+import {
+  renderDiagramToPngBuffer,
+  renderDiagramToSvg,
+  validateDiagramCode,
+} from './diagram-engine.js';
+import type {
+  ArtifactSourceLineage,
+  DiagramItemRecord,
+  DiagramKind,
+  DiagramSyntax,
+  GeneratedArtifact,
+  InteractiveOptionCard,
+  InteractiveOptionItem,
+  PlannedDocSection,
+  RequirementBlueprint,
+  RequirementDocMode,
+} from './types.js';
+
+function ensureDirs(workspaceDir: string) {
+  const stateDir = path.join(workspaceDir, 'state');
+  const reqBatchesInDir = path.join(stateDir, 'req_batches_in');
+  const reqBatchesOutDir = path.join(stateDir, 'req_batches_out');
+  const picTasksDir = path.join(stateDir, 'pic_tasks');
+  const outputsDir = path.join(workspaceDir, 'outputs');
+  const uploadsDir = path.join(workspaceDir, 'uploads');
+
+  fs.mkdirSync(reqBatchesInDir, { recursive: true });
+  fs.mkdirSync(reqBatchesOutDir, { recursive: true });
+  fs.mkdirSync(picTasksDir, { recursive: true });
+  fs.mkdirSync(outputsDir, { recursive: true });
+  fs.mkdirSync(uploadsDir, { recursive: true });
+
+  return { stateDir, reqBatchesInDir, reqBatchesOutDir, picTasksDir, outputsDir, uploadsDir };
+}
+
+function resolveSafePath(workspaceDir: string, relOrAbs: string): string {
+  const root = path.resolve(workspaceDir);
+  const resolved = path.isAbsolute(relOrAbs) ? path.resolve(relOrAbs) : path.resolve(root, relOrAbs);
+  if (!resolved.startsWith(root)) {
+    throw new Error(`路径越界：仅允许访问当前会话工作区内的文件 (${relOrAbs})`);
+  }
+  return resolved;
+}
+
+function readArtifactsManifest(workspaceDir: string): GeneratedArtifact[] {
+  const p = path.join(workspaceDir, 'state', 'artifacts_manifest.json');
+  if (!fs.existsSync(p)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as { artifacts?: GeneratedArtifact[] };
+    return Array.isArray(parsed.artifacts) ? parsed.artifacts : [];
+  } catch {
+    return [];
+  }
+}
+
+function appendArtifactManifest(workspaceDir: string, artifact: GeneratedArtifact): void {
+  const { stateDir } = ensureDirs(workspaceDir);
+  const list = readArtifactsManifest(workspaceDir);
+  list.push(artifact);
+  fs.writeFileSync(path.join(stateDir, 'artifacts_manifest.json'), JSON.stringify({ artifacts: list }, null, 2), 'utf8');
+}
+
+// ==================== 1. Workspace Asset Registry & Lineage Inspector ====================
+
+export function workspaceListAssets(workspaceDir: string) {
+  const { uploadsDir, stateDir } = ensureDirs(workspaceDir);
+  const uploadedFiles = fs.existsSync(uploadsDir)
+    ? fs.readdirSync(uploadsDir).map((name) => {
+        const ext = path.extname(name).toLowerCase();
+        const stat = fs.statSync(path.join(uploadsDir, name));
+        return {
+          fileName: name,
+          relativePath: `uploads/${name}`,
+          fileKind: ext === '.docx' ? 'docx-template' : ext === '.xlsx' || ext === '.xls' ? 'excel' : 'other',
+          sizeBytes: stat.size,
+          modifiedAt: stat.mtime.toISOString(),
+        };
+      })
+    : [];
+
+  const artifacts = readArtifactsManifest(workspaceDir);
+  const cosmicArtifacts = artifacts.filter((a) => !a.artifactType || a.artifactType === 'cosmic-excel');
+  const reqDocArtifacts = artifacts.filter((a) => a.artifactType === 'requirement-docx');
+  const diagramArtifacts = artifacts.filter((a) => a.artifactType === 'diagram-bundle');
+
+  const latestCosmic = cosmicArtifacts[cosmicArtifacts.length - 1] || null;
+  const latestReqDoc = reqDocArtifacts[reqDocArtifacts.length - 1] || null;
+
+  const diagramsPath = path.join(stateDir, 'diagrams.json');
+  const currentDiagrams: DiagramItemRecord[] = fs.existsSync(diagramsPath)
+    ? ((JSON.parse(fs.readFileSync(diagramsPath, 'utf8')) as { diagrams?: DiagramItemRecord[] }).diagrams ?? [])
+    : [];
+
+  const staleDownstreamWarnings: string[] = [];
+  if (latestCosmic) {
+    if (
+      latestReqDoc?.lineage?.sourceCosmicVersion &&
+      latestReqDoc.lineage.sourceCosmicVersion < latestCosmic.version
+    ) {
+      staleDownstreamWarnings.push(
+        `上游 COSMIC 结果已更新至 v${latestCosmic.version}（${latestCosmic.fileName}），但当前最新需求文档《${latestReqDoc.fileName}》仍基于旧版 COSMIC v${latestReqDoc.lineage.sourceCosmicVersion} 生成，可提醒用户是否同步更新需求文档。`,
+      );
+    }
+    const latestDiagBundle = diagramArtifacts[diagramArtifacts.length - 1];
+    if (
+      latestDiagBundle?.lineage?.sourceCosmicVersion &&
+      latestDiagBundle.lineage.sourceCosmicVersion < latestCosmic.version
+    ) {
+      staleDownstreamWarnings.push(
+        `上游 COSMIC 结果已更新至 v${latestCosmic.version}，但当前图表集仍基于旧版 COSMIC v${latestDiagBundle.lineage.sourceCosmicVersion} 生成，可提醒用户是否同步刷新相关图表。`,
+      );
+    }
+  }
+
+  return {
+    uploadedExcels: uploadedFiles.filter((f) => f.fileKind === 'excel'),
+    uploadedWordTemplates: uploadedFiles.filter((f) => f.fileKind === 'docx-template'),
+    generatedCosmicExcels: cosmicArtifacts.map((a) => ({
+      id: a.id,
+      version: a.version,
+      fileName: a.fileName,
+      relativePath: a.relativePath,
+      totalCfp: a.stats?.totalCfp,
+      inputRowCount: a.stats?.inputRowCount,
+      createdAt: a.createdAt,
+      note: a.note,
+    })),
+    latestCosmicExcel: latestCosmic
+      ? {
+          id: latestCosmic.id,
+          version: latestCosmic.version,
+          fileName: latestCosmic.fileName,
+          relativePath: latestCosmic.relativePath,
+          totalCfp: latestCosmic.stats?.totalCfp,
+        }
+      : null,
+    generatedRequirementDocs: reqDocArtifacts.map((a) => ({
+      id: a.id,
+      version: a.version,
+      fileName: a.fileName,
+      relativePath: a.relativePath,
+      docStats: a.docStats,
+      lineage: a.lineage,
+      createdAt: a.createdAt,
+    })),
+    activeDiagrams: currentDiagrams.map((d) => ({
+      diagramId: d.diagramId,
+      kind: d.kind,
+      title: d.title,
+      titlePath: d.titlePath,
+      diagramSyntax: d.diagramSyntax,
+      revisionNo: d.revisionNo,
+    })),
+    staleDownstreamWarnings,
+  };
+}
+
+// ==================== 2. Non-Blocking Interactive Option Card ====================
+
+export function presentUserOptions(
+  workspaceDir: string,
+  params: {
+    title: string;
+    description?: string;
+    options: InteractiveOptionItem[];
+  },
+): { ok: boolean; card: InteractiveOptionCard; hint: string } {
+  const { stateDir } = ensureDirs(workspaceDir);
+  const card: InteractiveOptionCard = {
+    id: `opt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    title: params.title,
+    description: params.description,
+    options: params.options,
+  };
+  const queuePath = path.join(stateDir, 'option_cards.json');
+  const existing: InteractiveOptionCard[] = fs.existsSync(queuePath)
+    ? ((JSON.parse(fs.readFileSync(queuePath, 'utf8')) as { cards?: InteractiveOptionCard[] }).cards ?? [])
+    : [];
+  existing.push(card);
+  fs.writeFileSync(queuePath, JSON.stringify({ cards: existing }, null, 2), 'utf8');
+
+  return {
+    ok: true,
+    card,
+    hint: '前端已在该条回复下方渲染出可点击的快捷选项卡片。请用简洁清晰的文字说明当前推荐配置或缺少的文件，并结束本轮回复等待用户点选或直接输入。',
+  };
+}
+
+// ==================== 3. Lightweight .docx ZIP XML Reader & Sample Template ====================
+
+export function extractDocxTemplateParagraphs(docxBuffer: Buffer): {
+  title: string;
+  headings: string[];
+  introParagraphs: Array<{ text: string; isHeading: boolean }>;
+} {
+  try {
+    // Locate Local File Header entries in standard ZIP (.docx)
+    let offset = 0;
+    let docXml = '';
+    while (offset + 30 <= docxBuffer.length) {
+      const sig = docxBuffer.readUInt32LE(offset);
+      if (sig !== 0x04034b50) break;
+      const compression = docxBuffer.readUInt16LE(offset + 8);
+      const compressedSize = docxBuffer.readUInt32LE(offset + 18);
+      const nameLen = docxBuffer.readUInt16LE(offset + 26);
+      const extraLen = docxBuffer.readUInt16LE(offset + 28);
+      const entryName = docxBuffer.toString('utf8', offset + 30, offset + 30 + nameLen);
+      const dataStart = offset + 30 + nameLen + extraLen;
+      const dataEnd = dataStart + compressedSize;
+      if (dataEnd > docxBuffer.length) break;
+
+      if (entryName === 'word/document.xml' && compressedSize > 0) {
+        const slice = docxBuffer.subarray(dataStart, dataEnd);
+        const raw = compression === 8 ? zlib.inflateRawSync(slice) : compression === 0 ? slice : null;
+        if (raw) docXml = raw.toString('utf8');
+        break;
+      }
+      offset = dataEnd;
+    }
+
+    if (!docXml) {
+      return { title: '', headings: [], introParagraphs: [] };
+    }
+
+    const paragraphs: Array<{ text: string; isHeading: boolean }> = [];
+    const pMatches = docXml.match(/<w:p\b[\s\S]*?<\/w:p>/g) || [];
+    for (const pXml of pMatches) {
+      const isHeading = /w:pStyle\s+w:val="(?:Heading|Title|\d+|TOC)/i.test(pXml);
+      const texts = Array.from(pXml.matchAll(/<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/g)).map((m) =>
+        m[1]
+          .replace(/&lt;/g, '<')
+          .replace(/&gt;/g, '>')
+          .replace(/&quot;/g, '"')
+          .replace(/&amp;/g, '&'),
+      );
+      const full = texts.join('').trim();
+      if (full) {
+        paragraphs.push({ text: full, isHeading });
+      }
+    }
+
+    const headings = paragraphs.filter((p) => p.isHeading).map((p) => p.text);
+    const title = headings[0] || paragraphs[0]?.text || '';
+    return {
+      title,
+      headings: headings.slice(0, 30),
+      introParagraphs: paragraphs.slice(0, 25),
+    };
+  } catch {
+    return { title: '', headings: [], introParagraphs: [] };
+  }
+}
+
+export async function createSampleRequirementTemplateDocx(outPath: string): Promise<void> {
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const doc = new Document({
+    sections: [
+      {
+        children: [
+          new Paragraph({
+            text: '软件系统需求规格说明书（标准模板）',
+            heading: HeadingLevel.TITLE,
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 280 },
+          }),
+          new Paragraph({
+            text: '1. 引言与编写目的',
+            heading: HeadingLevel.HEADING_1,
+            spacing: { before: 200, after: 120 },
+          }),
+          new Paragraph({
+            children: [
+              new TextRun({
+                text: '本文档旨在明确目标软件系统的业务边界、功能架构、角色职责及各功能模块的详细需求规格说明，作为研发设计、测试验收与项目度量的基准依据。',
+                size: 21,
+              }),
+            ],
+            spacing: { after: 160 },
+          }),
+        ],
+      },
+    ],
+  });
+  const buf = await Packer.toBuffer(doc);
+  fs.writeFileSync(outPath, buf);
+}
+
+// ==================== 4. Excel Reader for Requirement Doc & Diagrams ====================
+
+interface FlatExcelTable {
+  resolvedExcelPath: string;
+  sourceCosmicArtifactId?: string;
+  sourceCosmicVersion?: number;
+  sheetName: string;
+  headers: string[];
+  rows: Array<Record<string, string>>;
+}
+
+function loadExcelOrLatestCosmicTable(workspaceDir: string, excelPathOrAlias?: string): FlatExcelTable {
+  const assets = workspaceListAssets(workspaceDir);
+  let targetRel = (excelPathOrAlias || '').trim();
+  let sourceCosmicArtifactId: string | undefined;
+  let sourceCosmicVersion: number | undefined;
+
+  if (!targetRel || targetRel === 'latest_cosmic') {
+    if (assets.latestCosmicExcel) {
+      targetRel = assets.latestCosmicExcel.relativePath;
+      sourceCosmicArtifactId = assets.latestCosmicExcel.id;
+      sourceCosmicVersion = assets.latestCosmicExcel.version;
+    } else if (assets.uploadedExcels.length > 0) {
+      targetRel = assets.uploadedExcels[assets.uploadedExcels.length - 1].relativePath;
+    } else {
+      throw new Error('当前会话工作区没有任何 Excel 文件，请先提醒用户上传 Excel 或先执行 COSMIC 生成');
+    }
+  } else {
+    const matchedCosmic = assets.generatedCosmicExcels.find((c) => c.relativePath === targetRel || c.fileName === targetRel);
+    if (matchedCosmic) {
+      targetRel = matchedCosmic.relativePath;
+      sourceCosmicArtifactId = matchedCosmic.id;
+      sourceCosmicVersion = matchedCosmic.version;
+    }
+  }
+
+  const abs = resolveSafePath(workspaceDir, targetRel);
+  if (!fs.existsSync(abs)) {
+    throw new Error(`未找到指定的 Excel 文件: ${targetRel}`);
+  }
+
+  const wb = XLSX.read(fs.readFileSync(abs), { type: 'buffer', cellDates: false });
+  const sheetName =
+    wb.SheetNames.find((n) => n.replace(/\s+/g, '') === '功能点拆分表') ||
+    wb.SheetNames.find((n) => n.includes('功能') || n.toLowerCase().includes('cosmic')) ||
+    wb.SheetNames[0];
+  const sheet = wb.Sheets[sheetName];
+  if (!sheet || !sheet['!ref']) {
+    return { resolvedExcelPath: targetRel, sheetName, headers: [], rows: [] };
+  }
+
+  const range = XLSX.utils.decode_range(sheet['!ref']);
+  const merges = sheet['!merges'] || [];
+  const getRaw = (r: number, c: number) => {
+    const cell = sheet[XLSX.utils.encode_cell({ r, c })];
+    return cell && cell.v !== undefined && cell.v !== null ? String(cell.v).trim() : '';
+  };
+  const getVal = (r: number, c: number) => {
+    const direct = getRaw(r, c);
+    if (direct !== '') return direct;
+    for (const m of merges) {
+      if (r >= m.s.r && r <= m.e.r && c >= m.s.c && c <= m.e.c) {
+        return getRaw(m.s.r, m.s.c);
+      }
+    }
+    return '';
+  };
+
+  const MARKERS = new Set(['子系统', '一级模块', '二级模块', '三级模块', '功能用户', '功能用户需求', '功能过程']);
+  let headerRow = range.s.r;
+  let bestScore = -1;
+  for (let r = range.s.r; r <= Math.min(range.e.r, range.s.r + 15); r++) {
+    let hits = 0;
+    let nonEmpty = 0;
+    for (let c = range.s.c; c <= range.e.c; c++) {
+      const v = getRaw(r, c);
+      if (v) {
+        nonEmpty++;
+        if (MARKERS.has(normalizeHeaderAlias(v))) hits++;
+      }
+    }
+    if (nonEmpty < 2) continue;
+    const score = hits * 1000 + nonEmpty;
+    if (score > bestScore) {
+      bestScore = score;
+      headerRow = r;
+    }
+  }
+
+  const cols: Array<{ c: number; name: string }> = [];
+  const seen = new Set<string>();
+  for (let c = range.s.c; c <= range.e.c; c++) {
+    const rawH = getVal(headerRow, c);
+    if (!rawH) continue;
+    let name = normalizeHeaderAlias(rawH) || rawH;
+    if (seen.has(name)) {
+      let k = 2;
+      while (seen.has(`${name}_${k}`)) k++;
+      name = `${name}_${k}`;
+    }
+    seen.add(name);
+    cols.push({ c, name });
+  }
+
+  const rows: Array<Record<string, string>> = [];
+  for (let r = headerRow + 1; r <= range.e.r; r++) {
+    const obj: Record<string, string> = {};
+    let anyVal = false;
+    for (const col of cols) {
+      const v = getVal(r, col.c);
+      if (v) anyVal = true;
+      obj[col.name] = v;
+    }
+    if (anyVal) rows.push(obj);
+  }
+
+  return {
+    resolvedExcelPath: targetRel,
+    sourceCosmicArtifactId,
+    sourceCosmicVersion,
+    sheetName,
+    headers: cols.map((c) => c.name),
+    rows,
+  };
+}
+
+// ==================== 5. Requirement Document Inspection, Planning, Validation & Docx Export ====================
+
+export function reqInspectAndRecommend(
+  workspaceDir: string,
+  params: { excelPath?: string; templatePath?: string } = {},
+) {
+  const assets = workspaceListAssets(workspaceDir);
+  const table = loadExcelOrLatestCosmicTable(workspaceDir, params.excelPath);
+
+  const titleCandidates = ['一级模块', '二级模块', '三级模块', '四级模块'].filter((h) => table.headers.includes(h));
+  const recommendedTitleHeaders =
+    titleCandidates.length > 0 ? titleCandidates : table.headers.slice(0, Math.min(3, table.headers.length));
+
+  const nonZeroHeaders = table.headers.filter((h) => h !== '修订标识' && table.rows.some((r) => Boolean(r[h])));
+  const hasCosmicCols = table.headers.includes('功能过程') && table.headers.includes('子过程描述');
+
+  const recommendedDisplayHeaders = hasCosmicCols
+    ? ['功能用户', '触发条件', '功能过程', '子过程描述', '数据移动类型', '数据组', '数据属性'].filter((h) =>
+        table.headers.includes(h),
+      )
+    : nonZeroHeaders.filter((h) => !recommendedTitleHeaders.includes(h));
+
+  const recommendedGenerateHeaders = nonZeroHeaders.filter((h) => h !== 'COSMIC功能点数');
+
+  let templateStatus: {
+    hasUploadedTemplate: boolean;
+    selectedTemplatePath: string;
+    templatePreview?: { title: string; headings: string[] };
+  };
+
+  const explicitTpl = params.templatePath?.trim();
+  const autoTpl =
+    explicitTpl && explicitTpl !== 'builtin'
+      ? explicitTpl
+      : assets.uploadedWordTemplates[assets.uploadedWordTemplates.length - 1]?.relativePath;
+
+  if (autoTpl && fs.existsSync(resolveSafePath(workspaceDir, autoTpl))) {
+    const parsedTpl = extractDocxTemplateParagraphs(fs.readFileSync(resolveSafePath(workspaceDir, autoTpl)));
+    templateStatus = {
+      hasUploadedTemplate: true,
+      selectedTemplatePath: autoTpl,
+      templatePreview: { title: parsedTpl.title, headings: parsedTpl.headings },
+    };
+  } else {
+    templateStatus = {
+      hasUploadedTemplate: false,
+      selectedTemplatePath: explicitTpl === 'builtin' ? 'builtin' : '',
+    };
+  }
+
+  return {
+    sourceExcelPath: table.resolvedExcelPath,
+    isFromSessionCosmic: Boolean(table.sourceCosmicVersion),
+    sourceCosmicVersion: table.sourceCosmicVersion,
+    sheetName: table.sheetName,
+    totalRows: table.rows.length,
+    allHeaders: table.headers,
+    nonEmptyHeaders: nonZeroHeaders,
+    templateStatus,
+    recommendedConfig: {
+      docMode: 'doc1' as RequirementDocMode,
+      titleHeaders: recommendedTitleHeaders,
+      generateHeaders: recommendedGenerateHeaders,
+      displayHeaders: recommendedDisplayHeaders,
+      doc2ValidationFields: ['功能概述', '触发条件与输入', '核心业务流程', '数据存储与输出'],
+      targetWordCount: 250,
+    },
+  };
+}
+
+export function reqPlanSections(
+  workspaceDir: string,
+  params: {
+    excelPath?: string;
+    templatePath?: string;
+    docMode?: RequirementDocMode;
+    titleHeaders?: string[];
+    generateHeaders?: string[];
+    displayHeaders?: string[];
+    validationFields?: string[];
+    targetWordCount?: number;
+    generateNonLeafSummary?: boolean;
+    batchSize?: number;
+  },
+) {
+  const { stateDir, reqBatchesInDir, reqBatchesOutDir } = ensureDirs(workspaceDir);
+  const table = loadExcelOrLatestCosmicTable(workspaceDir, params.excelPath);
+  const rec = reqInspectAndRecommend(workspaceDir, {
+    excelPath: table.resolvedExcelPath,
+    templatePath: params.templatePath,
+  });
+
+  const docMode: RequirementDocMode = params.docMode || 'doc1';
+  const titleHeaders =
+    params.titleHeaders && params.titleHeaders.length > 0
+      ? params.titleHeaders.filter((h) => table.headers.includes(h))
+      : rec.recommendedConfig.titleHeaders;
+
+  if (titleHeaders.length === 0) {
+    throw new Error(`指定的章节标题列在 Excel 表头中不存在，可用表头: ${table.headers.join(', ')}`);
+  }
+
+  const displayHeaders =
+    params.displayHeaders && params.displayHeaders.length > 0
+      ? params.displayHeaders.filter((h) => table.headers.includes(h))
+      : rec.recommendedConfig.displayHeaders;
+
+  const generateHeaders =
+    params.generateHeaders && params.generateHeaders.length > 0
+      ? params.generateHeaders.filter((h) => table.headers.includes(h))
+      : rec.recommendedConfig.generateHeaders;
+
+  const validationFields =
+    docMode === 'doc2'
+      ? params.validationFields && params.validationFields.length > 0
+        ? params.validationFields
+        : rec.recommendedConfig.doc2ValidationFields
+      : [];
+
+  const targetWordCount = Math.max(80, Math.min(1200, params.targetWordCount ?? 250));
+  const batchSize = Math.max(2, Math.min(15, params.batchSize ?? 6));
+
+  // Build hierarchical tree from rows
+  interface TreeNode {
+    level: number;
+    title: string;
+    titlePath: string[];
+    children: Map<string, TreeNode>;
+    rows: Array<Record<string, string>>;
+  }
+
+  const rootMap = new Map<string, TreeNode>();
+  for (const row of table.rows) {
+    let curMap = rootMap;
+    const pathAcc: string[] = [];
+    let leaf: TreeNode | null = null;
+
+    for (let i = 0; i < titleHeaders.length; i++) {
+      const rawTitle = (row[titleHeaders[i]] || '').trim() || `未命名章节_${i + 1}`;
+      pathAcc.push(rawTitle);
+      if (!curMap.has(rawTitle)) {
+        curMap.set(rawTitle, {
+          level: i + 1,
+          title: rawTitle,
+          titlePath: [...pathAcc],
+          children: new Map(),
+          rows: [],
+        });
+      }
+      leaf = curMap.get(rawTitle)!;
+      curMap = leaf.children;
+    }
+    if (leaf) leaf.rows.push(row);
+  }
+
+  // Flatten DFS into ordered PlannedDocSection list with Hierarchical Numbering (1, 1.1, 1.1.1)
+  const sections: PlannedDocSection[] = [];
+  let secSeq = 0;
+
+  const walk = (map: Map<string, TreeNode>, prefixNums: number[]) => {
+    let idx = 0;
+    for (const node of map.values()) {
+      idx++;
+      secSeq++;
+      const nums = [...prefixNums, idx];
+      const numberLabel = nums.join('.');
+      const isLeaf = node.children.size === 0;
+      const generateEnabled = isLeaf || Boolean(params.generateNonLeafSummary && node.level === 1);
+
+      // Collect records under this node (for non-leaf summary, sample from children)
+      const collectRows = (n: TreeNode): Array<Record<string, string>> => {
+        if (n.children.size === 0) return n.rows;
+        const acc: Array<Record<string, string>> = [];
+        for (const ch of n.children.values()) acc.push(...collectRows(ch));
+        return acc;
+      };
+      const nodeRows = collectRows(node);
+
+      const displayRows =
+        isLeaf && docMode === 'doc1' && displayHeaders.length > 0
+          ? nodeRows.map((r) => {
+              const d: Record<string, string> = {};
+              for (const h of displayHeaders) d[h] = r[h] ?? '';
+              return d;
+            })
+          : [];
+
+      const sourceRecords = generateEnabled
+        ? nodeRows.slice(0, 25).map((r) => {
+            const d: Record<string, string> = {};
+            for (const h of generateHeaders) {
+              if (r[h]) d[h] = r[h];
+            }
+            return d;
+          })
+        : [];
+
+      sections.push({
+        sectionId: `sec_${String(secSeq).padStart(4, '0')}`,
+        level: node.level,
+        numberLabel,
+        title: node.title,
+        titlePath: node.titlePath,
+        generateEnabled,
+        targetWordCount,
+        validationFields,
+        content: '',
+        displayRows,
+        sourceRecords,
+      });
+
+      if (node.children.size > 0) {
+        walk(node.children, nums);
+      }
+    }
+  };
+
+  walk(rootMap, []);
+
+  // Clean previous req batches
+  for (const f of fs.readdirSync(reqBatchesInDir)) {
+    if (f.endsWith('.json')) fs.unlinkSync(path.join(reqBatchesInDir, f));
+  }
+  for (const f of fs.readdirSync(reqBatchesOutDir)) {
+    if (f.endsWith('.json')) fs.unlinkSync(path.join(reqBatchesOutDir, f));
+  }
+
+  const genSections = sections.filter((s) => s.generateEnabled);
+  const batches: Array<{
+    batchId: string;
+    sectionCount: number;
+    sectionIds: string[];
+    titlesPreview: string[];
+    inputFile: string;
+  }> = [];
+
+  for (let i = 0; i < genSections.length; i += batchSize) {
+    const slice = genSections.slice(i, i + batchSize);
+    const bIdx = batches.length + 1;
+    const batchId = `req_batch_${String(bIdx).padStart(2, '0')}`;
+    const relFile = `state/req_batches_in/${batchId}.json`;
+    fs.writeFileSync(
+      path.join(reqBatchesInDir, `${batchId}.json`),
+      JSON.stringify(
+        {
+          batchId,
+          docMode,
+          targetWordCount,
+          validationFields,
+          sections: slice.map((s) => ({
+            sectionId: s.sectionId,
+            numberLabel: s.numberLabel,
+            level: s.level,
+            title: s.title,
+            titlePath: s.titlePath,
+            targetWordCount: s.targetWordCount,
+            validationFields: s.validationFields,
+            sourceRecords: s.sourceRecords,
+          })),
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    batches.push({
+      batchId,
+      sectionCount: slice.length,
+      sectionIds: slice.map((s) => s.sectionId),
+      titlesPreview: slice.map((s) => `${s.numberLabel} ${s.title}`),
+      inputFile: relFile,
+    });
+  }
+
+  const effectiveTemplate =
+    params.templatePath?.trim() ||
+    (rec.templateStatus.hasUploadedTemplate ? rec.templateStatus.selectedTemplatePath : 'builtin');
+
+  const reqContext = {
+    sourceExcelPath: table.resolvedExcelPath,
+    sourceCosmicArtifactId: table.sourceCosmicArtifactId,
+    sourceCosmicVersion: table.sourceCosmicVersion,
+    templatePath: effectiveTemplate,
+    docMode,
+    titleHeaders,
+    generateHeaders,
+    displayHeaders,
+    validationFields,
+    targetWordCount,
+    totalSections: sections.length,
+    generateSectionCount: genSections.length,
+    totalBatches: batches.length,
+    plannedAt: new Date().toISOString(),
+  };
+
+  const reqOutline = {
+    sourceExcelPath: table.resolvedExcelPath,
+    docMode,
+    totalSections: sections.length,
+    generateSectionCount: genSections.length,
+    chapterTree: sections.slice(0, 150).map((s) => ({
+      sectionId: s.sectionId,
+      numberLabel: s.numberLabel,
+      level: s.level,
+      title: s.title,
+      generateEnabled: s.generateEnabled,
+      recordCount: s.sourceRecords.length,
+    })),
+  };
+
+  fs.writeFileSync(path.join(stateDir, 'req_context.json'), JSON.stringify(reqContext, null, 2), 'utf8');
+  fs.writeFileSync(path.join(stateDir, 'req_outline.json'), JSON.stringify(reqOutline, null, 2), 'utf8');
+  fs.writeFileSync(path.join(stateDir, 'req_sections.json'), JSON.stringify({ sections }, null, 2), 'utf8');
+
+  return {
+    docMode,
+    sourceExcelPath: table.resolvedExcelPath,
+    templatePath: effectiveTemplate,
+    totalSections: sections.length,
+    generateSectionCount: genSections.length,
+    totalBatches: batches.length,
+    batches,
+  };
+}
+
+export function reqSaveBlueprint(
+  workspaceDir: string,
+  blueprint: Omit<RequirementBlueprint, 'createdAt'>,
+): { savedTo: string } {
+  const { stateDir } = ensureDirs(workspaceDir);
+  const payload: RequirementBlueprint = {
+    ...blueprint,
+    createdAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(path.join(stateDir, 'req_blueprint.json'), JSON.stringify(payload, null, 2), 'utf8');
+  return { savedTo: 'state/req_blueprint.json' };
+}
+
+function loadPlannedSections(workspaceDir: string): PlannedDocSection[] {
+  const p = path.join(workspaceDir, 'state', 'req_sections.json');
+  if (!fs.existsSync(p)) {
+    throw new Error('尚未规划需求文档章节，请先调用 req_plan_sections');
+  }
+  const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as { sections?: PlannedDocSection[] };
+  return Array.isArray(parsed.sections) ? parsed.sections : [];
+}
+
+export function reqSaveSections(
+  workspaceDir: string,
+  params: {
+    batchId?: string;
+    items: Array<{ sectionId: string; content: string }>;
+  },
+) {
+  const { stateDir, reqBatchesOutDir } = ensureDirs(workspaceDir);
+  const sections = loadPlannedSections(workspaceDir);
+  const byId = new Map(sections.map((s) => [s.sectionId, s]));
+
+  let updatedCount = 0;
+  const unknownIds: string[] = [];
+  for (const item of params.items) {
+    const target = byId.get(item.sectionId);
+    if (!target) {
+      unknownIds.push(item.sectionId);
+      continue;
+    }
+    target.content = String(item.content || '').trim();
+    updatedCount++;
+  }
+
+  fs.writeFileSync(path.join(stateDir, 'req_sections.json'), JSON.stringify({ sections }, null, 2), 'utf8');
+  if (params.batchId) {
+    fs.writeFileSync(
+      path.join(reqBatchesOutDir, `${params.batchId}.json`),
+      JSON.stringify({ batchId: params.batchId, items: params.items }, null, 2),
+      'utf8',
+    );
+  }
+
+  const remainingEmpty = sections.filter((s) => s.generateEnabled && !s.content.trim()).length;
+  return {
+    updatedCount,
+    unknownIds,
+    remainingEmptyGenerateSections: remainingEmpty,
+  };
+}
+
+export function reqValidate(workspaceDir: string, params: { batchId?: string } = {}) {
+  const { stateDir, reqBatchesInDir } = ensureDirs(workspaceDir);
+  const allSections = loadPlannedSections(workspaceDir);
+  const ctxPath = path.join(stateDir, 'req_context.json');
+  const ctx = fs.existsSync(ctxPath)
+    ? (JSON.parse(fs.readFileSync(ctxPath, 'utf8')) as { docMode?: RequirementDocMode; validationFields?: string[] })
+    : { docMode: 'doc1' as RequirementDocMode, validationFields: [] };
+
+  let targetSections = allSections.filter((s) => s.generateEnabled);
+  if (params.batchId) {
+    const bInPath = path.join(reqBatchesInDir, `${params.batchId}.json`);
+    if (!fs.existsSync(bInPath)) {
+      throw new Error(`未找到章节批次输入: ${params.batchId}`);
+    }
+    const bIn = JSON.parse(fs.readFileSync(bInPath, 'utf8')) as { sections: Array<{ sectionId: string }> };
+    const idSet = new Set((bIn.sections || []).map((s) => s.sectionId));
+    targetSections = allSections.filter((s) => idSet.has(s.sectionId));
+  }
+
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  for (const sec of targetSections) {
+    const label = `${sec.sectionId}(${sec.numberLabel} ${sec.title})`;
+    const txt = (sec.content || '').trim();
+    if (!txt) {
+      errors.push(`${label}: 章节正文为空`);
+      continue;
+    }
+    if (txt.includes('```')) {
+      errors.push(`${label}: 正文中不得包含 Markdown 代码块围栏 \`\`\``);
+    }
+    if (txt.includes('{{items}}')) {
+      errors.push(`${label}: 正文中残留未替换的 {{items}} 占位符`);
+    }
+    if (txt.length < 40) {
+      errors.push(`${label}: 正文过短（仅 ${txt.length} 字），请充实业务流程与功能规约细节`);
+    }
+    if (ctx.docMode === 'doc2' && Array.isArray(sec.validationFields) && sec.validationFields.length > 0) {
+      for (const vf of sec.validationFields) {
+        if (!txt.includes(vf)) {
+          errors.push(`${label}: Doc2 模式下缺少必填规约要素标题「${vf}」`);
+        }
+      }
+    }
+  }
+
+  return {
+    status: errors.length === 0 ? ('PASS' as const) : ('FAIL' as const),
+    scope: params.batchId ? `batch:${params.batchId}` : 'full_document',
+    checkedSections: targetSections.length,
+    errors: errors.slice(0, 50),
+    warnings: warnings.slice(0, 30),
+  };
+}
+
+export function reqQuerySections(
+  workspaceDir: string,
+  params: { sectionIds?: string[]; keyword?: string },
+) {
+  const sections = loadPlannedSections(workspaceDir);
+  const idSet = params.sectionIds?.length ? new Set(params.sectionIds) : null;
+  const kw = (params.keyword || '').trim().toLowerCase();
+
+  const matched = sections.filter((s) => {
+    if (idSet && !idSet.has(s.sectionId)) return false;
+    if (kw) {
+      const hay = `${s.numberLabel} ${s.title} ${s.titlePath.join('/')} ${s.content}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+
+  return {
+    totalMatched: matched.length,
+    sections: matched.slice(0, 30).map((s) => ({
+      sectionId: s.sectionId,
+      numberLabel: s.numberLabel,
+      level: s.level,
+      title: s.title,
+      titlePath: s.titlePath,
+      generateEnabled: s.generateEnabled,
+      content: s.content,
+      displayRowCount: s.displayRows.length,
+    })),
+  };
+}
+
+export async function reqExportDocx(
+  workspaceDir: string,
+  params: {
+    documentTitle?: string;
+    includeDiagrams?: boolean;
+    architectureInsertMode?: 'TOP' | 'CHAPTER';
+    note?: string;
+  } = {},
+): Promise<GeneratedArtifact> {
+  const { stateDir, outputsDir } = ensureDirs(workspaceDir);
+  const sections = loadPlannedSections(workspaceDir);
+  const val = reqValidate(workspaceDir);
+
+  const ctxPath = path.join(stateDir, 'req_context.json');
+  const ctx = fs.existsSync(ctxPath)
+    ? (JSON.parse(fs.readFileSync(ctxPath, 'utf8')) as {
+        sourceExcelPath?: string;
+        sourceCosmicArtifactId?: string;
+        sourceCosmicVersion?: number;
+        templatePath?: string;
+        docMode?: RequirementDocMode;
+      })
+    : {};
+
+  // Load template intro paragraphs if user uploaded a custom .docx template
+  let templateTitle = '';
+  let templateIntroParagraphs: Array<{ text: string; isHeading: boolean }> = [];
+  let templateLabel = '系统内置标准模板';
+  if (ctx.templatePath && ctx.templatePath !== 'builtin') {
+    const absTpl = resolveSafePath(workspaceDir, ctx.templatePath);
+    if (fs.existsSync(absTpl)) {
+      templateLabel = path.basename(absTpl);
+      const extracted = extractDocxTemplateParagraphs(fs.readFileSync(absTpl));
+      templateTitle = extracted.title;
+      templateIntroParagraphs = extracted.introParagraphs;
+    }
+  }
+
+  // Load diagrams if includeDiagrams !== false
+  const diagramsPath = path.join(stateDir, 'diagrams.json');
+  const allDiagrams: DiagramItemRecord[] =
+    params.includeDiagrams !== false && fs.existsSync(diagramsPath)
+      ? ((JSON.parse(fs.readFileSync(diagramsPath, 'utf8')) as { diagrams?: DiagramItemRecord[] }).diagrams ?? [])
+      : [];
+
+  const renderedMap = new Map<string, { pngBuffer: Buffer; width: number; height: number }>();
+  for (const d of allDiagrams) {
+    const shot = renderDiagramToPngBuffer(d);
+    if (shot) renderedMap.set(d.diagramId, shot);
+  }
+
+  const headingMap: Record<number, (typeof HeadingLevel)[keyof typeof HeadingLevel]> = {
+    1: HeadingLevel.HEADING_1,
+    2: HeadingLevel.HEADING_2,
+    3: HeadingLevel.HEADING_3,
+    4: HeadingLevel.HEADING_4,
+  };
+
+  const docTitle =
+    params.documentTitle?.trim() ||
+    templateTitle ||
+    `${path.basename(ctx.sourceExcelPath || '软件系统', path.extname(ctx.sourceExcelPath || ''))}需求规格说明书`;
+
+  const children: Array<Paragraph | Table> = [
+    new Paragraph({
+      text: docTitle,
+      heading: HeadingLevel.TITLE,
+      alignment: AlignmentType.CENTER,
+      spacing: { after: 320 },
+    }),
+  ];
+
+  // Preserve uploaded Word template's introductory paragraphs (skipping duplicate document title)
+  for (const tp of templateIntroParagraphs) {
+    if (tp.text === docTitle) continue;
+    children.push(
+      new Paragraph({
+        text: tp.text,
+        heading: tp.isHeading ? HeadingLevel.HEADING_1 : undefined,
+        spacing: { before: tp.isHeading ? 220 : 80, after: 100 },
+      }),
+    );
+  }
+
+  let embeddedDiagramCount = 0;
+  const usedDiagramIds = new Set<string>();
+
+  const pushDiagramBlock = (d: DiagramItemRecord) => {
+    const kindName = d.kind === 'ARCHITECTURE' ? '系统功能架构图' : d.kind === 'SEQUENCE' ? '业务时序图' : '业务用例图';
+    children.push(
+      new Paragraph({
+        children: [new TextRun({ text: `图：${d.title}（${kindName}）`, bold: true, color: '1E3A8A', size: 20 })],
+        alignment: AlignmentType.CENTER,
+        spacing: { before: 180, after: 80 },
+      }),
+    );
+    const shot = renderedMap.get(d.diagramId);
+    if (shot) {
+      const maxW = 550;
+      const maxH = 680;
+      const ratio = shot.height / Math.max(1, shot.width);
+      let drawW = maxW;
+      let drawH = Math.round(drawW * ratio);
+      if (drawH > maxH) {
+        drawH = maxH;
+        drawW = Math.round(drawH / Math.max(0.01, ratio));
+      }
+      children.push(
+        new Paragraph({
+          alignment: AlignmentType.CENTER,
+          spacing: { after: 200 },
+          children: [
+            new ImageRun({
+              type: 'png',
+              data: shot.pngBuffer,
+              transformation: { width: Math.max(160, drawW), height: Math.max(100, drawH) },
+            }),
+          ],
+        }),
+      );
+      embeddedDiagramCount++;
+    } else {
+      children.push(
+        new Paragraph({
+          children: [new TextRun({ text: d.diagramCode, font: 'Consolas', size: 16, color: '334155' })],
+          spacing: { after: 160 },
+        }),
+      );
+    }
+    usedDiagramIds.add(d.diagramId);
+  };
+
+  // Top architecture diagrams
+  const archMode = params.architectureInsertMode || 'TOP';
+  if (archMode === 'TOP') {
+    const archDiags = allDiagrams.filter((d) => d.kind === 'ARCHITECTURE');
+    if (archDiags.length > 0) {
+      children.push(
+        new Paragraph({
+          text: '总体功能架构设计',
+          heading: HeadingLevel.HEADING_1,
+          spacing: { before: 260, after: 120 },
+        }),
+      );
+      for (const d of archDiags) pushDiagramBlock(d);
+    }
+  }
+
+  let totalWords = 0;
+
+  for (const sec of sections) {
+    const lvl = Math.max(1, Math.min(4, sec.level));
+    children.push(
+      new Paragraph({
+        text: `${sec.numberLabel} ${sec.title}`,
+        heading: headingMap[lvl],
+        spacing: { before: 240, after: 120 },
+      }),
+    );
+
+    if (sec.content) {
+      totalWords += sec.content.length;
+      for (const para of sec.content.replace(/\r\n/g, '\n').split('\n')) {
+        if (!para.trim()) continue;
+        children.push(
+          new Paragraph({
+            children: [new TextRun({ text: para.trim(), size: 21 })],
+            spacing: { after: 100 },
+          }),
+        );
+      }
+    }
+
+    if (sec.displayRows && sec.displayRows.length > 0) {
+      const cols = Object.keys(sec.displayRows[0]);
+      if (cols.length > 0) {
+        const headerCells = cols.map(
+          (col) =>
+            new TableCell({
+              shading: { type: ShadingType.CLEAR, fill: '1E3A8A' },
+              children: [
+                new Paragraph({
+                  children: [new TextRun({ text: col, bold: true, color: 'FFFFFF', size: 18 })],
+                }),
+              ],
+            }),
+        );
+        const bodyRows = sec.displayRows.map(
+          (r) =>
+            new TableRow({
+              children: cols.map(
+                (col) =>
+                  new TableCell({
+                    children: [
+                      new Paragraph({
+                        children: [new TextRun({ text: String(r[col] ?? ''), size: 18 })],
+                      }),
+                    ],
+                  }),
+              ),
+            }),
+        );
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            borders: {
+              top: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+              bottom: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+              left: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+              right: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+            },
+            rows: [new TableRow({ children: headerCells }), ...bodyRows],
+          }),
+        );
+      }
+    }
+
+    // Match chapter diagrams by exact titlePath or leaf title
+    const secPathKey = sec.titlePath.join('/');
+    const chapterDiagrams = allDiagrams.filter((d) => {
+      if (usedDiagramIds.has(d.diagramId)) return false;
+      if (d.titlePath && d.titlePath.length > 0) {
+        return d.titlePath.join('/') === secPathKey;
+      }
+      return d.title.includes(sec.title);
+    });
+    for (const d of chapterDiagrams) {
+      pushDiagramBlock(d);
+    }
+  }
+
+  // Append any remaining unmatched diagrams at the end so zero diagrams are ever lost
+  const remainingDiags = allDiagrams.filter((d) => !usedDiagramIds.has(d.diagramId));
+  if (remainingDiags.length > 0) {
+    children.push(
+      new Paragraph({
+        text: '附：系统架构与业务交互设计图',
+        heading: HeadingLevel.HEADING_1,
+        spacing: { before: 280, after: 120 },
+      }),
+    );
+    for (const d of remainingDiags) pushDiagramBlock(d);
+  }
+
+  const existingReqDocs = readArtifactsManifest(workspaceDir).filter((a) => a.artifactType === 'requirement-docx');
+  const version = existingReqDocs.length + 1;
+  const baseName = path
+    .basename(ctx.sourceExcelPath || '需求规格说明书', path.extname(ctx.sourceExcelPath || ''))
+    .replace(/^COSMIC_/, '')
+    .replace(/_v\d+$/i, '');
+  const suffix = embeddedDiagramCount > 0 ? '_含图版' : '';
+  const fileName = `需求规格说明书_${baseName}${suffix}_v${version}.docx`;
+  const outAbs = path.join(outputsDir, fileName);
+  const outRel = `outputs/${fileName}`;
+
+  const doc = new Document({ sections: [{ children }] });
+  const buf = await Packer.toBuffer(doc);
+  fs.writeFileSync(outAbs, buf);
+
+  const lineage: ArtifactSourceLineage = {
+    sourceExcelPath: ctx.sourceExcelPath,
+    sourceCosmicArtifactId: ctx.sourceCosmicArtifactId,
+    sourceCosmicVersion: ctx.sourceCosmicVersion,
+    templateDocxPath: ctx.templatePath,
+  };
+
+  const artifact: GeneratedArtifact = {
+    id: `doc_v${version}_${Date.now().toString(36)}`,
+    artifactType: 'requirement-docx',
+    fileName,
+    relativePath: outRel,
+    version,
+    createdAt: new Date().toISOString(),
+    note: params.note,
+    lineage,
+    docStats: {
+      docMode: ctx.docMode || 'doc1',
+      totalSections: sections.length,
+      generatedSections: sections.filter((s) => s.generateEnabled && Boolean(s.content.trim())).length,
+      embeddedDiagramCount,
+      totalWords,
+      templateUsed: templateLabel,
+      sourceExcelName: path.basename(ctx.sourceExcelPath || ''),
+      validationPassed: val.status === 'PASS',
+    },
+  };
+
+  appendArtifactManifest(workspaceDir, artifact);
+  return artifact;
+}
+
+// ==================== 6. Architecture & UML Picture Planning, Validation & Publishing ====================
+
+export function picPlanTasks(
+  workspaceDir: string,
+  params: {
+    excelPath?: string;
+    includeArchitecture?: boolean;
+    architectureSyntax?: 'html' | 'architecture-json';
+    includeUseCase?: boolean;
+    includeSequence?: boolean;
+    groupByHeader?: string;
+    moduleFilterKeyword?: string;
+    actorField?: string;
+    maxDiagrams?: number;
+  },
+) {
+  const { stateDir, picTasksDir } = ensureDirs(workspaceDir);
+  const table = loadExcelOrLatestCosmicTable(workspaceDir, params.excelPath);
+
+  for (const f of fs.readdirSync(picTasksDir)) {
+    if (f.endsWith('.json')) fs.unlinkSync(path.join(picTasksDir, f));
+  }
+
+  const titleHeaders = ['一级模块', '二级模块', '三级模块'].filter((h) => table.headers.includes(h));
+  const effTitleHeaders = titleHeaders.length > 0 ? titleHeaders : table.headers.slice(0, Math.min(3, table.headers.length));
+  const groupHeader =
+    params.groupByHeader && table.headers.includes(params.groupByHeader)
+      ? params.groupByHeader
+      : effTitleHeaders[Math.min(1, effTitleHeaders.length - 1)] || effTitleHeaders[0];
+  const actorCol =
+    params.actorField && table.headers.includes(params.actorField)
+      ? params.actorField
+      : table.headers.find((h) => h.includes('用户') || h.includes('角色')) || '';
+
+  const kw = (params.moduleFilterKeyword || '').trim().toLowerCase();
+  const filteredRows = kw
+    ? table.rows.filter((r) => Object.values(r).join(' ').toLowerCase().includes(kw))
+    : table.rows;
+
+  const maxDiagrams = Math.max(1, Math.min(25, params.maxDiagrams ?? 10));
+  const tasks: Array<{
+    diagramId: string;
+    kind: DiagramKind;
+    diagramSyntax: DiagramSyntax;
+    title: string;
+    titlePath: string[];
+    specFile: string;
+  }> = [];
+
+  // 1. Architecture Diagram (panoramic hierarchy across modules)
+  if (params.includeArchitecture !== false) {
+    const archSyntax: DiagramSyntax = params.architectureSyntax || 'html';
+    const sysName =
+      filteredRows.find((r) => r['子系统'])?.['子系统'] ||
+      path.basename(table.resolvedExcelPath, path.extname(table.resolvedExcelPath)).replace(/^COSMIC_/, '');
+    const domainMap = new Map<string, Map<string, Set<string>>>();
+    for (const r of filteredRows) {
+      const l1 = (r[effTitleHeaders[0]] || '核心业务域').trim();
+      const l2 = (r[effTitleHeaders[1] || effTitleHeaders[0]] || l1).trim();
+      const l3 = (r[effTitleHeaders[2] || '功能过程'] || r['功能用户需求'] || '').trim().slice(0, 28);
+      if (!domainMap.has(l1)) domainMap.set(l1, new Map());
+      const m2 = domainMap.get(l1)!;
+      if (!m2.has(l2)) m2.set(l2, new Set());
+      if (l3 && m2.get(l2)!.size < 6) m2.get(l2)!.add(l3);
+    }
+
+    const moduleHierarchy = Array.from(domainMap.entries()).map(([l1, m2]) => ({
+      domain: l1,
+      modules: Array.from(m2.entries()).map(([l2, items]) => ({
+        module: l2,
+        functions: Array.from(items),
+      })),
+    }));
+
+    const diagramId = 'arch_01';
+    const specRel = `state/pic_tasks/${diagramId}.json`;
+    const title = `${sysName}总体功能架构图`;
+    fs.writeFileSync(
+      path.join(picTasksDir, `${diagramId}.json`),
+      JSON.stringify(
+        {
+          diagramId,
+          kind: 'ARCHITECTURE',
+          diagramSyntax: archSyntax,
+          title,
+          titlePath: [],
+          systemName: sysName,
+          moduleHierarchy,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    tasks.push({
+      diagramId,
+      kind: 'ARCHITECTURE',
+      diagramSyntax: archSyntax,
+      title,
+      titlePath: [],
+      specFile: specRel,
+    });
+  }
+
+  // Group rows by groupHeader for Use-Case & Sequence diagrams
+  if (params.includeUseCase || params.includeSequence) {
+    const moduleGroups = new Map<string, { titlePath: string[]; rows: Array<Record<string, string>> }>();
+    const stopIdx = effTitleHeaders.indexOf(groupHeader);
+    const pathCols = stopIdx >= 0 ? effTitleHeaders.slice(0, stopIdx + 1) : [groupHeader];
+
+    for (const r of filteredRows) {
+      const tPath = pathCols.map((c) => (r[c] || '').trim()).filter(Boolean);
+      const key = tPath.join(' / ') || '核心业务模块';
+      if (!moduleGroups.has(key)) {
+        moduleGroups.set(key, { titlePath: tPath, rows: [] });
+      }
+      moduleGroups.get(key)!.rows.push(r);
+    }
+
+    let ucIdx = 0;
+    let seqIdx = 0;
+    for (const [, grp] of moduleGroups.entries()) {
+      if (tasks.length >= maxDiagrams) break;
+      const modTitle = grp.titlePath[grp.titlePath.length - 1] || '业务模块';
+      const actors = Array.from(
+        new Set(
+          grp.rows
+            .map((r) => (actorCol ? r[actorCol] : ''))
+            .filter(Boolean)
+            .flatMap((a) => a.split(/[\r\n；;、]+/).map((s) => s.replace(/^(发起者|接收者)[:：]\s*/, '').trim()))
+            .filter(Boolean),
+        ),
+      ).slice(0, 5);
+
+      const distinctProcesses = Array.from(
+        new Set(
+          grp.rows
+            .map((r) => (r['功能过程'] || r[effTitleHeaders[effTitleHeaders.length - 1]] || r['功能用户需求'] || '').trim())
+            .filter(Boolean),
+        ),
+      ).slice(0, 10);
+
+      if (params.includeUseCase && tasks.length < maxDiagrams) {
+        ucIdx++;
+        const diagramId = `uc_${String(ucIdx).padStart(2, '0')}`;
+        const specRel = `state/pic_tasks/${diagramId}.json`;
+        const title = `${modTitle}用例图`;
+        fs.writeFileSync(
+          path.join(picTasksDir, `${diagramId}.json`),
+          JSON.stringify(
+            {
+              diagramId,
+              kind: 'USE_CASE',
+              diagramSyntax: 'plantuml',
+              title,
+              titlePath: grp.titlePath,
+              actors: actors.length > 0 ? actors : ['业务用户'],
+              distinctProcesses,
+              sampleRecords: grp.rows.slice(0, 15),
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        );
+        tasks.push({
+          diagramId,
+          kind: 'USE_CASE',
+          diagramSyntax: 'plantuml',
+          title,
+          titlePath: grp.titlePath,
+          specFile: specRel,
+        });
+      }
+
+      if (params.includeSequence && tasks.length < maxDiagrams) {
+        seqIdx++;
+        const diagramId = `seq_${String(seqIdx).padStart(2, '0')}`;
+        const specRel = `state/pic_tasks/${diagramId}.json`;
+        const title = `${modTitle}业务时序图`;
+        fs.writeFileSync(
+          path.join(picTasksDir, `${diagramId}.json`),
+          JSON.stringify(
+            {
+              diagramId,
+              kind: 'SEQUENCE',
+              diagramSyntax: 'plantuml-sequence',
+              title,
+              titlePath: grp.titlePath,
+              actors: actors.length > 0 ? actors : ['发起方'],
+              distinctProcesses,
+              sampleRecords: grp.rows.slice(0, 18),
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        );
+        tasks.push({
+          diagramId,
+          kind: 'SEQUENCE',
+          diagramSyntax: 'plantuml-sequence',
+          title,
+          titlePath: grp.titlePath,
+          specFile: specRel,
+        });
+      }
+    }
+  }
+
+  const planMeta = {
+    sourceExcelPath: table.resolvedExcelPath,
+    sourceCosmicArtifactId: table.sourceCosmicArtifactId,
+    sourceCosmicVersion: table.sourceCosmicVersion,
+    totalTasks: tasks.length,
+    tasks,
+    plannedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(path.join(stateDir, 'pic_plan.json'), JSON.stringify(planMeta, null, 2), 'utf8');
+
+  return planMeta;
+}
+
+export function picSaveDiagram(
+  workspaceDir: string,
+  params: {
+    diagramId: string;
+    kind: DiagramKind;
+    title: string;
+    diagramSyntax: DiagramSyntax;
+    diagramCode: string;
+    titlePath?: string[];
+    feedback?: string;
+  },
+) {
+  const { stateDir } = ensureDirs(workspaceDir);
+  const check = validateDiagramCode(params.diagramSyntax, params.diagramCode);
+  if (!check.valid) {
+    return {
+      status: 'FAIL' as const,
+      diagramId: params.diagramId,
+      errors: check.errors,
+      warnings: check.warnings,
+    };
+  }
+
+  const diagramsPath = path.join(stateDir, 'diagrams.json');
+  const diagrams: DiagramItemRecord[] = fs.existsSync(diagramsPath)
+    ? ((JSON.parse(fs.readFileSync(diagramsPath, 'utf8')) as { diagrams?: DiagramItemRecord[] }).diagrams ?? [])
+    : [];
+
+  const now = new Date().toISOString();
+  const existingIdx = diagrams.findIndex((d) => d.diagramId === params.diagramId);
+
+  if (existingIdx >= 0) {
+    const prev = diagrams[existingIdx];
+    const nextRev = prev.revisionNo + 1;
+    prev.title = params.title || prev.title;
+    prev.kind = params.kind || prev.kind;
+    prev.diagramSyntax = params.diagramSyntax;
+    prev.diagramCode = check.normalizedCode;
+    if (params.titlePath) prev.titlePath = params.titlePath;
+    prev.revisionNo = nextRev;
+    prev.lastFeedback = params.feedback;
+    prev.updatedAt = now;
+    prev.revisions.push({
+      revisionNo: nextRev,
+      feedback: params.feedback,
+      diagramSyntax: params.diagramSyntax,
+      diagramCode: check.normalizedCode,
+      createdAt: now,
+    });
+  } else {
+    diagrams.push({
+      diagramId: params.diagramId,
+      kind: params.kind,
+      sortOrder: diagrams.length + 1,
+      title: params.title,
+      titlePath: params.titlePath || [],
+      diagramSyntax: params.diagramSyntax,
+      diagramCode: check.normalizedCode,
+      revisionNo: 1,
+      lastFeedback: params.feedback,
+      revisions: [
+        {
+          revisionNo: 1,
+          feedback: params.feedback,
+          diagramSyntax: params.diagramSyntax,
+          diagramCode: check.normalizedCode,
+          createdAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+  }
+
+  fs.writeFileSync(diagramsPath, JSON.stringify({ diagrams }, null, 2), 'utf8');
+  return {
+    status: 'PASS' as const,
+    diagramId: params.diagramId,
+    revisionNo: existingIdx >= 0 ? diagrams[existingIdx].revisionNo : 1,
+    totalActiveDiagrams: diagrams.length,
+  };
+}
+
+export function picQueryDiagrams(workspaceDir: string, params: { diagramId?: string; keyword?: string } = {}) {
+  const diagramsPath = path.join(workspaceDir, 'state', 'diagrams.json');
+  const diagrams: DiagramItemRecord[] = fs.existsSync(diagramsPath)
+    ? ((JSON.parse(fs.readFileSync(diagramsPath, 'utf8')) as { diagrams?: DiagramItemRecord[] }).diagrams ?? [])
+    : [];
+
+  const kw = (params.keyword || '').trim().toLowerCase();
+  const filtered = diagrams.filter((d) => {
+    if (params.diagramId && d.diagramId !== params.diagramId) return false;
+    if (kw && !`${d.diagramId} ${d.title} ${d.titlePath.join('/')}`.toLowerCase().includes(kw)) return false;
+    return true;
+  });
+
+  return {
+    totalMatched: filtered.length,
+    diagrams: filtered,
+  };
+}
+
+export async function picPublishBundle(
+  workspaceDir: string,
+  params: {
+    embedIntoRequirementDoc?: boolean;
+    architectureInsertMode?: 'TOP' | 'CHAPTER';
+    note?: string;
+  } = {},
+): Promise<{
+  diagramArtifact: GeneratedArtifact;
+  embeddedDocArtifact?: GeneratedArtifact;
+}> {
+  const { stateDir, outputsDir } = ensureDirs(workspaceDir);
+  const diagramsPath = path.join(stateDir, 'diagrams.json');
+  const diagrams: DiagramItemRecord[] = fs.existsSync(diagramsPath)
+    ? ((JSON.parse(fs.readFileSync(diagramsPath, 'utf8')) as { diagrams?: DiagramItemRecord[] }).diagrams ?? [])
+    : [];
+
+  if (diagrams.length === 0) {
+    throw new Error('当前工作区尚未保存任何已校验通过的图表，请先调用 pic_save_diagram');
+  }
+
+  const planPath = path.join(stateDir, 'pic_plan.json');
+  const planMeta = fs.existsSync(planPath)
+    ? (JSON.parse(fs.readFileSync(planPath, 'utf8')) as {
+        sourceExcelPath?: string;
+        sourceCosmicArtifactId?: string;
+        sourceCosmicVersion?: number;
+      })
+    : {};
+
+  const existingBundles = readArtifactsManifest(workspaceDir).filter((a) => a.artifactType === 'diagram-bundle');
+  const version = existingBundles.length + 1;
+  const fileName = `架构与UML设计图集_v${version}.html`;
+  const outAbs = path.join(outputsDir, fileName);
+  const outRel = `outputs/${fileName}`;
+
+  // Build standalone offline interactive HTML gallery file so user can also download all diagrams in one file!
+  const cardsHtml = diagrams
+    .map((d) => {
+      const kindBadge = d.kind === 'ARCHITECTURE' ? '功能架构图' : d.kind === 'SEQUENCE' ? '业务时序图' : '业务用例图';
+      let visualHtml = '';
+      if (d.diagramSyntax === 'html') {
+        const escapedSrcdoc = d.diagramCode.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+        visualHtml = `<iframe style="width:1280px;height:720px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;" sandbox="allow-same-origin" srcdoc="${escapedSrcdoc}"></iframe>`;
+      } else {
+        const rendered = renderDiagramToSvg(d.diagramSyntax, d.diagramCode);
+        visualHtml = rendered ? rendered.svg : `<pre>${d.diagramCode}</pre>`;
+      }
+      return `<section style="background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px;margin-bottom:24px;box-shadow:0 2px 8px rgba(0,0,0,0.05);">
+        <h2 style="margin:0 0 12px;font-size:18px;color:#1e3a8a;">[${kindBadge}] ${d.title} (v${d.revisionNo})</h2>
+        <div style="overflow:auto;">${visualHtml}</div>
+      </section>`;
+    })
+    .join('\n');
+
+  const galleryHtml = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>SFPM 架构与 UML 设计图集 v${version}</title></head>
+  <body style="margin:0;padding:28px;background:#f8fafc;font-family:-apple-system,'Microsoft YaHei',sans-serif;">
+    <h1 style="color:#0f172a;margin-top:0;">SFPM 系统架构与 UML 设计图集（v${version}）</h1>
+    ${cardsHtml}
+  </body></html>`;
+
+  fs.writeFileSync(outAbs, galleryHtml, 'utf8');
+
+  const diagramArtifact: GeneratedArtifact = {
+    id: `diag_v${version}_${Date.now().toString(36)}`,
+    artifactType: 'diagram-bundle',
+    fileName,
+    relativePath: outRel,
+    version,
+    createdAt: new Date().toISOString(),
+    note: params.note,
+    lineage: {
+      sourceExcelPath: planMeta.sourceExcelPath,
+      sourceCosmicArtifactId: planMeta.sourceCosmicArtifactId,
+      sourceCosmicVersion: planMeta.sourceCosmicVersion,
+    },
+    diagramStats: {
+      totalDiagrams: diagrams.length,
+      architectureCount: diagrams.filter((d) => d.kind === 'ARCHITECTURE').length,
+      useCaseCount: diagrams.filter((d) => d.kind === 'USE_CASE').length,
+      sequenceCount: diagrams.filter((d) => d.kind === 'SEQUENCE').length,
+      sourceExcelName: path.basename(planMeta.sourceExcelPath || ''),
+      items: diagrams.map((d) => ({
+        diagramId: d.diagramId,
+        kind: d.kind,
+        title: d.title,
+        titlePath: d.titlePath,
+        diagramSyntax: d.diagramSyntax,
+        diagramCode: d.diagramCode,
+        revisionNo: d.revisionNo,
+      })),
+    },
+  };
+
+  appendArtifactManifest(workspaceDir, diagramArtifact);
+
+  let embeddedDocArtifact: GeneratedArtifact | undefined;
+  const hasPlannedReqDoc = fs.existsSync(path.join(stateDir, 'req_sections.json'));
+  if (params.embedIntoRequirementDoc && hasPlannedReqDoc) {
+    embeddedDocArtifact = await reqExportDocx(workspaceDir, {
+      includeDiagrams: true,
+      architectureInsertMode: params.architectureInsertMode || 'TOP',
+      note: params.note || `已嵌入最新确认的 ${diagrams.length} 张架构/UML设计图`,
+    });
+  }
+
+  return { diagramArtifact, embeddedDocArtifact };
+}

@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+server/dist/
+web/dist/
+dist/
+
+# Runtime data, local sessions, uploads, and API keys (DO NOT COMMIT)
+server/data/
+data/
+runtime/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Packaged archives
+*.zip
+*.tar.gz
+
+# Logs & OS/Editor junk
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
