@@ -10,8 +10,10 @@ import {
   type DiagramArtifactEntry,
   type GeneratedArtifact,
   type HealthResponse,
+  type InteractiveOptionCard,
   type InteractiveOptionItem,
   type ModelProfileDto,
+  type ReqDocConfigFormSpec,
   type TokenUsageSummary,
   type TraceEventItem,
   type UploadedAttachment,
@@ -353,6 +355,144 @@ async function handleAttachSampleDocx(autoSendReply?: string) {
   } finally {
     isUploading.value = false;
   }
+}
+
+interface ReqFormLevelDraft {
+  header: string;
+  enabled: boolean;
+  generateHeaders: string[];
+  wordCount: number;
+}
+
+interface ReqFormDraft {
+  docMode: 'doc1' | 'doc2';
+  useBuiltinTemplate: boolean;
+  levels: ReqFormLevelDraft[];
+  displayHeaders: string[];
+}
+
+const reqFormDrafts = ref<Record<string, ReqFormDraft>>({});
+
+function getReqFormDraft(card: InteractiveOptionCard): ReqFormDraft {
+  const spec = card.reqDocForm!;
+  if (!reqFormDrafts.value[card.id]) {
+    const genLevelSet = new Set(
+      spec.generateLevels && spec.generateLevels.length > 0
+        ? spec.generateLevels
+        : [Math.max(1, spec.titleHeaders.length)],
+    );
+    const titleSet = new Set(spec.titleHeaders);
+    const nonTitleDefaults = spec.generateHeaders.filter((h) => !titleSet.has(h));
+    const fallbackGen = nonTitleDefaults.length > 0 ? nonTitleDefaults : spec.allHeaders.filter((h) => !titleSet.has(h)).slice(0, 2);
+
+    reqFormDrafts.value[card.id] = {
+      docMode: spec.docMode || 'doc1',
+      useBuiltinTemplate: !spec.hasUploadedTemplate,
+      levels: spec.titleHeaders.map((h, i) => ({
+        header: h,
+        enabled: genLevelSet.has(i + 1),
+        generateHeaders: [...fallbackGen],
+        wordCount: spec.targetWordCount || 250,
+      })),
+      displayHeaders: [...(spec.displayHeaders || [])],
+    };
+  }
+  return reqFormDrafts.value[card.id];
+}
+
+function getReqFormRemainingHeaders(spec: ReqDocConfigFormSpec, draft: ReqFormDraft): string[] {
+  const chosenTitles = new Set(draft.levels.map((l) => l.header));
+  return spec.allHeaders.filter((h) => !chosenTitles.has(h));
+}
+
+function addReqFormLevel(card: InteractiveOptionCard) {
+  const spec = card.reqDocForm!;
+  const draft = getReqFormDraft(card);
+  const remaining = getReqFormRemainingHeaders(spec, draft);
+  if (remaining.length === 0) return;
+  draft.levels.push({
+    header: remaining[0],
+    enabled: true,
+    generateHeaders: remaining.slice(1, 3),
+    wordCount: spec.targetWordCount || 250,
+  });
+}
+
+function removeReqFormLevel(card: InteractiveOptionCard, idx: number) {
+  const draft = getReqFormDraft(card);
+  if (draft.levels.length <= 1) return;
+  draft.levels.splice(idx, 1);
+}
+
+function toggleChipInList(list: string[], value: string) {
+  const i = list.indexOf(value);
+  if (i >= 0) list.splice(i, 1);
+  else list.push(value);
+}
+
+async function submitReqDocConfigForm(card: InteractiveOptionCard) {
+  if (isStreaming.value || !card.reqDocForm) return;
+  const spec = card.reqDocForm;
+  const draft = getReqFormDraft(card);
+
+  const titleHeaders = draft.levels.map((l) => l.header).filter(Boolean);
+  let generateLevels = draft.levels
+    .map((l, idx) => (l.enabled ? idx + 1 : -1))
+    .filter((n) => n > 0);
+  if (generateLevels.length === 0 && draft.levels.length > 0) {
+    generateLevels = [draft.levels.length];
+    draft.levels[draft.levels.length - 1].enabled = true;
+  }
+
+  const levelGenerateHeaders: Record<string, string[]> = {};
+  const levelWordCounts: Record<string, number> = {};
+  const unionGenHeaders = new Set<string>();
+  draft.levels.forEach((l, idx) => {
+    if (!l.enabled) return;
+    const lvKey = String(idx + 1);
+    if (l.generateHeaders.length > 0) {
+      levelGenerateHeaders[lvKey] = [...l.generateHeaders];
+      l.generateHeaders.forEach((h) => unionGenHeaders.add(h));
+    }
+    levelWordCounts[lvKey] = Math.max(80, Math.min(1200, Number(l.wordCount) || 250));
+  });
+
+  const templatePath =
+    !draft.useBuiltinTemplate && spec.hasUploadedTemplate && spec.selectedTemplatePath
+      ? spec.selectedTemplatePath
+      : 'builtin';
+
+  const leafWords = levelWordCounts[String(generateLevels[generateLevels.length - 1])] || spec.targetWordCount || 250;
+  const configPayload = {
+    excelPath: spec.excelPath,
+    templatePath,
+    docMode: draft.docMode,
+    titleHeaders,
+    generateLevels,
+    generateHeaders: Array.from(unionGenHeaders),
+    levelGenerateHeaders,
+    levelWordCounts,
+    displayHeaders: draft.docMode === 'doc1' ? [...draft.displayHeaders] : [],
+    targetWordCount: leafWords,
+  };
+
+  const levelSummary = draft.levels
+    .map(
+      (l, idx) =>
+        `${idx + 1}级「${l.header}」(${l.enabled ? `开启生成，依据: ${l.generateHeaders.join('、') || '默认'}，约${l.wordCount}字` : '仅作目录标题'})`,
+    )
+    .join('；');
+
+  inputText.value =
+    `已确认需求规格说明书参数，请直接调用 req_plan_sections 并立即开始生成（无需再次确认）：\n` +
+    `- 数据源：${spec.excelFileName}（${spec.excelPath}）\n` +
+    `- Word 模板：${templatePath === 'builtin' ? '系统内置标准模板 (builtin)' : templatePath}\n` +
+    `- 文档模式：${draft.docMode.toUpperCase()}\n` +
+    `- 标题与生成开关：${levelSummary}\n` +
+    `- 末级展示字段：${draft.displayHeaders.join('、') || '无'}\n` +
+    `\`\`\`json\n${JSON.stringify(configPayload)}\n\`\`\``;
+
+  await handleSend();
 }
 
 async function handleOptionItemClick(opt: InteractiveOptionItem) {
@@ -915,18 +1055,182 @@ onMounted(async () => {
                 ⚠️ {{ msg.error }}
               </div>
 
-              <!-- Interactive Option Confirmation Card (Slot-Filling & Missing File Shortcuts) -->
+              <!-- Interactive Option Confirmation Card (Slot-Filling, Visual ReqDoc Config Form & Shortcuts) -->
               <div v-if="msg.optionCard" class="option-card">
                 <div class="option-card-title">✨ {{ msg.optionCard.title }}</div>
                 <div v-if="msg.optionCard.description" class="option-card-desc">
                   {{ msg.optionCard.description }}
                 </div>
-                <div class="option-btn-grid">
+
+                <!-- Inline Visual Requirement Doc Config Form (matches SFPM table-header config UX) -->
+                <div v-if="msg.optionCard.reqDocForm" class="reqform-box">
+                  <div class="reqform-meta-bar">
+                    <span class="reqform-badge">
+                      📊 数据源：<strong>{{ msg.optionCard.reqDocForm.excelFileName }}</strong>
+                      <template v-if="msg.optionCard.reqDocForm.isFromSessionCosmic">
+                        （本会话 COSMIC v{{ msg.optionCard.reqDocForm.sourceCosmicVersion }}）
+                      </template>
+                      · {{ msg.optionCard.reqDocForm.totalRows }} 行
+                    </span>
+                    <span class="reqform-badge">
+                      📄 模板：
+                      <strong v-if="msg.optionCard.reqDocForm.hasUploadedTemplate && !getReqFormDraft(msg.optionCard).useBuiltinTemplate">
+                        已上传模板
+                      </strong>
+                      <strong v-else>系统内置标准模板</strong>
+                      <button
+                        type="button"
+                        class="reqform-link-btn"
+                        :disabled="isStreaming"
+                        @click="triggerFileSelect('.docx', '我已上传自定义 Word 模板，请刷新需求文档配置表单')"
+                      >
+                        📎 上传自定义模板
+                      </button>
+                    </span>
+                  </div>
+
+                  <!-- Doc Mode Toggle -->
+                  <div class="reqform-section">
+                    <div class="reqform-label">文档生成模式</div>
+                    <div class="reqform-mode-row">
+                      <button
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getReqFormDraft(msg.optionCard).docMode === 'doc1' }"
+                        @click="getReqFormDraft(msg.optionCard).docMode = 'doc1'"
+                      >
+                        Doc1（章节业务综述 + 末级明细表）
+                      </button>
+                      <button
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getReqFormDraft(msg.optionCard).docMode === 'doc2' }"
+                        @click="getReqFormDraft(msg.optionCard).docMode = 'doc2'"
+                      >
+                        Doc2（规约必填要素重写模式）
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- Title Levels & Per-Level Independent Generation Switches -->
+                  <div class="reqform-section">
+                    <div class="reqform-label">标题字段与各级「启动生成模块」开关（至少保留 1 级）</div>
+                    <div
+                      v-for="(lv, lvIdx) in getReqFormDraft(msg.optionCard).levels"
+                      :key="lvIdx"
+                      class="reqform-level-group"
+                    >
+                      <div class="reqform-level-head">
+                        <span class="reqform-level-tag">{{ lvIdx + 1 }}级标题</span>
+                        <select v-model="lv.header" class="reqform-select">
+                          <option
+                            v-for="h in msg.optionCard.reqDocForm.allHeaders"
+                            :key="h"
+                            :value="h"
+                          >
+                            {{ h }}
+                          </option>
+                        </select>
+                        <button
+                          type="button"
+                          class="reqform-del-btn"
+                          :disabled="getReqFormDraft(msg.optionCard).levels.length <= 1"
+                          title="删除该标题级别"
+                          @click="removeReqFormLevel(msg.optionCard, lvIdx)"
+                        >
+                          🗑
+                        </button>
+                      </div>
+
+                      <div class="reqform-toggle-card" :class="{ enabled: lv.enabled }">
+                        <div class="reqform-toggle-row" @click="lv.enabled = !lv.enabled">
+                          <span class="reqform-toggle-title">
+                            {{ lvIdx + 1 }}级标题「{{ lv.header }}」启动生成模块
+                          </span>
+                          <span class="reqform-switch" :class="{ on: lv.enabled }">
+                            <span class="reqform-switch-label">{{ lv.enabled ? '开' : '关' }}</span>
+                            <span class="reqform-switch-dot"></span>
+                          </span>
+                        </div>
+
+                        <div v-if="lv.enabled" class="reqform-toggle-body">
+                          <div class="reqform-hint">
+                            摘要部分生成所需依据（点击多选，用于生成该级【功能描述】）：
+                          </div>
+                          <div class="reqform-chip-wrap">
+                            <button
+                              v-for="col in getReqFormRemainingHeaders(msg.optionCard.reqDocForm, getReqFormDraft(msg.optionCard))"
+                              :key="col"
+                              type="button"
+                              class="reqform-chip"
+                              :class="{ active: lv.generateHeaders.includes(col) }"
+                              @click="toggleChipInList(lv.generateHeaders, col)"
+                            >
+                              {{ col }}
+                            </button>
+                          </div>
+                          <div class="reqform-wordcount-row">
+                            <label>功能描述字数（约）：</label>
+                            <input
+                              v-model.number="lv.wordCount"
+                              type="number"
+                              min="80"
+                              max="1200"
+                              step="10"
+                              class="reqform-num-input"
+                            />
+                            <span style="font-size: 12px; color: #64748b">字（范围 80-1200）</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      style="margin-top: 4px"
+                      :disabled="getReqFormRemainingHeaders(msg.optionCard.reqDocForm, getReqFormDraft(msg.optionCard)).length === 0"
+                      @click="addReqFormLevel(msg.optionCard)"
+                    >
+                      + 添加标题级别
+                    </button>
+                  </div>
+
+                  <!-- Display Columns for Leaf Level (Doc1) -->
+                  <div v-if="getReqFormDraft(msg.optionCard).docMode === 'doc1'" class="reqform-section">
+                    <div class="reqform-label">生成文档内容部分（可选，按最小标题级在 Word 表格中展示字段）</div>
+                    <div class="reqform-chip-wrap">
+                      <button
+                        v-for="col in getReqFormRemainingHeaders(msg.optionCard.reqDocForm, getReqFormDraft(msg.optionCard))"
+                        :key="col"
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getReqFormDraft(msg.optionCard).displayHeaders.includes(col) }"
+                        @click="toggleChipInList(getReqFormDraft(msg.optionCard).displayHeaders, col)"
+                      >
+                        {{ col }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="reqform-submit-row">
+                    <button
+                      type="button"
+                      class="btn btn-primary"
+                      :disabled="isStreaming"
+                      @click="submitReqDocConfigForm(msg.optionCard)"
+                    >
+                      🚀 按以上配置立即生成需求文档
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="msg.optionCard.options?.length" class="option-btn-grid">
                   <button
                     v-for="(opt, oIdx) in msg.optionCard.options"
                     :key="oIdx"
                     class="option-btn"
-                    :class="{ primary: opt.primary }"
+                    :class="{ primary: opt.primary && !msg.optionCard.reqDocForm }"
                     :disabled="isStreaming"
                     @click="handleOptionItemClick(opt)"
                   >

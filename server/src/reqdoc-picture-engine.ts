@@ -28,6 +28,7 @@ import type {
   DiagramItemRecord,
   DiagramKind,
   DiagramSyntax,
+  ReqDocConfigFormSpec,
   GeneratedArtifact,
   InteractiveOptionCard,
   InteractiveOptionItem,
@@ -183,14 +184,44 @@ export function presentUserOptions(
     title: string;
     description?: string;
     options: InteractiveOptionItem[];
+    includeReqDocConfigForm?: boolean;
+    excelPath?: string;
   },
 ): { ok: boolean; card: InteractiveOptionCard; hint: string } {
   const { stateDir } = ensureDirs(workspaceDir);
+  let reqDocForm: ReqDocConfigFormSpec | undefined;
+  if (params.includeReqDocConfigForm) {
+    try {
+      const rec = reqInspectAndRecommend(workspaceDir, { excelPath: params.excelPath });
+      const defaultGenLevels =
+        rec.recommendedConfig.titleHeaders.length > 0 ? [rec.recommendedConfig.titleHeaders.length] : [1];
+      reqDocForm = {
+        excelPath: rec.sourceExcelPath,
+        excelFileName: path.basename(rec.sourceExcelPath),
+        isFromSessionCosmic: rec.isFromSessionCosmic,
+        sourceCosmicVersion: rec.sourceCosmicVersion,
+        totalRows: rec.totalRows,
+        allHeaders: rec.allHeaders,
+        hasUploadedTemplate: rec.templateStatus.hasUploadedTemplate,
+        selectedTemplatePath: rec.templateStatus.selectedTemplatePath,
+        docMode: rec.recommendedConfig.docMode,
+        titleHeaders: rec.recommendedConfig.titleHeaders,
+        generateLevels: defaultGenLevels,
+        generateHeaders: rec.recommendedConfig.generateHeaders,
+        displayHeaders: rec.recommendedConfig.displayHeaders,
+        targetWordCount: rec.recommendedConfig.targetWordCount,
+      };
+    } catch {
+      // Non-fatal: fall back to standard option buttons if no Excel exists yet
+    }
+  }
+
   const card: InteractiveOptionCard = {
     id: `opt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     title: params.title,
     description: params.description,
     options: params.options,
+    ...(reqDocForm ? { reqDocForm } : {}),
   };
   const queuePath = path.join(stateDir, 'option_cards.json');
   const existing: InteractiveOptionCard[] = fs.existsSync(queuePath)
@@ -202,7 +233,9 @@ export function presentUserOptions(
   return {
     ok: true,
     card,
-    hint: '前端已在该条回复下方渲染出可点击的快捷选项卡片。请用简洁清晰的文字说明当前推荐配置或缺少的文件，并结束本轮回复等待用户点选或直接输入。',
+    hint: reqDocForm
+      ? '前端已在该条回复下方渲染出「需求文档可视化参数点选表单卡片」（含各级标题独立生成开关、摘要参考列、展示列与字数配置）。请简要说明已识别的数据源与模板状态，提示用户直接在下方卡片点选并提交，随即结束本轮等待。'
+      : '前端已在该条回复下方渲染出可点击的快捷选项卡片。请用简洁清晰的文字说明当前推荐配置或缺少的文件，并结束本轮回复等待用户点选或直接输入。',
   };
 }
 
@@ -513,6 +546,12 @@ export function reqPlanSections(
     validationFields?: string[];
     targetWordCount?: number;
     generateNonLeafSummary?: boolean;
+    /** 按 1-based 标题级别精确指定哪些层级开启正文生成（如 [3] 或 [2, 3] 或 [1, 2, 3]） */
+    generateLevels?: number[];
+    /** 可选按标题级别指定各自的摘要参考列（如 { "2": ["功能用户需求"], "3": ["功能用户需求", "功能过程"] }） */
+    levelGenerateHeaders?: Record<string, string[]>;
+    /** 可选按标题级别指定各自的目标字数（如 { "2": 180, "3": 250 }） */
+    levelWordCounts?: Record<string, number>;
     batchSize?: number;
   },
 ) {
@@ -590,6 +629,11 @@ export function reqPlanSections(
   const sections: PlannedDocSection[] = [];
   let secSeq = 0;
 
+  const explicitGenLevels =
+    Array.isArray(params.generateLevels) && params.generateLevels.length > 0
+      ? new Set(params.generateLevels.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 1))
+      : null;
+
   const walk = (map: Map<string, TreeNode>, prefixNums: number[]) => {
     let idx = 0;
     for (const node of map.values()) {
@@ -598,7 +642,21 @@ export function reqPlanSections(
       const nums = [...prefixNums, idx];
       const numberLabel = nums.join('.');
       const isLeaf = node.children.size === 0;
-      const generateEnabled = isLeaf || Boolean(params.generateNonLeafSummary && node.level === 1);
+      const generateEnabled = explicitGenLevels
+        ? explicitGenLevels.has(node.level)
+        : isLeaf || Boolean(params.generateNonLeafSummary && node.level === 1);
+
+      const levelKey = String(node.level);
+      const rawLevelGenHeaders = params.levelGenerateHeaders?.[levelKey];
+      const activeGenHeaders =
+        Array.isArray(rawLevelGenHeaders) && rawLevelGenHeaders.length > 0
+          ? rawLevelGenHeaders.filter((h) => table.headers.includes(h))
+          : generateHeaders;
+      const rawLevelWords = params.levelWordCounts?.[levelKey];
+      const activeWordCount =
+        typeof rawLevelWords === 'number' && Number.isFinite(rawLevelWords)
+          ? Math.max(80, Math.min(1200, Math.round(rawLevelWords)))
+          : targetWordCount;
 
       // Collect records under this node (for non-leaf summary, sample from children)
       const collectRows = (n: TreeNode): Array<Record<string, string>> => {
@@ -621,7 +679,7 @@ export function reqPlanSections(
       const sourceRecords = generateEnabled
         ? nodeRows.slice(0, 25).map((r) => {
             const d: Record<string, string> = {};
-            for (const h of generateHeaders) {
+            for (const h of activeGenHeaders) {
               if (r[h]) d[h] = r[h];
             }
             return d;
@@ -635,7 +693,7 @@ export function reqPlanSections(
         title: node.title,
         titlePath: node.titlePath,
         generateEnabled,
-        targetWordCount,
+        targetWordCount: activeWordCount,
         validationFields,
         content: '',
         displayRows,

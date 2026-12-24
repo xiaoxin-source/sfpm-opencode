@@ -93,11 +93,29 @@ export interface InteractiveOptionItem {
   primary?: boolean;
 }
 
+export interface ReqDocConfigFormSpec {
+  excelPath: string;
+  excelFileName: string;
+  isFromSessionCosmic?: boolean;
+  sourceCosmicVersion?: number;
+  totalRows: number;
+  allHeaders: string[];
+  hasUploadedTemplate: boolean;
+  selectedTemplatePath: string;
+  docMode: 'doc1' | 'doc2';
+  titleHeaders: string[];
+  generateLevels: number[];
+  generateHeaders: string[];
+  displayHeaders: string[];
+  targetWordCount: number;
+}
+
 export interface InteractiveOptionCard {
   id: string;
   title: string;
   description?: string;
   options: InteractiveOptionItem[];
+  reqDocForm?: ReqDocConfigFormSpec;
 }
 
 export interface TraceEventItem {

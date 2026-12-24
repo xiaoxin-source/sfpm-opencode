@@ -33,6 +33,7 @@ import {
   picPlanTasks,
   picPublishBundle,
   picSaveDiagram,
+  presentUserOptions,
   reqExportDocx,
   reqInspectAndRecommend,
   reqPlanSections,
@@ -210,6 +211,37 @@ test('2. Requirement Doc (Doc1/Doc2), Diagram Validator, Embed-to-Word & Upstrea
     assert.equal(rec.isFromSessionCosmic, true);
     assert.equal(rec.sourceCosmicVersion, 1);
     assert.equal(rec.templateStatus.hasUploadedTemplate, true);
+
+    // Verify inline visual ReqDoc config form auto-population & per-level independent switches!
+    const optCardRes = presentUserOptions(tmpWs, {
+      title: '请确认需求文档生成参数',
+      options: [{ label: '上传模板', action: 'upload-docx' }],
+      includeReqDocConfigForm: true,
+      excelPath: 'latest_cosmic',
+    });
+    assert.ok(optCardRes.card.reqDocForm, '应自动注入可视化需求文档配置表单元数据');
+    assert.ok(optCardRes.card.reqDocForm.allHeaders.includes('功能用户需求'));
+    assert.deepEqual(optCardRes.card.reqDocForm.generateLevels, [3]);
+
+    reqPlanSections(tmpWs, {
+      excelPath: 'latest_cosmic',
+      templatePath: rec.templateStatus.selectedTemplatePath,
+      docMode: 'doc1',
+      titleHeaders: ['一级模块', '二级模块', '三级模块'],
+      generateLevels: [2, 3],
+      levelGenerateHeaders: { '2': ['功能用户需求'], '3': ['功能用户需求', '功能过程'] },
+      levelWordCounts: { '2': 160, '3': 320 },
+      displayHeaders: ['功能过程'],
+    });
+    const perLevelSecs = JSON.parse(fs.readFileSync(path.join(tmpWs, 'state', 'req_sections.json'), 'utf8')).sections;
+    const lv1Sec = perLevelSecs.find((s: any) => s.level === 1);
+    const lv2Sec = perLevelSecs.find((s: any) => s.level === 2);
+    const lv3Sec = perLevelSecs.find((s: any) => s.level === 3);
+    assert.equal(lv1Sec.generateEnabled, false, '1级开关关闭时不应开启生成');
+    assert.equal(lv2Sec.generateEnabled, true, '2级开关开启时应开启生成');
+    assert.equal(lv2Sec.targetWordCount, 160, '2级应使用独立目标字数 160');
+    assert.equal(lv3Sec.generateEnabled, true, '3级开关开启时应开启生成');
+    assert.equal(lv3Sec.targetWordCount, 320, '3级应使用独立目标字数 320');
 
     const plan = reqPlanSections(tmpWs, {
       excelPath: 'latest_cosmic',

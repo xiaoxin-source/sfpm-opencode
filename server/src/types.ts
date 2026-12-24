@@ -188,11 +188,30 @@ export interface InteractiveOptionItem {
   primary?: boolean;
 }
 
+export interface ReqDocConfigFormSpec {
+  excelPath: string;
+  excelFileName: string;
+  isFromSessionCosmic?: boolean;
+  sourceCosmicVersion?: number;
+  totalRows: number;
+  allHeaders: string[];
+  hasUploadedTemplate: boolean;
+  selectedTemplatePath: string;
+  docMode: RequirementDocMode;
+  titleHeaders: string[];
+  generateLevels: number[];
+  generateHeaders: string[];
+  displayHeaders: string[];
+  targetWordCount: number;
+}
+
 export interface InteractiveOptionCard {
   id: string;
   title: string;
   description?: string;
   options: InteractiveOptionItem[];
+  /** 可选：需求规格说明书气泡内联可视化点选配置表单 */
+  reqDocForm?: ReqDocConfigFormSpec;
 }
 
 export interface TraceEventItem {

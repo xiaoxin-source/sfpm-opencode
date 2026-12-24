@@ -65,13 +65,13 @@
        - 正文参考列：`recommendedConfig.generateHeaders`；
        - 明细表展示列（Doc1）：`recommendedConfig.displayHeaders`（或 Doc2 校验要素列）；
        - 单节目标字数：默认约 `250` 字。
-   - 同时调用 `ui_present_options` 给出 2~4 个贴心快捷按钮，例如：
-     - 主按钮（当已有 Excel 且已有模板时）：`按推荐配置立即生成需求文档`
-     - 若缺模板时：提供 `📎 上传自定义 Word 模板 (.docx)`（`action: "upload-docx"`）、`📄 使用内置标准模板并按推荐字段直接生成`（`action: "send-reply"`）、`📎 重新上传新的数据源 Excel`（`action: "upload-excel"`）、`📝 切换为 Doc2 规约要素模式生成`。
-   - 然后结束本轮回复，等待用户点击按钮或打字调整参数！
+   - 同时调用 `ui_present_options` 时，**务必传入 `includeReqDocConfigForm: true`（以及对应 `excelPath`）**，让前端气泡直接渲染出可视化点选参数表单（支持 1/2/3 级标题映射、各级独立「启动生成模块」开关、摘要参考列、末级展示列与字数配置），并附上 2~3 个常用快捷按钮：
+     - 若缺模板时：提供 `📎 上传自定义 Word 模板 (.docx)`（`action: "upload-docx"`）、`📎 重新上传新的数据源 Excel`（`action: "upload-excel"`）；
+     - 提醒用户可直接在下方表单中勾选开关与字段后点击「按以上配置立即生成需求文档」。
+   - 然后结束本轮回复，等待用户提交表单或打字调整参数！
 
 ### 第二步：用户确认后执行编排撰写
-当用户已确认参数（或在指令中已明确指定“直接按默认配置/用刚生成的 COSMIC 表和内置模板直接生成”且材料齐全）：
+当用户提交了配置表单或确认参数（若用户消息中包含了精确的 `titleHeaders`、`generateLevels`、`levelGenerateHeaders`、`levelWordCounts`、`displayHeaders`、`docMode`、`templatePath`，务必原样传给 `req_plan_sections`！）：
 1. 调用 `req_plan_sections` 生成章节骨架与批次 `req_batch_XX`；
 2. 若 `generateSectionCount > 5`，先委派 `req-architect` 读取 `state/req_outline.json` 调用 `req_save_blueprint` 统一全书角色与术语；
 3. 按批次委派 `req-writer`（或 `totalBatches === 1` 时加载 `requirement-doc` 技能撰写）完成所有批次并校验通过；

@@ -112,6 +112,15 @@ server.tool(
       )
       .min(1)
       .max(6),
+    includeReqDocConfigForm: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe('当与用户确认需求规格说明书参数时设为 true：后端自动基于真实 Excel 表头向前端气泡渲染可视化点选表单（各级标题映射、各级独立启动生成开关、摘要参考列、展示列与字数）'),
+    excelPath: z
+      .string()
+      .optional()
+      .describe('配合 includeReqDocConfigForm=true 使用，传 "latest_cosmic" 或上传的 Excel 路径'),
   },
   async (args) => {
     try {
@@ -516,7 +525,19 @@ server.tool(
     displayHeaders: z.array(z.string()).optional().describe('doc1 模式下末级章节 Word 明细表展示的列名数组'),
     validationFields: z.array(z.string()).optional().describe('doc2 模式下每节正文必须显式涵盖的规约要素名称数组'),
     targetWordCount: z.number().int().min(80).max(1200).optional().default(250).describe('单节目标字数，默认 250'),
-    generateNonLeafSummary: z.boolean().optional().default(false).describe('是否为一级大章也生成综述引导段'),
+    generateNonLeafSummary: z.boolean().optional().default(false).describe('（兼容旧参数）是否为一级大章也生成综述引导段'),
+    generateLevels: z
+      .array(z.number().int().min(1).max(6))
+      .optional()
+      .describe('按 1-based 标题级别精确指定开启正文生成的层级数组，如 [3]（仅3级生成）、[2, 3]（2级和3级均生成）或 [1, 2, 3]'),
+    levelGenerateHeaders: z
+      .record(z.array(z.string()))
+      .optional()
+      .describe('可选按标题级别分别指定摘要参考列，如 { "2": ["功能用户需求"], "3": ["功能用户需求", "功能过程"] }'),
+    levelWordCounts: z
+      .record(z.number().int().min(80).max(1200))
+      .optional()
+      .describe('可选按标题级别分别指定目标字数，如 { "2": 180, "3": 250 }'),
     batchSize: z.number().int().min(2).max(15).optional().default(6).describe('每批章节数，默认 6'),
   },
   async (args) => {

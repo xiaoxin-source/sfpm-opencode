@@ -1098,3 +1098,236 @@ body,
   margin-bottom: 14px;
   font-size: 13px;
 }
+
+/* Inline Requirement Doc Visual Config Form inside Chat Bubble */
+.reqform-box {
+  margin: 10px 0 12px;
+  padding: 14px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.reqform-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding-bottom: 10px;
+  border-bottom: 1px dashed #e2e8f0;
+  font-size: 12.5px;
+  color: #334155;
+}
+
+.reqform-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 4px 9px;
+}
+
+.reqform-link-btn {
+  border: none;
+  background: transparent;
+  color: #2563eb;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 0 2px;
+}
+
+.reqform-link-btn:hover {
+  text-decoration: underline;
+}
+
+.reqform-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.reqform-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.reqform-mode-row,
+.reqform-chip-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.reqform-chip {
+  padding: 5px 11px;
+  font-size: 12.5px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.reqform-chip:hover {
+  border-color: #22c55e;
+  color: #15803d;
+}
+
+.reqform-chip.active {
+  background: #22c55e;
+  border-color: #16a34a;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.reqform-level-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.reqform-level-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+.reqform-level-tag {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #475569;
+  min-width: 56px;
+}
+
+.reqform-select {
+  flex: 1;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  font-size: 13px;
+  color: #0f172a;
+}
+
+.reqform-del-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background: #ffe4e6;
+  color: #e11d48;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+}
+
+.reqform-del-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.reqform-toggle-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  padding: 8px 12px;
+  transition: all 0.15s ease;
+}
+
+.reqform-toggle-card.enabled {
+  background: #f0fdf4;
+  border-color: #86efac;
+}
+
+.reqform-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  user-select: none;
+}
+
+.reqform-toggle-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.reqform-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px 2px 8px;
+  border-radius: 999px;
+  background: #cbd5e1;
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 700;
+  transition: all 0.15s ease;
+}
+
+.reqform-switch.on {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.reqform-switch-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+}
+
+.reqform-toggle-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #bbf7d0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.reqform-hint {
+  font-size: 12px;
+  color: #475569;
+}
+
+.reqform-wordcount-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #1e293b;
+}
+
+.reqform-num-input {
+  width: 86px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.reqform-submit-row {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 6px;
+  border-top: 1px solid #e2e8f0;
+}
