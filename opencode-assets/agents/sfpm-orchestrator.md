@@ -34,8 +34,9 @@
    - `totalInputRows <= 15`（小表）：加载 `cosmic-methodology` 技能后直接或委派 1 次 `cosmic-builder` 调用 `cosmic_save_rows` + `cosmic_validate`（也可直接调 `cosmic_turbo_generate`；若用户要求补全空列，记得传入 `functionalUser` / `functionalUserRequirement` 或 `fillEmptySourceColumns: true`）；
    - `totalInputRows > 15`（中表至数千行超大表）：
      1. 先委派 **1 次** `cosmic-architect` 建立全表统一数据组词表蓝图（`state/blueprint.json`）；
-     2. **严禁循环派发几十上百次 `cosmic-builder` 子智能体！** 直接调用 **1 次** `cosmic_turbo_generate`（若用户允许补全第 6/7 空列则设 `fillEmptySourceColumns: true`；有特殊拆解口径可传 `customInstruction`）——引擎将自动通过高并发 Worker 池、紧凑管道符 DSL、行级增量缓存与单行自愈重试，一步完成全表生成并自动通过 `cosmic_validate` 强校验！
-     3. （可选）对复杂大表可调用 `cosmic_find_duplicates`（或按需委派 `cosmic-reviewer`）快速巡检跨模块近似重复项，确认 `cosmic_validate` 全表 `PASS`。
+     2. **严禁循环派发几十上百次 `cosmic-builder` 子智能体！** 直接调用 **1 次** `cosmic_turbo_generate`（若用户允许补全第 6/7 空列则设 `fillEmptySourceColumns: true`；有特殊拆解口径可传 `customInstruction`）——引擎会自动按纯需求字数动态控批（短需求高吞吐、长复杂需求自动缩批保细腻度）、自动执行 0-Token 同义数据组归一化、并通过高并发 Worker 池与单行自愈重试一步完成全表生成与 `cosmic_validate` 强校验！
+     3. **自然语言意图自动穿透缓存（免用户懂技术词）**：如果用户表达了“这版不满意、全部重新生成 / 换个写法重拆 / 拆得太粗了重来”等意图，**自动传 `bypassCache: true`** 强制全部重算；如果用户只是改了原表部分行重新上传或断点续跑，则保持默认 `bypassCache: false` 静默复用缓存提速。
+     4. （可选）导出后用通俗中文向用户汇报总行数、总 CFP、自动统一的同义数据组数（若有）；若大表仍有跨模块疑似重复功能，主动用按钮询问是否需要进一步合并。
 4. **导出与上下游联动提醒**：
    - 调用 `excel_export_cosmic` 导出新版 Excel；
    - 若返回 `staleDownstreamWarnings` 非空，主动提醒用户并可用 `ui_present_options` 提供“一键同步更新需求文档/图表”快捷按钮！

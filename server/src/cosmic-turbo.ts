@@ -32,6 +32,8 @@ export interface TurboGenerateParams {
   batchSize?: number;
   /** 单批最大输入字符数兜底，默认 8500（防止超长单行需求撑爆单批输出） */
   maxBatchChars?: number;
+  /** 单批纯需求描述字数上限，默认 2200（自动挡：短需求自动跑满 25 行/批，300 字以上长复杂需求自动缩至 7-10 行/批保证拆解细腻度） */
+  maxBatchReqChars?: number;
   /** 当源表第 2-7 列存在空列（如功能用户或功能用户需求为空）且用户允许 AI 补全时设为 true */
   fillEmptySourceColumns?: boolean;
   /** 可选附加拆解口径要求（如“每条需求至少拆分为 E+R+W+X 4 个子过程”） */
@@ -66,6 +68,8 @@ export interface TurboGenerateResult {
   retriedRowCount: number;
   elapsedMs: number;
   rowsPerSecond: number;
+  normalizedDataGroupCount: number;
+  normalizedDataGroupSamples: string[];
   cacheFilePath: string;
   validationStats: CosmicStats;
   validationErrors: string[];
@@ -556,10 +560,11 @@ function buildTurboUserPrompt(rows: CosmicSourceRow[], retryFeedback?: string[])
   return `${header}\n${body}`;
 }
 
-function groupRowsIntoModuleBatches(
+export function groupRowsIntoModuleBatches(
   rows: CosmicSourceRow[],
   batchSize: number,
   maxBatchChars: number,
+  maxBatchReqChars = 2200,
 ): CosmicSourceRow[][] {
   const grouped = new Map<string, CosmicSourceRow[]>();
   for (const r of rows) {
@@ -576,23 +581,122 @@ function groupRowsIntoModuleBatches(
   const batches: CosmicSourceRow[][] = [];
   let current: CosmicSourceRow[] = [];
   let currentChars = 0;
+  let currentReqChars = 0;
 
   for (const modRows of grouped.values()) {
     for (const r of modRows) {
       const lineLen = formatCompactInputRow(r).length;
-      if (current.length > 0 && (current.length >= batchSize || currentChars + lineLen > maxBatchChars)) {
+      const reqLen = Math.max(20, (r.data['功能用户需求'] || '').trim().length);
+      if (
+        current.length > 0 &&
+        (current.length >= batchSize ||
+          currentChars + lineLen > maxBatchChars ||
+          currentReqChars + reqLen > maxBatchReqChars)
+      ) {
         batches.push(current);
         current = [];
         currentChars = 0;
+        currentReqChars = 0;
       }
       current.push(r);
       currentChars += lineLen;
+      currentReqChars += reqLen;
     }
   }
   if (current.length > 0) {
     batches.push(current);
   }
   return batches;
+}
+
+const GENERIC_GROUP_SUFFIX_RE = /(?:信息|记录|数据|明细|列表|台账|档案|内容|资料)$/;
+
+/**
+ * 全表 0-Token 自动同义数据组收敛：
+ * 1) 优先按 blueprint.json 的 standardDataGroups 与 synonymsToAvoid 映射统一标准名；
+ * 2) 对全表内并存的“实体X”与“实体X信息/记录/数据”，自动收敛到规范词（且确保不引入同过程内重复子过程）。
+ */
+export function normalizeSynonymDataGroups(
+  items: SubProcessInputItem[],
+  blueprint: CosmicBlueprint | null,
+): { normalizedCount: number; samples: string[] } {
+  const synonymToCanonical = new Map<string, string>();
+  const blueprintCanonicals = new Set<string>();
+
+  if (blueprint?.standardDataGroups) {
+    for (const g of blueprint.standardDataGroups) {
+      const canonical = (g.name || '').trim();
+      if (!canonical) continue;
+      blueprintCanonicals.add(canonical);
+      for (const syn of g.synonymsToAvoid || []) {
+        const s = (syn || '').trim();
+        if (s && s !== canonical) {
+          synonymToCanonical.set(s, canonical);
+        }
+      }
+      // Also map suffixed variants of blueprint canonical names (e.g. "登记端口白名单信息" -> "登记端口白名单")
+      const base = canonical.replace(GENERIC_GROUP_SUFFIX_RE, '');
+      if (base.length >= 2) {
+        for (const suf of ['信息', '记录', '数据', '台账', '明细']) {
+          const variant = `${base}${suf}`;
+          if (variant !== canonical && !blueprintCanonicals.has(variant)) {
+            synonymToCanonical.set(variant, canonical);
+          }
+        }
+      }
+    }
+  }
+
+  // Count exact group frequencies across the full table
+  const freq = new Map<string, number>();
+  for (const it of items) {
+    const dg = (it.dataGroup || '').trim();
+    if (dg) freq.set(dg, (freq.get(dg) || 0) + 1);
+  }
+
+  // Auto-converge co-occurring "实体X" + "实体X信息/记录/数据" when base "实体X" itself appears in the table
+  for (const dg of freq.keys()) {
+    if (synonymToCanonical.has(dg) || blueprintCanonicals.has(dg)) continue;
+    const stripped = dg.replace(GENERIC_GROUP_SUFFIX_RE, '');
+    if (stripped.length >= 2 && stripped !== dg && freq.has(stripped)) {
+      synonymToCanonical.set(dg, stripped);
+    }
+  }
+
+  if (synonymToCanonical.size === 0) {
+    return { normalizedCount: 0, samples: [] };
+  }
+
+  // Track existing (seq::fp::move::group::desc) to guarantee rename never introduces a duplicate subprocess
+  const existingKeys = new Set<string>();
+  for (const it of items) {
+    existingKeys.add(
+      `${it.sequenceNumber}::${(it.functionalProcess || '').trim()}::${String(it.dataMovementType || '').toUpperCase()}::${(it.dataGroup || '').trim()}::${(it.subProcessDesc || '').trim()}`,
+    );
+  }
+
+  let normalizedCount = 0;
+  const sampleSet = new Set<string>();
+
+  for (const it of items) {
+    const oldDg = (it.dataGroup || '').trim();
+    const targetDg = synonymToCanonical.get(oldDg);
+    if (!targetDg || targetDg === oldDg) continue;
+
+    const oldKey = `${it.sequenceNumber}::${(it.functionalProcess || '').trim()}::${String(it.dataMovementType || '').toUpperCase()}::${oldDg}::${(it.subProcessDesc || '').trim()}`;
+    const newKey = `${it.sequenceNumber}::${(it.functionalProcess || '').trim()}::${String(it.dataMovementType || '').toUpperCase()}::${targetDg}::${(it.subProcessDesc || '').trim()}`;
+    if (existingKeys.has(newKey)) continue;
+
+    existingKeys.delete(oldKey);
+    existingKeys.add(newKey);
+    it.dataGroup = targetDg;
+    normalizedCount++;
+    if (sampleSet.size < 12) {
+      sampleSet.add(`${oldDg} -> ${targetDg}`);
+    }
+  }
+
+  return { normalizedCount, samples: Array.from(sampleSet) };
 }
 
 function resolveLlmConfig(
@@ -746,6 +850,7 @@ export async function turboGenerateCosmic(
   const concurrency = Math.max(1, Math.min(32, Math.floor(params.concurrency ?? 12)));
   const batchSize = Math.max(3, Math.min(50, Math.floor(params.batchSize ?? 25)));
   const maxBatchChars = Math.max(1500, Math.min(25000, Math.floor(params.maxBatchChars ?? 8500)));
+  const maxBatchReqChars = Math.max(600, Math.min(12000, Math.floor(params.maxBatchReqChars ?? 2200)));
   const fillEmptySourceColumns = Boolean(params.fillEmptySourceColumns);
   const customInstruction = (params.customInstruction || '').trim();
   const bypassCache = Boolean(params.bypassCache);
@@ -837,7 +942,7 @@ export async function turboGenerateCosmic(
       customInstruction,
     });
 
-    const batches = groupRowsIntoModuleBatches(uniqueUncachedRows, batchSize, maxBatchChars);
+    const batches = groupRowsIntoModuleBatches(uniqueUncachedRows, batchSize, maxBatchChars, maxBatchReqChars);
     totalBatches = batches.length;
     let completedBatches = 0;
 
@@ -960,7 +1065,7 @@ export async function turboGenerateCosmic(
     }
   }
 
-  // Step 4: Assemble all items in deterministic sequence order, save & run full-table COSMIC validation
+  // Step 4: Assemble all items in deterministic sequence order, auto-normalize synonym data groups, save & validate
   const allItems: SubProcessInputItem[] = [];
   for (const row of sourceRows) {
     const seqItems = acceptedBySeq.get(row.sequenceNumber);
@@ -969,6 +1074,7 @@ export async function turboGenerateCosmic(
     }
   }
 
+  const normResult = normalizeSynonymDataGroups(allItems, blueprint);
   const saved = saveCosmicRows(workspaceDir, { items: allItems });
   const validation = validateCosmic(workspaceDir);
   const elapsedMs = Math.max(1, Date.now() - startedAt);
@@ -992,6 +1098,8 @@ export async function turboGenerateCosmic(
     retriedRowCount,
     elapsedMs,
     rowsPerSecond,
+    normalizedDataGroupCount: normResult.normalizedCount,
+    normalizedDataGroupSamples: normResult.samples,
     cacheFilePath: rowCache.getPath(),
     validationStats: validation.stats,
     validationErrors: validation.errors,

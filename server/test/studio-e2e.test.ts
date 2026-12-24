@@ -21,7 +21,12 @@ import {
   splitBatches,
   validateCosmic,
 } from '../src/cosmic-engine.js';
-import { parseCosmicPipeDsl, turboGenerateCosmic } from '../src/cosmic-turbo.js';
+import {
+  groupRowsIntoModuleBatches,
+  normalizeSynonymDataGroups,
+  parseCosmicPipeDsl,
+  turboGenerateCosmic,
+} from '../src/cosmic-turbo.js';
 import { validateDiagramCode } from '../src/diagram-engine.js';
 import {
   createSampleRequirementTemplateDocx,
@@ -914,6 +919,65 @@ test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt inv
   assert.equal(seq101[0].functionalUser, '系统管理员');
   assert.equal(seq101[0].dataAttributes, '端口号、企业编码、生效日期', '逗号与分号应自动规范化为中文顿号');
   assert.equal(seq101[1].dataGroup, '端口白名单', '应自动剥离“数据表”物理后缀');
+
+  // 5a-2. Auto-adaptive batching by pure requirement length (short rows pack 25, long 350-char rows auto-shrink!)
+  const longRows = Array.from({ length: 20 }, (_, i) => ({
+    sequenceNumber: i + 1,
+    excelRowNumber: i + 2,
+    lockedFields: ['子系统', '功能用户需求'],
+    data: {
+      子系统: '核心系统',
+      一级模块: '订单中心',
+      二级模块: '复杂结算',
+      三级模块: `结算项_${i + 1}`,
+      功能用户: '财务专员',
+      功能用户需求: '这是一段非常详细的复杂业务需求描述，包含多级分账规则、税率核验、异常冲正、跨系统对账与审计留痕等核心流程。'.repeat(7),
+    },
+  }));
+  const adaptiveBatches = groupRowsIntoModuleBatches(longRows, 25, 8500, 2200);
+  assert.ok(
+    adaptiveBatches.length >= 3 && adaptiveBatches.every((b) => b.length <= 10),
+    `长复杂需求行应自动缩小每批行数以保证细腻度（实际分成 ${adaptiveBatches.length} 批，每批 <= 10 行）`,
+  );
+
+  // 5a-3. Automatic 0-Token synonym data group convergence
+  const synItems = [
+    {
+      sequenceNumber: 1,
+      triggerCondition: '点击查询',
+      functionalProcess: '查询白名单',
+      subProcessDesc: '读取白名单',
+      dataMovementType: 'R' as const,
+      dataGroup: '登记端口白名单信息',
+      dataAttributes: '端口号、状态',
+    },
+    {
+      sequenceNumber: 2,
+      triggerCondition: '点击查询',
+      functionalProcess: '查询白名单2',
+      subProcessDesc: '读取白名单2',
+      dataMovementType: 'R' as const,
+      dataGroup: '白名单配置台账',
+      dataAttributes: '端口号、状态',
+    },
+  ];
+  const normRes = normalizeSynonymDataGroups(synItems, {
+    domainSummary: '行业网关',
+    functionalUsers: ['管理员'],
+    standardDataGroups: [
+      {
+        name: '登记端口白名单',
+        description: '端口报备白名单',
+        sampleAttributes: '端口号、状态',
+        synonymsToAvoid: ['白名单配置台账'],
+      },
+    ],
+    granularityRules: [],
+    createdAt: new Date().toISOString(),
+  });
+  assert.equal(normRes.normalizedCount, 2, '应自动将同义词与多余后缀统一收敛到蓝图标准数据组');
+  assert.equal(synItems[0].dataGroup, '登记端口白名单');
+  assert.equal(synItems[1].dataGroup, '登记端口白名单');
 
   // 5b. Launch mock upstream LLM + real Studio local proxy (:0) to verify concurrency, static prefix, retry & Token stats
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-turbo-test-'));

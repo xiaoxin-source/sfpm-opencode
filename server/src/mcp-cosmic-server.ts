@@ -271,7 +271,9 @@ server.tool(
       .boolean()
       .optional()
       .default(false)
-      .describe('是否跳过行级增量缓存强制全部重新推理，默认 false（仅当用户明确要求全部推翻重算时设为 true）'),
+      .describe(
+        '是否跳过行级增量缓存强制全部重新推理，默认 false。注意：无需等用户说出“缓存”一词！凡是用户表达“这版不满意/全部重新生成/换个写法重拆/拆得太粗重来”等推翻重做意图时，必须自动设为 true。',
+      ),
   },
   async ({ concurrency, batchSize, fillEmptySourceColumns, customInstruction, bypassCache }) => {
     try {
