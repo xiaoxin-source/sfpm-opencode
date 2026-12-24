@@ -481,12 +481,12 @@ export function reqInspectAndRecommend(
   const hasCosmicCols = table.headers.includes('功能过程') && table.headers.includes('子过程描述');
 
   const recommendedDisplayHeaders = hasCosmicCols
-    ? ['功能用户', '触发条件', '功能过程', '子过程描述', '数据移动类型', '数据组', '数据属性'].filter((h) =>
-        table.headers.includes(h),
-      )
-    : nonZeroHeaders.filter((h) => !recommendedTitleHeaders.includes(h));
+    ? ['功能过程']
+    : nonZeroHeaders.filter((h) => !recommendedTitleHeaders.includes(h)).slice(0, 2);
 
-  const recommendedGenerateHeaders = nonZeroHeaders.filter((h) => h !== 'COSMIC功能点数');
+  const recommendedGenerateHeaders = table.headers.includes('功能用户需求')
+    ? ['功能用户需求']
+    : nonZeroHeaders.filter((h) => h !== 'COSMIC功能点数' && !recommendedTitleHeaders.includes(h));
 
   let templateStatus: {
     hasUploadedTemplate: boolean;
@@ -1120,6 +1120,7 @@ export async function reqExportDocx(
       new Paragraph({
         text: `${sec.numberLabel} ${sec.title}`,
         heading: headingMap[lvl],
+        keepNext: true,
         spacing: { before: 240, after: 120 },
       }),
     );
@@ -1131,7 +1132,7 @@ export async function reqExportDocx(
         children.push(
           new Paragraph({
             children: [new TextRun({ text: para.trim(), size: 21 })],
-            spacing: { after: 100 },
+            spacing: { after: 100, line: 340 },
           }),
         );
       }
@@ -1139,10 +1140,63 @@ export async function reqExportDocx(
 
     if (sec.displayRows && sec.displayRows.length > 0) {
       const cols = Object.keys(sec.displayRows[0]);
-      if (cols.length > 0) {
+      if (cols.length === 1) {
+        // Single selected display column (e.g. "功能过程") -> deduplicated crisp numbered list (1) 2) 3))!
+        const colName = cols[0];
+        const uniqueVals: string[] = [];
+        const seenVal = new Set<string>();
+        for (const r of sec.displayRows) {
+          const val = String(r[colName] ?? '').trim();
+          if (val && !seenVal.has(val)) {
+            seenVal.add(val);
+            uniqueVals.push(val);
+          }
+        }
+        if (uniqueVals.length > 0) {
+          children.push(
+            new Paragraph({
+              children: [new TextRun({ text: `【${colName}】：`, bold: true, size: 21, color: '0F172A' })],
+              keepNext: true,
+              spacing: { before: 80, after: 60 },
+            }),
+          );
+          uniqueVals.forEach((val, idx) => {
+            children.push(
+              new Paragraph({
+                children: [new TextRun({ text: `${idx + 1}) ${val}`, size: 21 })],
+                spacing: { after: 50, line: 320 },
+              }),
+            );
+          });
+        }
+      } else if (cols.length > 1) {
+        // Multi-column Word table: deduplicate identical rows, prevent row splitting across pages, repeat header on page breaks
+        const seenRowKeys = new Set<string>();
+        const dedupRows: Array<Record<string, string>> = [];
+        for (const r of sec.displayRows) {
+          const k = cols.map((c) => String(r[c] ?? '').trim()).join('\u0001');
+          if (!seenRowKeys.has(k)) {
+            seenRowKeys.add(k);
+            dedupRows.push(r);
+          }
+        }
+
+        const weightForCol = (col: string): number => {
+          if (col === '数据移动类型' || col === 'COSMIC功能点数') return 8;
+          if (col === '数据组' || col === '功能用户') return 14;
+          if (col === '触发条件' || col === '功能过程') return 16;
+          return 22;
+        };
+        const rawWeights = cols.map(weightForCol);
+        const totalWeight = rawWeights.reduce((a, b) => a + b, 0) || 1;
+        const pctWidths = rawWeights.map((w) => Math.max(7, Math.round((w / totalWeight) * 100)));
+
+        const cellMargins = { top: 70, bottom: 70, left: 100, right: 100 };
         const headerCells = cols.map(
-          (col) =>
+          (col, ci) =>
             new TableCell({
+              width: { size: pctWidths[ci], type: WidthType.PERCENTAGE },
+              margins: cellMargins,
               shading: { type: ShadingType.CLEAR, fill: '1E3A8A' },
               children: [
                 new Paragraph({
@@ -1151,12 +1205,16 @@ export async function reqExportDocx(
               ],
             }),
         );
-        const bodyRows = sec.displayRows.map(
-          (r) =>
+        const bodyRows = dedupRows.map(
+          (r, rIdx) =>
             new TableRow({
+              cantSplit: true,
               children: cols.map(
-                (col) =>
+                (col, ci) =>
                   new TableCell({
+                    width: { size: pctWidths[ci], type: WidthType.PERCENTAGE },
+                    margins: cellMargins,
+                    shading: rIdx % 2 === 1 ? { type: ShadingType.CLEAR, fill: 'F8FAFC' } : undefined,
                     children: [
                       new Paragraph({
                         children: [new TextRun({ text: String(r[col] ?? ''), size: 18 })],
@@ -1174,8 +1232,13 @@ export async function reqExportDocx(
               bottom: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
               left: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
               right: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+              insideHorizontal: { style: BorderStyle.SINGLE, size: 1, color: 'E2E8F0' },
+              insideVertical: { style: BorderStyle.SINGLE, size: 1, color: 'E2E8F0' },
             },
-            rows: [new TableRow({ children: headerCells }), ...bodyRows],
+            rows: [
+              new TableRow({ tableHeader: true, cantSplit: true, children: headerCells }),
+              ...bodyRows,
+            ],
           }),
         );
       }
