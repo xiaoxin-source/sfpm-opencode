@@ -117,10 +117,15 @@ server.tool(
       .optional()
       .default(false)
       .describe('当与用户确认需求规格说明书参数时设为 true：后端自动基于真实 Excel 表头向前端气泡渲染可视化点选表单（各级标题映射、各级独立启动生成开关、摘要参考列、展示列与字数）'),
+    includeDiagramConfigForm: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe('当与用户确认系统架构图/用例图/时序图参数时设为 true：后端自动基于真实 Excel 表头与文档状态向前端气泡渲染可视化画图配置表单（图种复选、架构风格、切图层级、角色列、最大张数、是否嵌入 Word）'),
     excelPath: z
       .string()
       .optional()
-      .describe('配合 includeReqDocConfigForm=true 使用，传 "latest_cosmic" 或上传的 Excel 路径'),
+      .describe('配合 includeReqDocConfigForm 或 includeDiagramConfigForm 使用，传 "latest_cosmic" 或上传的 Excel 路径'),
   },
   async (args) => {
     try {

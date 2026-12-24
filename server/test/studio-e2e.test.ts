@@ -275,6 +275,17 @@ test('2. Requirement Doc (Doc1/Doc2), Diagram Validator, Embed-to-Word & Upstrea
     const docV1 = await reqExportDocx(tmpWs, { note: '初版需求文档' });
     assert.equal(docV1.artifactType, 'requirement-docx');
 
+    // Verify inline visual Diagram config form auto-population (detects existing Requirement Doc!)
+    const diagFormCard = presentUserOptions(tmpWs, {
+      title: '请确认架构图与 UML 制图配置',
+      options: [{ label: '重新上传 Excel', action: 'upload-excel' }],
+      includeDiagramConfigForm: true,
+      excelPath: 'latest_cosmic',
+    });
+    assert.ok(diagFormCard.card.diagramForm, '应自动注入架构图可视化点选表单元数据');
+    assert.equal(diagFormCard.card.diagramForm.hasRequirementDoc, true, '应自动识别本会话已生成需求文档');
+    assert.equal(diagFormCard.card.diagramForm.embedIntoRequirementDoc, true);
+
     // Validate Diagram checks (catch forbidden sequence keyword `boundary` & pass valid HTML/PlantUML)
     const badSeq = validateDiagramCode(
       'plantuml-sequence',

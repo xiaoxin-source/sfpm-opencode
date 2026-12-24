@@ -1331,3 +1331,15 @@ body,
   padding-top: 6px;
   border-top: 1px solid #e2e8f0;
 }
+
+.reqform-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+.reqform-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}

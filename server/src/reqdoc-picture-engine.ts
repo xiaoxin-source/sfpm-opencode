@@ -25,6 +25,7 @@ import {
 } from './diagram-engine.js';
 import type {
   ArtifactSourceLineage,
+  DiagramConfigFormSpec,
   DiagramItemRecord,
   DiagramKind,
   DiagramSyntax,
@@ -185,11 +186,14 @@ export function presentUserOptions(
     description?: string;
     options: InteractiveOptionItem[];
     includeReqDocConfigForm?: boolean;
+    includeDiagramConfigForm?: boolean;
     excelPath?: string;
   },
 ): { ok: boolean; card: InteractiveOptionCard; hint: string } {
   const { stateDir } = ensureDirs(workspaceDir);
   let reqDocForm: ReqDocConfigFormSpec | undefined;
+  let diagramForm: DiagramConfigFormSpec | undefined;
+
   if (params.includeReqDocConfigForm) {
     try {
       const rec = reqInspectAndRecommend(workspaceDir, { excelPath: params.excelPath });
@@ -216,12 +220,53 @@ export function presentUserOptions(
     }
   }
 
+  if (params.includeDiagramConfigForm) {
+    try {
+      const rec = reqInspectAndRecommend(workspaceDir, { excelPath: params.excelPath });
+      const assets = workspaceListAssets(workspaceDir);
+      const latestDoc = assets.generatedRequirementDocs[assets.generatedRequirementDocs.length - 1];
+      const defaultGroupHeader =
+        rec.allHeaders.find((h) => h === '二级模块') ||
+        rec.allHeaders.find((h) => h === '一级模块') ||
+        rec.recommendedConfig.titleHeaders[Math.min(1, rec.recommendedConfig.titleHeaders.length - 1)] ||
+        rec.allHeaders[0] ||
+        '二级模块';
+      const defaultActorField =
+        rec.allHeaders.find((h) => h === '功能用户') ||
+        rec.allHeaders.find((h) => h.includes('用户') || h.includes('角色')) ||
+        '功能用户';
+
+      diagramForm = {
+        excelPath: rec.sourceExcelPath,
+        excelFileName: path.basename(rec.sourceExcelPath),
+        isFromSessionCosmic: rec.isFromSessionCosmic,
+        sourceCosmicVersion: rec.sourceCosmicVersion,
+        totalRows: rec.totalRows,
+        allHeaders: rec.allHeaders,
+        hasRequirementDoc: Boolean(latestDoc),
+        latestRequirementDocName: latestDoc?.fileName,
+        includeArchitecture: true,
+        architectureSyntax: 'html',
+        includeUseCase: true,
+        includeSequence: false,
+        groupByHeader: defaultGroupHeader,
+        actorField: defaultActorField,
+        maxDiagrams: 8,
+        embedIntoRequirementDoc: Boolean(latestDoc),
+        architectureInsertMode: 'TOP',
+      };
+    } catch {
+      // Non-fatal
+    }
+  }
+
   const card: InteractiveOptionCard = {
     id: `opt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     title: params.title,
     description: params.description,
     options: params.options,
     ...(reqDocForm ? { reqDocForm } : {}),
+    ...(diagramForm ? { diagramForm } : {}),
   };
   const queuePath = path.join(stateDir, 'option_cards.json');
   const existing: InteractiveOptionCard[] = fs.existsSync(queuePath)
@@ -233,9 +278,11 @@ export function presentUserOptions(
   return {
     ok: true,
     card,
-    hint: reqDocForm
-      ? '前端已在该条回复下方渲染出「需求文档可视化参数点选表单卡片」（含各级标题独立生成开关、摘要参考列、展示列与字数配置）。请简要说明已识别的数据源与模板状态，提示用户直接在下方卡片点选并提交，随即结束本轮等待。'
-      : '前端已在该条回复下方渲染出可点击的快捷选项卡片。请用简洁清晰的文字说明当前推荐配置或缺少的文件，并结束本轮回复等待用户点选或直接输入。',
+    hint: diagramForm
+      ? '前端已在该条回复下方渲染出「架构图与 UML 可视化点选配置表单」（支持勾选功能架构图/用例图/时序图、切图层级、角色列、最大张数及是否自动嵌入需求文档 Word）。请简要说明已识别的数据源与文档状态，提示用户直接在下方勾选提交，随即结束本轮等待。'
+      : reqDocForm
+        ? '前端已在该条回复下方渲染出「需求文档可视化参数点选表单卡片」（含各级标题独立生成开关、摘要参考列、展示列与字数配置）。请简要说明已识别的数据源与模板状态，提示用户直接在下方卡片点选并提交，随即结束本轮等待。'
+        : '前端已在该条回复下方渲染出可点击的快捷选项卡片。请用简洁清晰的文字说明当前推荐配置或缺少的文件，并结束本轮回复等待用户点选或直接输入。',
   };
 }
 

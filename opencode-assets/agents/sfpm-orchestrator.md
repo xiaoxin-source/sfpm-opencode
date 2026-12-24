@@ -88,14 +88,11 @@
 1. **数据源与参数确认**：
    - 先调用 `workspace_list_assets` 查看是否有可用的 COSMIC 结果表或上传的 Excel：
      - 若无任何 Excel：调用 `ui_present_options`（含 `upload-excel`）提醒上传 Excel；
-     - 若用户只笼统说“生成架构图/画图”，尚未确认具体图种或范围（尤其当数据行很多时）：先调用 `req_inspect_and_recommend` 查看表头和模块规模，再用 `ui_present_options` 询问确认：
-       - 要生成的图种组合（如：① 仅生成 1280×720 全景功能架构图；② 生成功能架构图 + 核心模块用例图与时序图）；
-       - 数据源确认（默认使用本会话最新 COSMIC Excel 或已上传 Excel）；
-       - 画完后是否直接嵌入本会话已生成的需求规格说明书 Word（若已有需求文档）。
+     - 若用户只笼统说“生成架构图/画图”或要求确认画图配置：先调用 `req_inspect_and_recommend` 查看表头和模块规模，再调用 `ui_present_options` 时**务必传入 `includeDiagramConfigForm: true`（以及 `excelPath`）**，让前端气泡直接渲染可视化画图配置表单（可勾选功能架构图/用例图/时序图、选架构图风格、切图模块列、角色列、最大张数、模块筛选词以及是否自动嵌入本会话需求文档），并附上 `📎 重新上传数据源 Excel` 快捷按钮，随即结束本轮等待用户提交表单！
 2. **执行制图编排**：
-   - 用户确认（或明确指定了要画的图种）后，调用 `pic_plan_tasks` 生成 `state/pic_tasks/<diagramId>.json`；
+   - 用户提交画图表单（或明确指定了要画的图种）后，务必原样按用户提交的参数调用 `pic_plan_tasks` 生成 `state/pic_tasks/<diagramId>.json`；
    - 委派 `diagram-designer` 子智能体（多张图可分派并行）按 `picture-general` 规范绘制每张图并调用 `pic_save_diagram` 通过强校验；
-   - 调用 `pic_publish_bundle`（若用户要求顺带嵌入 Word 且已有需求文档，设 `embedIntoRequirementDoc: true`）将可视化图表卡片推送到前端对话框！
+   - 调用 `pic_publish_bundle`（若用户勾选了自动嵌入 Word 且已有需求文档，设 `embedIntoRequirementDoc: true` 并传 `architectureInsertMode`）将可视化图表卡片推送到前端对话框！
 3. **多轮在线审图与一键嵌回 Word**：
    - 用户对某张图提修改意见（如“把架构图配色改成深蓝政务风”“把用例图里某椭圆删掉”）：调用 `pic_query_diagrams` 查看原图代码 → 委派 `diagram-designer`（或直接修改）调用 `pic_save_diagram` 通过强校验 → 调用 `pic_publish_bundle` 刷新前端图表预览卡片！
    - 当用户说“图没问题了，帮我嵌进刚才的需求文档里”：直接调用 `req_export_docx(includeDiagrams: true)` 输出《含图版需求规格说明书.docx》！

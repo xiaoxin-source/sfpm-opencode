@@ -110,12 +110,33 @@ export interface ReqDocConfigFormSpec {
   targetWordCount: number;
 }
 
+export interface DiagramConfigFormSpec {
+  excelPath: string;
+  excelFileName: string;
+  isFromSessionCosmic?: boolean;
+  sourceCosmicVersion?: number;
+  totalRows: number;
+  allHeaders: string[];
+  hasRequirementDoc: boolean;
+  latestRequirementDocName?: string;
+  includeArchitecture: boolean;
+  architectureSyntax: 'html' | 'architecture-json';
+  includeUseCase: boolean;
+  includeSequence: boolean;
+  groupByHeader: string;
+  actorField: string;
+  maxDiagrams: number;
+  embedIntoRequirementDoc: boolean;
+  architectureInsertMode: 'TOP' | 'CHAPTER';
+}
+
 export interface InteractiveOptionCard {
   id: string;
   title: string;
   description?: string;
   options: InteractiveOptionItem[];
   reqDocForm?: ReqDocConfigFormSpec;
+  diagramForm?: DiagramConfigFormSpec;
 }
 
 export interface TraceEventItem {

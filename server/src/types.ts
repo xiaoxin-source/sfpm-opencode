@@ -205,6 +205,26 @@ export interface ReqDocConfigFormSpec {
   targetWordCount: number;
 }
 
+export interface DiagramConfigFormSpec {
+  excelPath: string;
+  excelFileName: string;
+  isFromSessionCosmic?: boolean;
+  sourceCosmicVersion?: number;
+  totalRows: number;
+  allHeaders: string[];
+  hasRequirementDoc: boolean;
+  latestRequirementDocName?: string;
+  includeArchitecture: boolean;
+  architectureSyntax: 'html' | 'architecture-json';
+  includeUseCase: boolean;
+  includeSequence: boolean;
+  groupByHeader: string;
+  actorField: string;
+  maxDiagrams: number;
+  embedIntoRequirementDoc: boolean;
+  architectureInsertMode: 'TOP' | 'CHAPTER';
+}
+
 export interface InteractiveOptionCard {
   id: string;
   title: string;
@@ -212,6 +232,8 @@ export interface InteractiveOptionCard {
   options: InteractiveOptionItem[];
   /** 可选：需求规格说明书气泡内联可视化点选配置表单 */
   reqDocForm?: ReqDocConfigFormSpec;
+  /** 可选：系统架构图与 UML 图气泡内联可视化点选配置表单 */
+  diagramForm?: DiagramConfigFormSpec;
 }
 
 export interface TraceEventItem {

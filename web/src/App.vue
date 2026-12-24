@@ -8,6 +8,7 @@ import {
   type ConversationDetail,
   type ConversationSummary,
   type DiagramArtifactEntry,
+  type DiagramConfigFormSpec,
   type GeneratedArtifact,
   type HealthResponse,
   type InteractiveOptionCard,
@@ -491,6 +492,83 @@ async function submitReqDocConfigForm(card: InteractiveOptionCard) {
     `- 标题与生成开关：${levelSummary}\n` +
     `- 末级展示字段：${draft.displayHeaders.join('、') || '无'}\n` +
     `\`\`\`json\n${JSON.stringify(configPayload)}\n\`\`\``;
+
+  await handleSend();
+}
+
+interface DiagramFormDraft {
+  includeArchitecture: boolean;
+  architectureSyntax: 'html' | 'architecture-json';
+  includeUseCase: boolean;
+  includeSequence: boolean;
+  groupByHeader: string;
+  actorField: string;
+  moduleFilterKeyword: string;
+  maxDiagrams: number;
+  embedIntoRequirementDoc: boolean;
+  architectureInsertMode: 'TOP' | 'CHAPTER';
+}
+
+const diagramFormDrafts = ref<Record<string, DiagramFormDraft>>({});
+
+function getDiagramFormDraft(card: InteractiveOptionCard): DiagramFormDraft {
+  const spec = card.diagramForm!;
+  if (!diagramFormDrafts.value[card.id]) {
+    diagramFormDrafts.value[card.id] = {
+      includeArchitecture: spec.includeArchitecture !== false,
+      architectureSyntax: spec.architectureSyntax || 'html',
+      includeUseCase: Boolean(spec.includeUseCase),
+      includeSequence: Boolean(spec.includeSequence),
+      groupByHeader: spec.groupByHeader || spec.allHeaders[0] || '二级模块',
+      actorField: spec.actorField || '功能用户',
+      moduleFilterKeyword: '',
+      maxDiagrams: spec.maxDiagrams || 8,
+      embedIntoRequirementDoc: Boolean(spec.embedIntoRequirementDoc && spec.hasRequirementDoc),
+      architectureInsertMode: spec.architectureInsertMode || 'TOP',
+    };
+  }
+  return diagramFormDrafts.value[card.id];
+}
+
+async function submitDiagramConfigForm(card: InteractiveOptionCard) {
+  if (isStreaming.value || !card.diagramForm) return;
+  const spec = card.diagramForm;
+  const draft = getDiagramFormDraft(card);
+
+  if (!draft.includeArchitecture && !draft.includeUseCase && !draft.includeSequence) {
+    draft.includeArchitecture = true;
+  }
+
+  const chosenKinds = [
+    ...(draft.includeArchitecture
+      ? [`系统功能架构图(${draft.architectureSyntax === 'html' ? '1280×720 HTML卡片' : '标准4层结构图'})`]
+      : []),
+    ...(draft.includeUseCase ? ['业务用例图(PlantUML)'] : []),
+    ...(draft.includeSequence ? ['业务时序图(PlantUML)'] : []),
+  ];
+
+  const payload = {
+    excelPath: spec.excelPath,
+    includeArchitecture: draft.includeArchitecture,
+    architectureSyntax: draft.architectureSyntax,
+    includeUseCase: draft.includeUseCase,
+    includeSequence: draft.includeSequence,
+    groupByHeader: draft.groupByHeader,
+    actorField: draft.actorField,
+    ...(draft.moduleFilterKeyword.trim() ? { moduleFilterKeyword: draft.moduleFilterKeyword.trim() } : {}),
+    maxDiagrams: Math.max(1, Math.min(25, Number(draft.maxDiagrams) || 8)),
+    embedIntoRequirementDoc: Boolean(spec.hasRequirementDoc && draft.embedIntoRequirementDoc),
+    architectureInsertMode: draft.architectureInsertMode,
+  };
+
+  inputText.value =
+    `已确认架构图与 UML 制图参数，请直接调用 pic_plan_tasks 并立即开始生成（无需再次确认）：\n` +
+    `- 数据源：${spec.excelFileName}（${spec.excelPath}）\n` +
+    `- 生成图种：${chosenKinds.join('、')}\n` +
+    `- 切图模块列：${draft.groupByHeader}｜角色列：${draft.actorField}｜上限：${payload.maxDiagrams} 张` +
+    `${draft.moduleFilterKeyword.trim() ? `｜筛选模块：${draft.moduleFilterKeyword.trim()}` : ''}\n` +
+    `- 嵌入需求文档：${payload.embedIntoRequirementDoc ? `是（架构图位置：${draft.architectureInsertMode}）` : '否（仅生成审图卡片）'}\n` +
+    `\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
 
   await handleSend();
 }
@@ -1225,12 +1303,180 @@ onMounted(async () => {
                   </div>
                 </div>
 
+                <!-- Inline Visual Architecture & UML Diagram Config Form -->
+                <div v-if="msg.optionCard.diagramForm" class="reqform-box">
+                  <div class="reqform-meta-bar">
+                    <span class="reqform-badge">
+                      📊 数据源：<strong>{{ msg.optionCard.diagramForm.excelFileName }}</strong>
+                      <template v-if="msg.optionCard.diagramForm.isFromSessionCosmic">
+                        （本会话 COSMIC v{{ msg.optionCard.diagramForm.sourceCosmicVersion }}）
+                      </template>
+                      · {{ msg.optionCard.diagramForm.totalRows }} 行
+                    </span>
+                    <span v-if="msg.optionCard.diagramForm.hasRequirementDoc" class="reqform-badge">
+                      📘 已检测到需求文档：<strong>{{ msg.optionCard.diagramForm.latestRequirementDocName }}</strong>
+                    </span>
+                  </div>
+
+                  <!-- Diagram Kinds Multi-Select -->
+                  <div class="reqform-section">
+                    <div class="reqform-label">选择要生成的图表类型（可多选，至少选 1 项）</div>
+                    <div class="reqform-chip-wrap">
+                      <button
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getDiagramFormDraft(msg.optionCard).includeArchitecture }"
+                        @click="getDiagramFormDraft(msg.optionCard).includeArchitecture = !getDiagramFormDraft(msg.optionCard).includeArchitecture"
+                      >
+                        {{ getDiagramFormDraft(msg.optionCard).includeArchitecture ? '☑' : '☐' }} 系统功能架构图
+                      </button>
+                      <button
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getDiagramFormDraft(msg.optionCard).includeUseCase }"
+                        @click="getDiagramFormDraft(msg.optionCard).includeUseCase = !getDiagramFormDraft(msg.optionCard).includeUseCase"
+                      >
+                        {{ getDiagramFormDraft(msg.optionCard).includeUseCase ? '☑' : '☐' }} 业务用例图 (PlantUML)
+                      </button>
+                      <button
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getDiagramFormDraft(msg.optionCard).includeSequence }"
+                        @click="getDiagramFormDraft(msg.optionCard).includeSequence = !getDiagramFormDraft(msg.optionCard).includeSequence"
+                      >
+                        {{ getDiagramFormDraft(msg.optionCard).includeSequence ? '☑' : '☐' }} 业务时序图 (PlantUML)
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- Architecture Syntax -->
+                  <div v-if="getDiagramFormDraft(msg.optionCard).includeArchitecture" class="reqform-section">
+                    <div class="reqform-label">功能架构图渲染样式</div>
+                    <div class="reqform-mode-row">
+                      <button
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getDiagramFormDraft(msg.optionCard).architectureSyntax === 'html' }"
+                        @click="getDiagramFormDraft(msg.optionCard).architectureSyntax = 'html'"
+                      >
+                        1280×720 HTML 高颜值分层卡片（推荐）
+                      </button>
+                      <button
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getDiagramFormDraft(msg.optionCard).architectureSyntax === 'architecture-json' }"
+                        @click="getDiagramFormDraft(msg.optionCard).architectureSyntax = 'architecture-json'"
+                      >
+                        标准 4 层结构图 (SVG)
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- Grouping / Actor / Filter / Max Diagrams Grid -->
+                  <div class="reqform-grid-2">
+                    <div class="reqform-field">
+                      <label class="reqform-hint">用例/时序图切图模块列：</label>
+                      <select v-model="getDiagramFormDraft(msg.optionCard).groupByHeader" class="reqform-select">
+                        <option v-for="h in msg.optionCard.diagramForm.allHeaders" :key="h" :value="h">
+                          {{ h }}
+                        </option>
+                      </select>
+                    </div>
+                    <div class="reqform-field">
+                      <label class="reqform-hint">角色 (Actor) 提取列：</label>
+                      <select v-model="getDiagramFormDraft(msg.optionCard).actorField" class="reqform-select">
+                        <option v-for="h in msg.optionCard.diagramForm.allHeaders" :key="h" :value="h">
+                          {{ h }}
+                        </option>
+                      </select>
+                    </div>
+                    <div class="reqform-field">
+                      <label class="reqform-hint">单次最多生成张数（1-25）：</label>
+                      <input
+                        v-model.number="getDiagramFormDraft(msg.optionCard).maxDiagrams"
+                        type="number"
+                        min="1"
+                        max="25"
+                        class="reqform-num-input"
+                        style="width: 100%"
+                      />
+                    </div>
+                    <div class="reqform-field">
+                      <label class="reqform-hint">重点模块筛选关键词（选填，留空全量）：</label>
+                      <input
+                        v-model="getDiagramFormDraft(msg.optionCard).moduleFilterKeyword"
+                        type="text"
+                        placeholder="如：白名单、审批"
+                        class="reqform-select"
+                      />
+                    </div>
+                  </div>
+
+                  <!-- Optional Embed into Word Toggle -->
+                  <div
+                    v-if="msg.optionCard.diagramForm.hasRequirementDoc"
+                    class="reqform-toggle-card"
+                    :class="{ enabled: getDiagramFormDraft(msg.optionCard).embedIntoRequirementDoc }"
+                  >
+                    <div
+                      class="reqform-toggle-row"
+                      @click="getDiagramFormDraft(msg.optionCard).embedIntoRequirementDoc = !getDiagramFormDraft(msg.optionCard).embedIntoRequirementDoc"
+                    >
+                      <span class="reqform-toggle-title">
+                        画完后自动高清嵌入当前需求规格说明书 Word
+                      </span>
+                      <span
+                        class="reqform-switch"
+                        :class="{ on: getDiagramFormDraft(msg.optionCard).embedIntoRequirementDoc }"
+                      >
+                        <span class="reqform-switch-label">
+                          {{ getDiagramFormDraft(msg.optionCard).embedIntoRequirementDoc ? '开' : '关' }}
+                        </span>
+                        <span class="reqform-switch-dot"></span>
+                      </span>
+                    </div>
+                    <div v-if="getDiagramFormDraft(msg.optionCard).embedIntoRequirementDoc" class="reqform-toggle-body">
+                      <div class="reqform-hint">功能架构图在 Word 中的插入位置：</div>
+                      <div class="reqform-mode-row">
+                        <button
+                          type="button"
+                          class="reqform-chip"
+                          :class="{ active: getDiagramFormDraft(msg.optionCard).architectureInsertMode === 'TOP' }"
+                          @click="getDiagramFormDraft(msg.optionCard).architectureInsertMode = 'TOP'"
+                        >
+                          总体功能架构设计章置顶 (TOP)
+                        </button>
+                        <button
+                          type="button"
+                          class="reqform-chip"
+                          :class="{ active: getDiagramFormDraft(msg.optionCard).architectureInsertMode === 'CHAPTER' }"
+                          @click="getDiagramFormDraft(msg.optionCard).architectureInsertMode = 'CHAPTER'"
+                        >
+                          按对应业务章节内嵌 (CHAPTER)
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="reqform-submit-row">
+                    <button
+                      type="button"
+                      class="btn btn-primary"
+                      style="background: #0284c7; border-color: #0284c7"
+                      :disabled="isStreaming"
+                      @click="submitDiagramConfigForm(msg.optionCard)"
+                    >
+                      🎨 按以上配置立即生成架构图/UML
+                    </button>
+                  </div>
+                </div>
+
                 <div v-if="msg.optionCard.options?.length" class="option-btn-grid">
                   <button
                     v-for="(opt, oIdx) in msg.optionCard.options"
                     :key="oIdx"
                     class="option-btn"
-                    :class="{ primary: opt.primary && !msg.optionCard.reqDocForm }"
+                    :class="{ primary: opt.primary && !msg.optionCard.reqDocForm && !msg.optionCard.diagramForm }"
                     :disabled="isStreaming"
                     @click="handleOptionItemClick(opt)"
                   >
