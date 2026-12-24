@@ -1033,19 +1033,48 @@ test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt inv
       outLines.push(`X|返回业务处理结果_${seq}|网关处理响应|请求流水号、状态码、结果说明`);
     }
 
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(
-      JSON.stringify({
-        id: `mock-turbo-${upstreamCalls}`,
-        choices: [{ index: 0, message: { role: 'assistant', content: outLines.join('\n') }, finish_reason: 'stop' }],
-        usage: {
-          prompt_tokens: 500,
-          completion_tokens: seqMatches.length * 110,
-          total_tokens: 500 + seqMatches.length * 110,
-          prompt_cache_hit_tokens: upstreamCalls > 1 ? 420 : 0,
-        },
-      }),
-    );
+    const fullContent = outLines.join('\n');
+    if ((body as any).stream === true) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      const mid = Math.ceil(fullContent.length / 2);
+      const chunksOut = [fullContent.slice(0, mid), fullContent.slice(mid)];
+      for (const part of chunksOut) {
+        res.write(
+          `data: ${JSON.stringify({
+            id: `mock-turbo-${upstreamCalls}`,
+            choices: [{ index: 0, delta: { content: part }, finish_reason: null }],
+          })}\n\n`,
+        );
+      }
+      res.write(
+        `data: ${JSON.stringify({
+          id: `mock-turbo-${upstreamCalls}`,
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 500,
+            completion_tokens: seqMatches.length * 110,
+            total_tokens: 500 + seqMatches.length * 110,
+            prompt_cache_hit_tokens: upstreamCalls > 1 ? 420 : 0,
+          },
+        })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          id: `mock-turbo-${upstreamCalls}`,
+          choices: [{ index: 0, message: { role: 'assistant', content: fullContent }, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 500,
+            completion_tokens: seqMatches.length * 110,
+            total_tokens: 500 + seqMatches.length * 110,
+            prompt_cache_hit_tokens: upstreamCalls > 1 ? 420 : 0,
+          },
+        }),
+      );
+    }
   });
 
   await new Promise<void>((resolve) => mockUpstream.listen(0, '127.0.0.1', () => resolve()));

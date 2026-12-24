@@ -26,13 +26,13 @@ interface CacheFilePayload {
 }
 
 export interface TurboGenerateParams {
-  /** 并发请求路数，默认 12（范围 1-32） */
+  /** 并发请求路数，默认 6（范围 1-32，兼顾吞吐与内网代理/账号限流稳定） */
   concurrency?: number;
-  /** 每批处理的需求行数，默认 25（范围 3-50，配合紧凑管道符 DSL 单批输出约 3000-4000 tokens，远低于 8K 输出上限） */
+  /** 每批处理的需求行数，默认 8（范围 2-40，配合紧凑管道符 DSL 单批仅约 1K 输出，20-35 秒即返回，不撞长超时） */
   batchSize?: number;
-  /** 单批最大输入字符数兜底，默认 8500（防止超长单行需求撑爆单批输出） */
+  /** 单批最大输入字符数兜底，默认 3500（防止超长单行需求撑爆单批输出） */
   maxBatchChars?: number;
-  /** 单批纯需求描述字数上限，默认 2200（自动挡：短需求自动跑满 25 行/批，300 字以上长复杂需求自动缩至 7-10 行/批保证拆解细腻度） */
+  /** 单批纯需求描述字数上限，默认 1000（自动挡：短需求跑满 8 行/批，300 字以上长复杂需求自动缩至 3-4 行/批） */
   maxBatchReqChars?: number;
   /** 当源表第 2-7 列存在空列（如功能用户或功能用户需求为空）且用户允许 AI 补全时设为 true */
   fillEmptySourceColumns?: boolean;
@@ -48,8 +48,10 @@ export interface TurboGenerateParams {
   model?: string;
   /** 可选指定缓存文件路径（主要用于隔离测试） */
   cacheFilePath?: string;
-  /** 单次 HTTP 请求超时毫秒数，默认 180000 (3 分钟) */
+  /** 单次 HTTP 请求硬超时毫秒数，默认 120000 (2 分钟) */
   requestTimeoutMs?: number;
+  /** 流式响应静默断流超时毫秒数，默认 45000 (连续 45 秒无新 token 吐出才熔断) */
+  idleTimeoutMs?: number;
 }
 
 export interface TurboGenerateResult {
@@ -564,7 +566,7 @@ export function groupRowsIntoModuleBatches(
   rows: CosmicSourceRow[],
   batchSize: number,
   maxBatchChars: number,
-  maxBatchReqChars = 2200,
+  maxBatchReqChars = 1000,
 ): CosmicSourceRow[][] {
   const grouped = new Map<string, CosmicSourceRow[]>();
   for (const r of rows) {
@@ -742,6 +744,27 @@ function resolveLlmConfig(
   };
 }
 
+class TurboTimeoutError extends Error {
+  readonly isTimeout = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'TurboTimeoutError';
+  }
+}
+
+function isTimeoutErr(err: unknown): boolean {
+  if (err instanceof TurboTimeoutError) return true;
+  const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
+  return /abort|timeout|timed out/i.test(msg);
+}
+
+/**
+ * 走流式 SSE（stream: true）调用大模型并带「静默断流检测 + 硬超时」：
+ * - 只要模型还在持续吐字（含 reasoning_content），绝不误杀；
+ * - 连续 idleTimeoutMs（默认 45s）无字节到达则快速熔断；
+ * - 遇到超时绝不原地重试 3 次，而是立刻抛出 TurboTimeoutError 交由上层自动对半拆批！
+ * - 同时向下兼容直接返回 application/json 非流式响应的代理或测试桩。
+ */
 async function callTurboChatCompletion(params: {
   endpointUrl: string;
   apiKey: string;
@@ -749,11 +772,28 @@ async function callTurboChatCompletion(params: {
   systemPrompt: string;
   userPrompt: string;
   timeoutMs: number;
+  idleTimeoutMs: number;
 }): Promise<string> {
-  const maxAttempts = 3;
+  const maxTransientAttempts = 2;
   let lastErr: unknown;
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  for (let attempt = 1; attempt <= maxTransientAttempts; attempt++) {
+    const controller = new AbortController();
+    let timedOutReason = '';
+    const hardTimer = setTimeout(() => {
+      timedOutReason = `总耗时超过 ${Math.round(params.timeoutMs / 1000)}s`;
+      controller.abort();
+    }, params.timeoutMs);
+
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOutReason = `连续 ${Math.round(params.idleTimeoutMs / 1000)}s 未收到模型输出（静默超时）`;
+        controller.abort();
+      }, params.idleTimeoutMs);
+    };
+
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json; charset=utf-8',
@@ -762,31 +802,75 @@ async function callTurboChatCompletion(params: {
         headers['Authorization'] = `Bearer ${params.apiKey}`;
       }
 
+      resetIdleTimer();
       const resp = await fetch(params.endpointUrl, {
         method: 'POST',
         headers,
         body: JSON.stringify({
           model: params.model,
-          stream: false,
+          stream: true,
           temperature: 0.2,
           messages: [
             { role: 'system', content: params.systemPrompt },
             { role: 'user', content: params.userPrompt },
           ],
         }),
-        signal: AbortSignal.timeout(params.timeoutMs),
+        signal: controller.signal,
       });
 
-      const rawText = await resp.text();
       if (!resp.ok) {
+        const errBody = await resp.text();
         const retryable = resp.status === 429 || resp.status >= 500;
-        if (retryable && attempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 600 * attempt));
+        if (retryable && attempt < maxTransientAttempts) {
+          await new Promise((r) => setTimeout(r, 900 * attempt));
           continue;
         }
-        throw new Error(`LLM HTTP ${resp.status}: ${rawText.slice(0, 300)}`);
+        throw new Error(`LLM HTTP ${resp.status}: ${errBody.slice(0, 300)}`);
       }
 
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/event-stream') && resp.body) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuf = '';
+        let contentAcc = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            resetIdleTimer();
+            sseBuf += decoder.decode(value, { stream: true });
+            const lines = sseBuf.split(/\r?\n/);
+            sseBuf = lines.pop() || '';
+            for (const rawLine of lines) {
+              const trimmed = rawLine.trim();
+              if (!trimmed.startsWith('data:')) continue;
+              const payload = trimmed.slice(5).trim();
+              if (!payload || payload === '[DONE]') continue;
+              try {
+                const obj = JSON.parse(payload);
+                const delta = obj?.choices?.[0]?.delta;
+                if (typeof delta?.content === 'string') {
+                  contentAcc += delta.content;
+                }
+                const msgContent = obj?.choices?.[0]?.message?.content;
+                if (!delta && typeof msgContent === 'string') {
+                  contentAcc += msgContent;
+                }
+              } catch {
+                // Ignore partial/keepalive SSE chunk
+              }
+            }
+          }
+        }
+        if (contentAcc.trim()) return contentAcc;
+        throw new Error('LLM 流式响应结束但正文内容为空');
+      }
+
+      // Non-stream JSON response fallback
+      const rawText = await resp.text();
+      resetIdleTimer();
       const json = JSON.parse(rawText) as any;
       const content = json?.choices?.[0]?.message?.content;
       if (typeof content === 'string' && content.trim()) {
@@ -800,11 +884,18 @@ async function callTurboChatCompletion(params: {
       }
       throw new Error(`LLM 返回内容为空: ${rawText.slice(0, 240)}`);
     } catch (err) {
+      if (timedOutReason || isTimeoutErr(err)) {
+        // Timeout must NOT be retried 3x on the same oversized batch; fail fast so caller halves the batch!
+        throw new TurboTimeoutError(timedOutReason || (err instanceof Error ? err.message : String(err)));
+      }
       lastErr = err;
-      if (attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 600 * attempt));
+      if (attempt < maxTransientAttempts) {
+        await new Promise((r) => setTimeout(r, 800 * attempt));
         continue;
       }
+    } finally {
+      clearTimeout(hardTimer);
+      if (idleTimer) clearTimeout(idleTimer);
     }
   }
 
@@ -847,14 +938,16 @@ export async function turboGenerateCosmic(
     throw new Error('state/input_rows.json 中没有待拆解的输入行，请先调用 excel_extract_rows');
   }
 
-  const concurrency = Math.max(1, Math.min(32, Math.floor(params.concurrency ?? 12)));
-  const batchSize = Math.max(3, Math.min(50, Math.floor(params.batchSize ?? 25)));
-  const maxBatchChars = Math.max(1500, Math.min(25000, Math.floor(params.maxBatchChars ?? 8500)));
-  const maxBatchReqChars = Math.max(600, Math.min(12000, Math.floor(params.maxBatchReqChars ?? 2200)));
+  const concurrency = Math.max(1, Math.min(32, Math.floor(params.concurrency ?? 6)));
+  const batchSize = Math.max(2, Math.min(40, Math.floor(params.batchSize ?? 8)));
+  const maxBatchChars = Math.max(1200, Math.min(25000, Math.floor(params.maxBatchChars ?? 3500)));
+  const maxBatchReqChars = Math.max(400, Math.min(12000, Math.floor(params.maxBatchReqChars ?? 1000)));
   const fillEmptySourceColumns = Boolean(params.fillEmptySourceColumns);
   const customInstruction = (params.customInstruction || '').trim();
   const bypassCache = Boolean(params.bypassCache);
-  const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 180000);
+  const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 120000);
+  const idleTimeoutMs = Math.max(10000, params.idleTimeoutMs ?? 45000);
+  const runId = `turbo_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
 
   const blueprint = loadBlueprintIfExists(workspaceDir);
   const bpFingerprint = computeBlueprintFingerprint(blueprint, customInstruction);
@@ -904,13 +997,16 @@ export async function turboGenerateCosmic(
   fs.mkdirSync(stateDir, { recursive: true });
   const progressPath = path.join(stateDir, 'turbo_progress.json');
 
-  const writeProgress = (phase: string, totalBatches: number, completedBatches: number) => {
+  const writeProgress = (phase: string, totalBatches: number, completedBatches: number, note?: string) => {
     try {
       fs.writeFileSync(
         progressPath,
         JSON.stringify(
           {
+            runId,
+            startedAtMs: startedAt,
             phase,
+            note: note || '',
             totalInputRows: sourceRows.length,
             completedSequences: acceptedBySeq.size,
             cacheHitRows,
@@ -965,9 +1061,9 @@ export async function turboGenerateCosmic(
 
     writeProgress('running_primary_batches', totalBatches, 0);
 
-    // Step 2: Primary high-concurrency Worker Pool
-    await runConcurrentPool(batches, concurrency, async (batchRows) => {
-      const userPrompt = buildTurboUserPrompt(batchRows);
+    // Helper: process one batch; if it hits a timeout and has > 2 rows, auto-halve instead of blind retrying!
+    const processPrimaryChunk = async (chunkRows: CosmicSourceRow[], depth = 0): Promise<void> => {
+      const userPrompt = buildTurboUserPrompt(chunkRows);
       let rawOutput = '';
       try {
         llmRequestCount++;
@@ -976,19 +1072,32 @@ export async function turboGenerateCosmic(
           systemPrompt,
           userPrompt,
           timeoutMs,
+          idleTimeoutMs,
         });
       } catch (err) {
+        if (isTimeoutErr(err) && chunkRows.length >= 4 && depth < 2) {
+          const mid = Math.ceil(chunkRows.length / 2);
+          writeProgress(
+            'running_primary_batches',
+            totalBatches,
+            completedBatches,
+            `单批 ${chunkRows.length} 行响应偏慢，自动对半拆分为 ${mid}+${chunkRows.length - mid} 行加速`,
+          );
+          await Promise.all([
+            processPrimaryChunk(chunkRows.slice(0, mid), depth + 1),
+            processPrimaryChunk(chunkRows.slice(mid), depth + 1),
+          ]);
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
-        for (const r of batchRows) {
+        for (const r of chunkRows) {
           failedMap.set(r.sequenceNumber, { row: r, errors: [`请求异常: ${msg}`] });
         }
-        completedBatches++;
-        writeProgress('running_primary_batches', totalBatches, completedBatches);
         return;
       }
 
       const parsedMap = parseCosmicPipeDsl(rawOutput);
-      for (const r of batchRows) {
+      for (const r of chunkRows) {
         const seqItems = parsedMap.get(r.sequenceNumber);
         const check = validateSingleSequenceItems(r, seqItems, fillEmptySourceColumns);
         if (check.ok && seqItems) {
@@ -998,27 +1107,37 @@ export async function turboGenerateCosmic(
           failedMap.set(r.sequenceNumber, { row: r, errors: check.errors });
         }
       }
+    };
 
+    // Step 2: Primary high-concurrency Worker Pool
+    await runConcurrentPool(batches, concurrency, async (batchRows) => {
+      await processPrimaryChunk(batchRows, 0);
       completedBatches++;
-      if (completedBatches % 8 === 0) {
+      if (completedBatches % 4 === 0) {
         rowCache.flush();
       }
       writeProgress('running_primary_batches', totalBatches, completedBatches);
     });
 
-    // Step 3: Targeted micro-batch self-healing retries (up to 2 rounds, 5 rows per micro-batch)
+    // Step 3: Targeted micro-batch self-healing retries (up to 2 rounds, 3 rows then 1 row)
     for (let retryRound = 1; retryRound <= 2 && failedMap.size > 0; retryRound++) {
       const pendingFailures = Array.from(failedMap.values());
       if (retryRound === 1) {
         retriedRowCount = pendingFailures.length;
       }
-      const retryBatchSize = retryRound === 1 ? 5 : 1;
+      const retryBatchSize = retryRound === 1 ? 3 : 1;
       const retryBatches: Array<Array<{ row: CosmicSourceRow; errors: string[] }>> = [];
       for (let i = 0; i < pendingFailures.length; i += retryBatchSize) {
         retryBatches.push(pendingFailures.slice(i, i + retryBatchSize));
       }
 
-      writeProgress(`self_healing_retry_round_${retryRound}`, totalBatches, completedBatches);
+      let retryCompleted = 0;
+      writeProgress(
+        `self_healing_retry_round_${retryRound}`,
+        totalBatches,
+        completedBatches,
+        `第 ${retryRound} 轮自愈微批 0/${retryBatches.length}`,
+      );
 
       await runConcurrentPool(retryBatches, concurrency, async (chunk) => {
         const chunkRows = chunk.map((c) => c.row);
@@ -1031,6 +1150,7 @@ export async function turboGenerateCosmic(
             systemPrompt,
             userPrompt,
             timeoutMs,
+            idleTimeoutMs,
           });
           const parsedMap = parseCosmicPipeDsl(rawOutput);
           for (const item of chunk) {
@@ -1048,6 +1168,15 @@ export async function turboGenerateCosmic(
           for (const item of chunk) {
             failedMap.set(item.row.sequenceNumber, { row: item.row, errors: [`重试请求失败: ${msg}`] });
           }
+        } finally {
+          retryCompleted++;
+          rowCache.flush();
+          writeProgress(
+            `self_healing_retry_round_${retryRound}`,
+            totalBatches,
+            completedBatches,
+            `第 ${retryRound} 轮自愈微批 ${retryCompleted}/${retryBatches.length}`,
+          );
         }
       });
     }

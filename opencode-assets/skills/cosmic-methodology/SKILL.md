@@ -54,7 +54,7 @@ description: SFPM COSMIC v4.0+ 软件功能规模度量国际规范、官方 14 
 - `totalInputRows <= 15`：小表，可直接单次调用 `cosmic_save_rows` + `cosmic_validate`（或直接调 `cosmic_turbo_generate`）+ `excel_export_cosmic` 高效闭环。
 - `totalInputRows > 15`（从中型表到数千行超大表）：
   1. 先派 1 次 `cosmic-architect` 生成 `blueprint.json`，确保全表跨模块数据组词表统一；
-  2. 直接调用 `cosmic_turbo_generate`（默认 `concurrency: 12`, `batchSize: 25`）：内部采用紧凑管道符 DSL + 静态前缀缓存 + 行级 SHA-256 增量缓存 + 单行自愈重试，一步完成全表生成与 `cosmic_validate` 强校验（无需手工循环派发几十上百个 `cosmic-builder` 子智能体）；
+  2. 直接调用 `cosmic_turbo_generate`（默认 `concurrency: 6`, `batchSize: 8`）：内部采用 SSE 流式并发 + 紧凑管道符 DSL + 静态前缀缓存 + 超时自动对半拆批 + 行级 SHA-256 增量缓存 + 单行自愈重试，一步完成全表生成与 `cosmic_validate` 强校验（无需手工循环派发几十上百个 `cosmic-builder` 子智能体）；
   3. 按需调用 `cosmic_find_duplicates` / `cosmic-reviewer` 做跨模块近似重复检查，最后调用 `excel_export_cosmic` 导出标准 Excel。
 
 ---

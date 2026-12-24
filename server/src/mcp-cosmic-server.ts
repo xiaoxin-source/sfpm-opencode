@@ -248,16 +248,16 @@ server.tool(
       .min(1)
       .max(32)
       .optional()
-      .default(12)
-      .describe('并发推理路数，默认 12（范围 1-32）'),
+      .default(6)
+      .describe('并发推理路数，默认 6（范围 1-32，兼顾高吞吐与内网代理稳定不排队）'),
     batchSize: z
       .number()
       .int()
-      .min(3)
-      .max(50)
+      .min(2)
+      .max(40)
       .optional()
-      .default(25)
-      .describe('每批处理的需求行数，默认 25（管道符 DSL 下单批仅约 3K 输出 Token，兼顾高吞吐与零截断）'),
+      .default(8)
+      .describe('每批处理的需求行数，默认 8（管道符 DSL 下单批仅约 1K 输出、20-35 秒即返，永不撞长超时）'),
     fillEmptySourceColumns: z
       .boolean()
       .optional()

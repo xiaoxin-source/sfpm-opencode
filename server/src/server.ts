@@ -755,32 +755,99 @@ export function createStudioServer(params: {
             'ui_present_options',
           ]);
 
-          const finalReply = await bridge.executeTurnWithLiveStream({
-            settings: store.getSettings(),
-            directory: workspaceDir,
-            sessionId: conv.opencodeSessionId,
-            modelProfileId: selectedModel.id,
-            promptText: composedPrompt,
-            signal: turnAbort.signal,
-            callbacks: {
-              onTextDelta: (delta, fullText) => {
-                assistantMsg.content = fullText;
-                sendSse('delta', { delta, fullText });
-              },
-              onTraceUpsert: (trace: TraceEventItem) => {
-                const traces = assistantMsg.traces || [];
-                const idx = traces.findIndex((t) => t.id === trace.id);
-                if (idx >= 0) traces[idx] = trace;
-                else traces.push(trace);
-                assistantMsg.traces = traces;
-                sendSse('trace', { trace });
+          const turnStartedAtMs = Date.now();
+          const turboProgressPath = path.join(workspaceDir, 'state', 'turbo_progress.json');
+          let lastTurboProgressSig = '';
+          const syncTurboProgressTrace = () => {
+            if (!fs.existsSync(turboProgressPath)) return;
+            try {
+              const prog = JSON.parse(fs.readFileSync(turboProgressPath, 'utf8')) as {
+                runId?: string;
+                startedAtMs?: number;
+                phase?: string;
+                note?: string;
+                totalInputRows?: number;
+                completedSequences?: number;
+                cacheHitRows?: number;
+                totalBatches?: number;
+                completedBatches?: number;
+                llmRequestCount?: number;
+                elapsedMs?: number;
+                updatedAt?: string;
+              };
+              if (!prog || !prog.startedAtMs || prog.startedAtMs < turnStartedAtMs - 1000) return;
+              const sig = `${prog.runId}|${prog.phase}|${prog.completedSequences}|${prog.completedBatches}|${prog.note}|${prog.updatedAt}`;
+              if (sig === lastTurboProgressSig) return;
+              lastTurboProgressSig = sig;
 
-                if (trace.status === 'completed' && trace.toolName && EXPORT_TOOLS.has(trace.toolName)) {
-                  syncNewArtifactsAndCards();
-                }
+              const doneRows = prog.completedSequences ?? 0;
+              const totalRows = prog.totalInputRows ?? 0;
+              const sec = Math.max(1, Math.round((prog.elapsedMs ?? 0) / 1000));
+              const isDone = prog.phase === 'completed';
+              const phaseLabel = isDone
+                ? `✅ Turbo 高并发引擎：${doneRows}/${totalRows} 行全部完成（耗时 ${sec}s）`
+                : prog.phase?.startsWith('self_healing')
+                  ? `🔧 Turbo 自愈修复中：已完成 ${doneRows}/${totalRows} 行（${prog.note || '微批修复'}，已耗时 ${sec}s）`
+                  : `⚡ Turbo 高并发生成中：已完成 ${doneRows}/${totalRows} 行（第 ${prog.completedBatches ?? 0}/${prog.totalBatches ?? 0} 批，已耗时 ${sec}s）`;
+              const detailParts = [
+                `缓存命中 ${prog.cacheHitRows ?? 0} 行`,
+                `模型请求 ${prog.llmRequestCount ?? 0} 次`,
+                ...(prog.note ? [prog.note] : []),
+              ];
+              const trace: TraceEventItem = {
+                id: `turbo_live_${prog.runId || 'current'}`,
+                kind: 'tool',
+                toolName: 'cosmic_turbo_generate',
+                title: phaseLabel,
+                outputPreview: detailParts.join(' · '),
+                status: isDone ? 'completed' : 'running',
+                startedAt: prog.startedAtMs || turnStartedAtMs,
+                ...(isDone ? { finishedAt: Date.now() } : {}),
+              };
+              const traces = assistantMsg.traces || [];
+              const idx = traces.findIndex((t) => t.id === trace.id);
+              if (idx >= 0) traces[idx] = trace;
+              else traces.push(trace);
+              assistantMsg.traces = traces;
+              sendSse('trace', { trace });
+            } catch {
+              // Ignore partial concurrent read of progress file
+            }
+          };
+
+          const turboPollTimer = setInterval(syncTurboProgressTrace, 1200);
+          let finalReply = '';
+          try {
+            finalReply = await bridge.executeTurnWithLiveStream({
+              settings: store.getSettings(),
+              directory: workspaceDir,
+              sessionId: conv.opencodeSessionId,
+              modelProfileId: selectedModel.id,
+              promptText: composedPrompt,
+              signal: turnAbort.signal,
+              callbacks: {
+                onTextDelta: (delta, fullText) => {
+                  assistantMsg.content = fullText;
+                  sendSse('delta', { delta, fullText });
+                },
+                onTraceUpsert: (trace: TraceEventItem) => {
+                  const traces = assistantMsg.traces || [];
+                  const idx = traces.findIndex((t) => t.id === trace.id);
+                  if (idx >= 0) traces[idx] = trace;
+                  else traces.push(trace);
+                  assistantMsg.traces = traces;
+                  sendSse('trace', { trace });
+
+                  if (trace.status === 'completed' && trace.toolName && EXPORT_TOOLS.has(trace.toolName)) {
+                    syncNewArtifactsAndCards();
+                  }
+                },
               },
-            },
-          });
+            });
+            syncTurboProgressTrace();
+          } finally {
+            clearInterval(turboPollTimer);
+          }
 
           syncNewArtifactsAndCards();
 
