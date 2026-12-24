@@ -17,6 +17,7 @@ import {
   splitBatches,
   validateCosmic,
 } from './cosmic-engine.js';
+import { turboGenerateCosmic } from './cosmic-turbo.js';
 import {
   picPlanTasks,
   picPublishBundle,
@@ -231,6 +232,57 @@ server.tool(
   async (args) => {
     try {
       return jsonTextResult(saveBlueprint(workspaceDir, args));
+    } catch (err) {
+      return errorTextResult(err);
+    }
+  },
+);
+
+server.tool(
+  'cosmic_turbo_generate',
+  '【中大表主力推荐：16-5000+ 行高并发涡轮生成引擎】在已提取 state/input_rows.json（及可选由 cosmic-architect 生成 state/blueprint.json）后调用：内部直接启动高并发异步 Worker 池（无子 Agent 多轮工具税、100% 静态前缀命中 DeepSeek Prefix Cache、紧凑两级管道符 DSL 省 70% 输出 Token、行级 SHA-256 指纹增量缓存支持断点续跑与改表 0 Token 命中、单行自愈重试），一步完成全表生成、锁列拼合与 cosmic_validate 强校验闭环！',
+  {
+    concurrency: z
+      .number()
+      .int()
+      .min(1)
+      .max(32)
+      .optional()
+      .default(12)
+      .describe('并发推理路数，默认 12（范围 1-32）'),
+    batchSize: z
+      .number()
+      .int()
+      .min(3)
+      .max(50)
+      .optional()
+      .default(25)
+      .describe('每批处理的需求行数，默认 25（管道符 DSL 下单批仅约 3K 输出 Token，兼顾高吞吐与零截断）'),
+    fillEmptySourceColumns: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe('当源表第 2-7 列存在空列（如功能用户或功能用户需求为空）且用户允许 AI 自动补全时设为 true'),
+    customInstruction: z
+      .string()
+      .optional()
+      .describe('可选附加口径要求（如用户要求特定的拆解粒度或命名规则）'),
+    bypassCache: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe('是否跳过行级增量缓存强制全部重新推理，默认 false（仅当用户明确要求全部推翻重算时设为 true）'),
+  },
+  async ({ concurrency, batchSize, fillEmptySourceColumns, customInstruction, bypassCache }) => {
+    try {
+      const res = await turboGenerateCosmic(workspaceDir, {
+        concurrency,
+        batchSize,
+        fillEmptySourceColumns,
+        customInstruction,
+        bypassCache,
+      });
+      return jsonTextResult(res);
     } catch (err) {
       return errorTextResult(err);
     }

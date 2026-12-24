@@ -21,6 +21,7 @@ import {
   splitBatches,
   validateCosmic,
 } from '../src/cosmic-engine.js';
+import { parseCosmicPipeDsl, turboGenerateCosmic } from '../src/cosmic-turbo.js';
 import { validateDiagramCode } from '../src/diagram-engine.js';
 import {
   createSampleRequirementTemplateDocx,
@@ -888,5 +889,222 @@ test('4. Non-standard user edge cases: empty cols 6-7 auto-fill, partial COSMIC 
     assert.equal(textArt.stats?.totalCfp, 2);
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt invariance, self-healing retry, shifted-row hash cache & proxy Token accounting', async () => {
+  // 5a. Resilient Pipe DSL parser checks (markdown fences, full-width pipes, @FILL, multi-process per sequence)
+  const sampleDsl = [
+    '```text',
+    '#101｜管理员点击保存｜新增端口白名单',
+    '@FILL|功能用户=系统管理员|功能用户需求=管理员录入并保存企业端口白名单',
+    '- E｜接收新增白名单请求｜端口白名单新增请求｜端口号, 企业编码；生效日期',
+    '- R|读取端口白名单校验重复|端口白名单数据表|端口号、企业编码、状态',
+    '- W|保存新增端口白名单|端口白名单|端口号、企业编码、生效日期、创建人',
+    '- X|返回新增处理结果|操作结果响应|状态码、提示信息',
+    '#101|管理员点击导出|导出端口白名单',
+    'E|接收导出条件|白名单导出请求|企业编码、状态',
+    'R|查询端口白名单列表|端口白名单|端口号、企业编码、生效日期',
+    'X|导出白名单文件|端口白名单导出文件|端口号、企业编码、生效日期',
+    '```',
+  ].join('\n');
+  const parsedDsl = parseCosmicPipeDsl(sampleDsl);
+  const seq101 = parsedDsl.get(101)!;
+  assert.equal(seq101.length, 7, '同一序号下两个独立功能过程共 7 条子过程应完整解析');
+  assert.equal(seq101[0].functionalUser, '系统管理员');
+  assert.equal(seq101[0].dataAttributes, '端口号、企业编码、生效日期', '逗号与分号应自动规范化为中文顿号');
+  assert.equal(seq101[1].dataGroup, '端口白名单', '应自动剥离“数据表”物理后缀');
+
+  // 5b. Launch mock upstream LLM + real Studio local proxy (:0) to verify concurrency, static prefix, retry & Token stats
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-turbo-test-'));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let upstreamCalls = 0;
+  let injectedFaultOnce = false;
+  const seenSystemPrompts = new Set<string>();
+
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const ch of req) chunks.push(ch as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+
+    upstreamCalls++;
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+
+    // Small async delay so concurrent workers overlap in flight
+    await new Promise((r) => setTimeout(r, 35));
+    inFlight--;
+
+    const sysMsg = body.messages.find((m) => m.role === 'system')?.content || '';
+    const usrMsg = body.messages.find((m) => m.role === 'user')?.content || '';
+    seenSystemPrompts.add(sysMsg);
+
+    // Extract requested #seq numbers from the input lines (`#12 | 模块:...`)
+    const seqMatches = Array.from(usrMsg.matchAll(/^#(\d+)\s*\|/gm)).map((m) => Number(m[1]));
+
+    const outLines: string[] = [];
+    for (let i = 0; i < seqMatches.length; i++) {
+      const seq = seqMatches[i];
+      // Inject a deliberate validation fault on the very first batch for 2 rows: omit one row & give another only 1 'W' row without 'E'
+      if (!injectedFaultOnce && seqMatches.length >= 6 && i === 2) {
+        continue; // deliberate missing sequence!
+      }
+      if (!injectedFaultOnce && seqMatches.length >= 6 && i === 3) {
+        injectedFaultOnce = true;
+        outLines.push(`#${seq}|触发异常测试|异常单行过程_${seq}`);
+        outLines.push(`W|仅写入缺少E移动|测试实体|字段A、字段B、字段C`);
+        continue;
+      }
+
+      outLines.push(`#${seq}|用户发起业务请求|处理网关功能_${seq}`);
+      if (sysMsg.includes('@FILL')) {
+        outLines.push(`@FILL|功能用户=企业管理员|功能用户需求=自动补全的第${seq}项业务功能需求描述`);
+      }
+      outLines.push(`E|接收业务请求参数_${seq}|网关业务请求|请求流水号、端口号、企业编码`);
+      outLines.push(`R|读取登记端口白名单_${seq}|登记端口白名单|端口号、企业编码、白名单状态`);
+      outLines.push(`W|持久化更新业务记录_${seq}|网关业务记录|记录ID、端口号、处理状态`);
+      outLines.push(`X|返回业务处理结果_${seq}|网关处理响应|请求流水号、状态码、结果说明`);
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        id: `mock-turbo-${upstreamCalls}`,
+        choices: [{ index: 0, message: { role: 'assistant', content: outLines.join('\n') }, finish_reason: 'stop' }],
+        usage: {
+          prompt_tokens: 500,
+          completion_tokens: seqMatches.length * 110,
+          total_tokens: 500 + seqMatches.length * 110,
+          prompt_cache_hit_tokens: upstreamCalls > 1 ? 420 : 0,
+        },
+      }),
+    );
+  });
+
+  await new Promise<void>((resolve) => mockUpstream.listen(0, '127.0.0.1', () => resolve()));
+  const upstreamPort = (mockUpstream.address() as any).port;
+
+  const studioServerDir = path.join(tmpRoot, 'server');
+  fs.mkdirSync(studioServerDir, { recursive: true });
+  const studio = createStudioServer({ serverRootDir: studioServerDir, port: 0 });
+  await new Promise<void>((resolve) => studio.httpServer.listen(0, '127.0.0.1', () => resolve()));
+  const studioPort = (studio.httpServer.address() as any).port;
+  const studioBaseUrl = `http://127.0.0.1:${studioPort}`;
+
+  try {
+    studio.store.upsertModel({
+      id: 'deepseek-flash-mock',
+      name: 'DeepSeek Flash Mock',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+      apiKey: 'mock-key',
+      modelId: 'deepseek-flash',
+      isDefault: true,
+    });
+
+    const conv = studio.store.createConversation({ title: 'Turbo 60行压测' });
+    const { workspaceDir } = studio.store.prepareWorkspace(conv.id, studioBaseUrl);
+    const cacheFile = path.join(tmpRoot, 'shared_turbo_cache.json');
+
+    // Create a 60-row Excel + blueprint
+    const excel60 = path.join(workspaceDir, 'uploads', '网关60行大表.xlsx');
+    await buildMultiSheet14ColExcel(excel60, 60);
+    const ins60 = inspectExcel(workspaceDir, 'uploads/网关60行大表.xlsx');
+    assert.equal(ins60.totalDataRows, 60);
+    assert.equal(ins60.isLargeTable, false, '60 行属于 16-100 行中型表，应直接走 Turbo 不弹超大表拦截');
+    assert.equal(ins60.recommendedStrategy, 'multi_agent_batched');
+
+    extractInputRows(workspaceDir, { excelPath: 'uploads/网关60行大表.xlsx', columns: '2-7' });
+    saveBlueprint(workspaceDir, {
+      domainSummary: '行业网关高并发度量测试',
+      functionalUsers: ['系统管理员', '行业核心程序'],
+      standardDataGroups: [
+        { name: '登记端口白名单', description: '端口报备白名单', sampleAttributes: '端口号、企业编码、白名单状态' },
+      ],
+      granularityRules: ['标准 E+R+W+X 拆解'],
+    });
+
+    // Run 1: Cold cache -> 60 rows / batchSize 10 = 6 primary batches at concurrency 6 + 1 micro-batch self-healing retry!
+    const run1 = await turboGenerateCosmic(workspaceDir, {
+      concurrency: 6,
+      batchSize: 10,
+      cacheFilePath: cacheFile,
+    });
+    assert.equal(run1.status, 'PASS');
+    assert.equal(run1.totalInputRows, 60);
+    assert.equal(run1.totalOutputRows, 240);
+    assert.equal(run1.cacheHitRows, 0);
+    assert.equal(run1.retriedRowCount, 2, '应精准定位并仅自愈重试故障的 2 行');
+    assert.ok(maxInFlight >= 3, `应真正并发执行 Worker 池 (实测最大并发=${maxInFlight})`);
+    assert.equal(
+      seenSystemPrompts.size,
+      1,
+      '所有并发批次与重试批次的 System Prompt 必须 100% 字节级一致以命中 DeepSeek Prefix Cache',
+    );
+
+    // Verify local LLM proxy automatically accumulated Token usage (including cacheReadTokens) onto the conversation!
+    const updatedConv = studio.store.getConversation(conv.id)!;
+    assert.ok(updatedConv.totalTokenUsage.totalTokens > 2000, '本地代理应自动汇总全部并发批次的 Token 消耗');
+    assert.ok(updatedConv.totalTokenUsage.cacheReadTokens > 0, '本地代理应自动记录 Prefix Cache 命中 Token');
+
+    // Run 2: Warm cache on exact same 60 rows -> 0 LLM calls!
+    const callsBeforeRun2 = upstreamCalls;
+    const run2 = await turboGenerateCosmic(workspaceDir, {
+      concurrency: 6,
+      batchSize: 10,
+      cacheFilePath: cacheFile,
+    });
+    assert.equal(run2.status, 'PASS');
+    assert.equal(run2.cacheHitRows, 60, '二次重跑应 100% 命中行级指纹缓存');
+    assert.equal(run2.llmRequestCount, 0);
+    assert.equal(upstreamCalls, callsBeforeRun2, '100% 缓存命中时不应发出任何 LLM 请求');
+
+    // Run 3: Customer inserts 1 new row at the VERY TOP (shifting all 60 sequenceNumbers by +1!) and edits row #30
+    const shiftedExcel = path.join(workspaceDir, 'uploads', '网关61行插入修改版.xlsx');
+    const wbShift = new ExcelJS.Workbook();
+    await wbShift.xlsx.readFile(excel60);
+    const wsShift = wbShift.getWorksheet('功能点拆分表')!;
+    wsShift.spliceRows(2, 0, [
+      '',
+      '行业网关',
+      '行业短信能力中心',
+      '新增顶部模块',
+      '顶部新增鉴权项',
+      '系统管理员',
+      '全新插入的第1条需求（导致后续所有行序号整体+1平移）',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+    ]);
+    // Edit one existing row
+    wsShift.getRow(20).getCell(7).value = '客户修改后的第20行新需求内容';
+    await wbShift.xlsx.writeFile(shiftedExcel);
+
+    extractInputRows(workspaceDir, { excelPath: 'uploads/网关61行插入修改版.xlsx', columns: '2-7' });
+    const callsBeforeRun3 = upstreamCalls;
+    const run3 = await turboGenerateCosmic(workspaceDir, {
+      concurrency: 6,
+      batchSize: 10,
+      cacheFilePath: cacheFile,
+    });
+    assert.equal(run3.status, 'PASS');
+    assert.equal(run3.totalInputRows, 61);
+    assert.equal(run3.cacheHitRows, 59, '即使行号整体+1平移，未改动的 59 行仍应通过内容指纹 100% 命中缓存');
+    assert.equal(run3.llmGeneratedRows, 2, '仅对新增的 1 行与修改的 1 行发起增量推理');
+    assert.equal(upstreamCalls - callsBeforeRun3, 1, '2 条增量行仅需 1 次微批 LLM 请求');
+
+    const exported = await exportCosmicExcel(workspaceDir, { note: 'Turbo 61行增量导出' });
+    assert.equal(exported.stats?.totalCfp, 244);
+  } finally {
+    studio.httpServer.close();
+    mockUpstream.close();
+    await new Promise((r) => setTimeout(r, 200));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

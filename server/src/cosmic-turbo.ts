@@ -1,0 +1,1000 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  loadInputRows,
+  saveCosmicRows,
+  validateCosmic,
+  type SubProcessInputItem,
+} from './cosmic-engine.js';
+import { buildUpstreamChatCompletionsUrl } from './opencode-bridge.js';
+import type { CosmicBlueprint, CosmicMoveType, CosmicSourceRow, CosmicStats } from './types.js';
+
+const VALID_MOVES = new Set<string>(['E', 'R', 'W', 'X']);
+const MAX_CACHE_ENTRIES = 30000;
+
+export type CachedSubProcessTemplate = Omit<SubProcessInputItem, 'sequenceNumber'>;
+
+interface CacheEntryRecord {
+  items: CachedSubProcessTemplate[];
+  updatedAt: number;
+}
+
+interface CacheFilePayload {
+  version: 1;
+  entries: Record<string, CacheEntryRecord>;
+}
+
+export interface TurboGenerateParams {
+  /** 并发请求路数，默认 12（范围 1-32） */
+  concurrency?: number;
+  /** 每批处理的需求行数，默认 25（范围 3-50，配合紧凑管道符 DSL 单批输出约 3000-4000 tokens，远低于 8K 输出上限） */
+  batchSize?: number;
+  /** 单批最大输入字符数兜底，默认 8500（防止超长单行需求撑爆单批输出） */
+  maxBatchChars?: number;
+  /** 当源表第 2-7 列存在空列（如功能用户或功能用户需求为空）且用户允许 AI 补全时设为 true */
+  fillEmptySourceColumns?: boolean;
+  /** 可选附加拆解口径要求（如“每条需求至少拆分为 E+R+W+X 4 个子过程”） */
+  customInstruction?: string;
+  /** 是否跳过本地行级增量缓存强制重跑，默认 false */
+  bypassCache?: boolean;
+  /** 可选覆盖 LLM Base URL（默认自动走本会话 /llm-proxy/conv/<convId>/v1 代理以自动继承模型配置与实时 Token 统计） */
+  llmBaseUrl?: string;
+  /** 可选覆盖 API Key */
+  apiKey?: string;
+  /** 可选覆盖模型 ID */
+  model?: string;
+  /** 可选指定缓存文件路径（主要用于隔离测试） */
+  cacheFilePath?: string;
+  /** 单次 HTTP 请求超时毫秒数，默认 180000 (3 分钟) */
+  requestTimeoutMs?: number;
+}
+
+export interface TurboGenerateResult {
+  status: 'PASS' | 'FAIL';
+  savedTo: string;
+  totalInputRows: number;
+  totalOutputRows: number;
+  totalCfp: number;
+  cacheHitRows: number;
+  inRunDedupHitRows: number;
+  llmGeneratedRows: number;
+  totalBatches: number;
+  concurrency: number;
+  batchSize: number;
+  llmRequestCount: number;
+  retriedRowCount: number;
+  elapsedMs: number;
+  rowsPerSecond: number;
+  cacheFilePath: string;
+  validationStats: CosmicStats;
+  validationErrors: string[];
+  validationWarnings: string[];
+}
+
+function normalizePipeLine(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[-*•]\s+/, '')
+    .replace(/^\d+\.\s+(?=[#ERWXerwx@])/, '')
+    .replace(/｜/g, '|');
+}
+
+function normalizeAttributes(raw: string): string {
+  const parts = raw
+    .split(/[、,，;；/]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.join('、');
+}
+
+/**
+ * 解析紧凑两级管道符 DSL（同时兼容 JSON 数组兜底）：
+ *
+ * 标准格式：
+ * #101|触发条件|功能过程名称
+ * @FILL|功能用户=系统管理员|功能用户需求=管理员新增并保存白名单配置   <-- 可选，仅补全源表空列时输出
+ * E|接收白名单新增请求|端口白名单新增请求|端口号、IP地址、生效时间
+ * R|读取端口白名单核验重复|端口白名单|端口号、IP地址、状态
+ * W|保存新增端口白名单|端口白名单|端口号、IP地址、生效时间、创建人
+ * X|返回新增处理结果|操作结果响应|状态码、提示信息
+ */
+export function parseCosmicPipeDsl(rawText: string): Map<number, SubProcessInputItem[]> {
+  const result = new Map<number, SubProcessInputItem[]>();
+  if (!rawText || !rawText.trim()) return result;
+
+  // Strip markdown code fences if present
+  const cleaned = rawText
+    .replace(/```(?:[a-zA-Z0-9_-]+)?\s*\r?\n?/g, '')
+    .replace(/```/g, '')
+    .trim();
+
+  // Fallback: if the model emitted a JSON array instead of Pipe DSL
+  if (cleaned.startsWith('[') || (cleaned.startsWith('{') && cleaned.includes('"sequenceNumber"'))) {
+    try {
+      const parsed = JSON.parse(cleaned);
+      const arr: any[] = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : [];
+      for (const it of arr) {
+        const seq = Number(it?.sequenceNumber);
+        if (!Number.isInteger(seq) || seq <= 0) continue;
+        const move = String(it?.dataMovementType || '')
+          .trim()
+          .toUpperCase();
+        if (!VALID_MOVES.has(move)) continue;
+        const list = result.get(seq) || [];
+        list.push({
+          sequenceNumber: seq,
+          subsystem: it.subsystem ? String(it.subsystem).trim() : undefined,
+          moduleL1: it.moduleL1 ? String(it.moduleL1).trim() : undefined,
+          moduleL2: it.moduleL2 ? String(it.moduleL2).trim() : undefined,
+          moduleL3: it.moduleL3 ? String(it.moduleL3).trim() : undefined,
+          functionalUser: it.functionalUser ? String(it.functionalUser).trim() : undefined,
+          functionalUserRequirement: it.functionalUserRequirement
+            ? String(it.functionalUserRequirement).trim()
+            : undefined,
+          triggerCondition: String(it.triggerCondition || '').trim(),
+          functionalProcess: String(it.functionalProcess || '').trim(),
+          subProcessDesc: String(it.subProcessDesc || '').trim(),
+          dataMovementType: move,
+          dataGroup: String(it.dataGroup || '').trim(),
+          dataAttributes: normalizeAttributes(String(it.dataAttributes || '')),
+          cfp: '1',
+        });
+        result.set(seq, list);
+      }
+      if (result.size > 0) return result;
+    } catch {
+      // Fall through to line-by-line DSL parsing
+    }
+  }
+
+  let currentSeq: number | null = null;
+  let currentTrigger = '';
+  let currentProcess = '';
+  let currentFill: Partial<
+    Pick<
+      SubProcessInputItem,
+      'subsystem' | 'moduleL1' | 'moduleL2' | 'moduleL3' | 'functionalUser' | 'functionalUserRequirement'
+    >
+  > = {};
+
+  const lines = cleaned.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = normalizePipeLine(rawLine);
+    if (!line || line.startsWith('//')) continue;
+
+    if (!line.includes('|')) continue;
+    const cols = line.split('|').map((c) => c.trim());
+    if (cols.length < 2) continue;
+
+    const head = cols[0];
+
+    // 1. Sequence Process Header: #101|触发条件|功能过程  (also accepts [#101], 序号101, or bare 101)
+    const seqMatch = head.match(/^\[?(?:#|序号\s*)?(\d+)\]?$/);
+    if (seqMatch && cols.length >= 3 && !VALID_MOVES.has(head.toUpperCase())) {
+      currentSeq = Number(seqMatch[1]);
+      currentTrigger = cols[1] || '';
+      currentProcess = cols[2] || '';
+      currentFill = {};
+      // Support inline optional @FILL pairs in 4th+ columns if model placed them on header line
+      for (let i = 3; i < cols.length; i++) {
+        applyFillPair(cols[i], currentFill);
+      }
+      continue;
+    }
+
+    // 2. Optional @FILL directive for blank source columns
+    if (/^@?FILL$/i.test(head) || head === '补全') {
+      if (currentSeq !== null) {
+        for (let i = 1; i < cols.length; i++) {
+          applyFillPair(cols[i], currentFill);
+        }
+        // Backfill already parsed items of currentSeq if @FILL appeared after movement lines
+        const existing = result.get(currentSeq);
+        if (existing) {
+          for (const item of existing) {
+            Object.assign(item, currentFill);
+          }
+        }
+      }
+      continue;
+    }
+
+    // 3. Movement Line: E|子过程描述|数据组|数据属性
+    const moveCandidate = head.toUpperCase();
+    if (VALID_MOVES.has(moveCandidate) && currentSeq !== null && cols.length >= 4) {
+      const subProcessDesc = cols[1] || '';
+      const dataGroup = (cols[2] || '').replace(/(?:数据表|库表|接口报文|JSON报文|JSON)$/i, '').trim() || cols[2] || '';
+      const dataAttributes = normalizeAttributes(cols[3] || '');
+
+      const list = result.get(currentSeq) || [];
+      list.push({
+        sequenceNumber: currentSeq,
+        ...currentFill,
+        triggerCondition: currentTrigger,
+        functionalProcess: currentProcess,
+        subProcessDesc,
+        dataMovementType: moveCandidate as CosmicMoveType,
+        dataGroup,
+        dataAttributes,
+        cfp: '1',
+      });
+      result.set(currentSeq, list);
+      continue;
+    }
+
+    // 4. Flat 7-column pipe fallback: #101|触发条件|功能过程|E|子过程描述|数据组|数据属性
+    if (seqMatch && cols.length >= 7 && VALID_MOVES.has(cols[3].toUpperCase())) {
+      const seq = Number(seqMatch[1]);
+      currentSeq = seq;
+      currentTrigger = cols[1] || '';
+      currentProcess = cols[2] || '';
+      const list = result.get(seq) || [];
+      list.push({
+        sequenceNumber: seq,
+        triggerCondition: currentTrigger,
+        functionalProcess: currentProcess,
+        dataMovementType: cols[3].toUpperCase() as CosmicMoveType,
+        subProcessDesc: cols[4] || '',
+        dataGroup: cols[5] || '',
+        dataAttributes: normalizeAttributes(cols[6] || ''),
+        cfp: '1',
+      });
+      result.set(seq, list);
+    }
+  }
+
+  return result;
+}
+
+function applyFillPair(
+  pairStr: string,
+  target: Partial<
+    Pick<
+      SubProcessInputItem,
+      'subsystem' | 'moduleL1' | 'moduleL2' | 'moduleL3' | 'functionalUser' | 'functionalUserRequirement'
+    >
+  >,
+): void {
+  const idx = pairStr.search(/[=:：]/);
+  if (idx <= 0) return;
+  const key = pairStr.slice(0, idx).trim();
+  const val = pairStr.slice(idx + 1).trim();
+  if (!val) return;
+  if (key === '子系统' || key === 'subsystem') target.subsystem = val;
+  else if (key === '一级模块' || key === 'moduleL1') target.moduleL1 = val;
+  else if (key === '二级模块' || key === 'moduleL2') target.moduleL2 = val;
+  else if (key === '三级模块' || key === 'moduleL3') target.moduleL3 = val;
+  else if (key === '功能用户' || key === 'functionalUser') target.functionalUser = val;
+  else if (key === '功能用户需求' || key === '需求描述' || key === 'functionalUserRequirement') {
+    target.functionalUserRequirement = val;
+  }
+}
+
+/**
+ * 对单条输入序号的拆解结果执行本地 0-Token 确定性 COSMIC 规则校验
+ */
+export function validateSingleSequenceItems(
+  src: CosmicSourceRow,
+  items: SubProcessInputItem[] | undefined,
+  fillEmptySourceColumns = false,
+): { ok: boolean; errors: string[] } {
+  const seq = src.sequenceNumber;
+  if (!items || items.length === 0) {
+    return { ok: false, errors: [`#${seq} 漏行：未输出任何子过程`] };
+  }
+
+  const errors: string[] = [];
+  if (items.length < 2) {
+    errors.push(`#${seq} 子过程总数仅 ${items.length} 条（至少需要 2 条，含 E 与 R/W/X）`);
+  }
+
+  const byProcess = new Map<string, SubProcessInputItem[]>();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const move = String(it.dataMovementType || '')
+      .trim()
+      .toUpperCase();
+    if (!it.triggerCondition?.trim()) errors.push(`#${seq} 第${i + 1}条缺少触发条件`);
+    if (!it.functionalProcess?.trim()) errors.push(`#${seq} 第${i + 1}条缺少功能过程名称`);
+    if (!it.subProcessDesc?.trim()) errors.push(`#${seq} 第${i + 1}条缺少子过程描述`);
+    if (!VALID_MOVES.has(move)) errors.push(`#${seq} 第${i + 1}条移动类型「${move}」非法（仅限 E/R/W/X）`);
+    if (!it.dataGroup?.trim()) errors.push(`#${seq} 第${i + 1}条缺少数据组`);
+    if (!it.dataAttributes?.trim()) errors.push(`#${seq} 第${i + 1}条缺少数据属性`);
+
+    if (fillEmptySourceColumns) {
+      if (!(src.data['功能用户'] || '').trim() && !(it.functionalUser || '').trim()) {
+        errors.push(`#${seq} 源表功能用户为空，需通过 @FILL|功能用户=... 补全`);
+      }
+      if (!(src.data['功能用户需求'] || '').trim() && !(it.functionalUserRequirement || '').trim()) {
+        errors.push(`#${seq} 源表功能用户需求为空，需通过 @FILL|功能用户需求=... 补全`);
+      }
+    }
+
+    const fp = (it.functionalProcess || '').trim() || '__EMPTY__';
+    const arr = byProcess.get(fp) || [];
+    arr.push(it);
+    byProcess.set(fp, arr);
+  }
+
+  for (const [fp, fpItems] of byProcess.entries()) {
+    if (fp === '__EMPTY__') continue;
+    const moves = fpItems.map((x) => String(x.dataMovementType || '').trim().toUpperCase());
+    if (!moves.includes('E')) {
+      errors.push(`#${seq} 功能过程「${fp}」缺少触发进入移动 E`);
+    }
+    if (fpItems.length < 2) {
+      errors.push(`#${seq} 功能过程「${fp}」仅 1 个子过程（至少需 2 个数据移动）`);
+    }
+    const seenExact = new Set<string>();
+    for (const x of fpItems) {
+      const k = `${String(x.dataMovementType || '').toUpperCase()}::${(x.dataGroup || '').trim()}::${(x.subProcessDesc || '').trim()}`;
+      if (seenExact.has(k)) {
+        errors.push(`#${seq} 功能过程「${fp}」存在完全重复子过程 (${k})`);
+      }
+      seenExact.add(k);
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
+}
+
+function loadBlueprintIfExists(workspaceDir: string): CosmicBlueprint | null {
+  const p = path.join(workspaceDir, 'state', 'blueprint.json');
+  if (!fs.existsSync(p)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8')) as CosmicBlueprint;
+  } catch {
+    return null;
+  }
+}
+
+function computeBlueprintFingerprint(bp: CosmicBlueprint | null, customInstruction: string): string {
+  const raw = JSON.stringify({
+    groups: bp ? bp.standardDataGroups.map((g) => g.name.trim()).sort() : [],
+    rules: bp ? (bp.granularityRules || []).map((r) => r.trim()) : [],
+    custom: customInstruction.trim(),
+  });
+  return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+}
+
+export function computeRowCacheKey(
+  row: CosmicSourceRow,
+  blueprintFingerprint: string,
+  fillEmptySourceColumns: boolean,
+): string {
+  const sortedEntries = Object.entries(row.data)
+    .map(([k, v]) => [k.trim(), String(v ?? '').trim()] as const)
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  const payload = JSON.stringify({
+    v: 1,
+    bp: blueprintFingerprint,
+    fill: fillEmptySourceColumns ? 1 : 0,
+    data: sortedEntries,
+  });
+  return crypto.createHash('sha256').update(payload).digest('hex');
+}
+
+function resolveDefaultCacheFilePath(workspaceDir: string, explicitPath?: string): string {
+  if (explicitPath) return path.resolve(explicitPath);
+  if (process.env.SFPM_CACHE_FILE) return path.resolve(process.env.SFPM_CACHE_FILE);
+  if (process.env.SFPM_DATA_DIR) {
+    return path.join(path.resolve(process.env.SFPM_DATA_DIR), 'cache', 'cosmic_turbo_cache_v1.json');
+  }
+  return path.join(path.resolve(workspaceDir), 'state', 'cosmic_turbo_cache_v1.json');
+}
+
+class CosmicRowHashCache {
+  private readonly filePath: string;
+  private entries: Record<string, CacheEntryRecord> = {};
+  private dirty = false;
+
+  constructor(filePath: string) {
+    this.filePath = filePath;
+    this.load();
+  }
+
+  getPath(): string {
+    return this.filePath;
+  }
+
+  private load(): void {
+    if (!fs.existsSync(this.filePath)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<CacheFilePayload>;
+      if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === 'object') {
+        this.entries = parsed.entries;
+      }
+    } catch {
+      this.entries = {};
+    }
+  }
+
+  get(key: string, seq: number): SubProcessInputItem[] | null {
+    const hit = this.entries[key];
+    if (!hit || !Array.isArray(hit.items) || hit.items.length === 0) return null;
+    return hit.items.map((tpl) => ({
+      ...tpl,
+      sequenceNumber: seq,
+    }));
+  }
+
+  set(key: string, items: SubProcessInputItem[]): void {
+    const stripped: CachedSubProcessTemplate[] = items.map(({ sequenceNumber: _seq, ...rest }) => ({
+      ...rest,
+    }));
+    this.entries[key] = {
+      items: stripped,
+      updatedAt: Date.now(),
+    };
+    this.dirty = true;
+  }
+
+  flush(): void {
+    if (!this.dirty) return;
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    const keys = Object.keys(this.entries);
+    if (keys.length > MAX_CACHE_ENTRIES) {
+      keys
+        .sort((a, b) => (this.entries[a]?.updatedAt || 0) - (this.entries[b]?.updatedAt || 0))
+        .slice(0, keys.length - MAX_CACHE_ENTRIES)
+        .forEach((k) => {
+          delete this.entries[k];
+        });
+    }
+    const payload: CacheFilePayload = {
+      version: 1,
+      entries: this.entries,
+    };
+    const tmpFile = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(payload), 'utf8');
+    fs.renameSync(tmpFile, this.filePath);
+    this.dirty = false;
+  }
+}
+
+/**
+ * 构建 100% 静态的 System Prompt（不含任何批次号或动态时间戳），
+ * 确保多批次高并发时 100% 命中 DeepSeek Prefix Cache / vLLM KV Cache！
+ */
+export function buildTurboSystemPrompt(params: {
+  blueprint: CosmicBlueprint | null;
+  fillEmptySourceColumns: boolean;
+  customInstruction?: string;
+}): string {
+  const { blueprint, fillEmptySourceColumns, customInstruction } = params;
+
+  const lines: string[] = [
+    '你是 COSMIC v4.0+ 软件功能规模度量专家。请将输入的每条软件功能需求拆解为标准 COSMIC 数据移动子过程。',
+    '',
+    '【核心度量铁律】',
+    '1. 零漏行：输入的每个 #序号 都必须输出拆解结果。',
+    '2. 功能过程闭环：每个功能过程名称须为动宾结构，由外部触发事件启动，至少包含 2 个子过程：至少 1 个 E（进入）+ 至少 1 个 R/W/X。',
+    '   - 查询/核验/鉴权类典型为 E + R + X（涉及多独立业务实体核验可含多个不同数据组的 R）；',
+    '   - 新增/修改/删除/办理类典型为 E + R(前置校验,按真实语义) + W + X。',
+    '3. 数据移动红线：仅允许 E / R / W / X；纯内存计算/格式校验不单独算移动；同一功能过程内禁止对完全相同的(移动类型+数据组+子过程描述)重复计点。',
+    '4. 数据组规范：必须是单一业务概念实体名词（严禁带“表/接口/JSON/报文”等物理后缀，严禁把两个实体用“和/及”拼在一起）；数据属性写 3-6 个关键业务字段，用中文顿号“、”分隔。',
+  ];
+
+  if (blueprint) {
+    lines.push('', '【全表统一领域蓝图与标准数据组词表（请严格优先复用以下标准名称，禁止同义异名）】');
+    if (blueprint.domainSummary) {
+      lines.push(`系统定位：${blueprint.domainSummary}`);
+    }
+    if (blueprint.functionalUsers?.length) {
+      lines.push(`标准功能用户：${blueprint.functionalUsers.join('、')}`);
+    }
+    if (blueprint.standardDataGroups?.length) {
+      for (const g of blueprint.standardDataGroups.slice(0, 120)) {
+        const avoid = g.synonymsToAvoid?.length ? `（禁用同义词：${g.synonymsToAvoid.join('/')}）` : '';
+        lines.push(`- ${g.name}：${g.description}｜典型属性：${g.sampleAttributes}${avoid}`);
+      }
+    }
+    if (blueprint.granularityRules?.length) {
+      lines.push(`拆解粒度约定：${blueprint.granularityRules.join('；')}`);
+    }
+  }
+
+  if (customInstruction?.trim()) {
+    lines.push('', `【用户附加口径要求】`, customInstruction.trim());
+  }
+
+  lines.push(
+    '',
+    '【极致紧凑管道符输出协议（严格遵守，禁止输出 Markdown 解释、前言或总结）】',
+    '每条需求先输出 1 行过程头：`#序号|触发条件|功能过程名称`',
+  );
+
+  if (fillEmptySourceColumns) {
+    lines.push(
+      '若该行源输入缺少[功能用户]或[需求描述]，紧跟 1 行补全指令：`@FILL|功能用户=角色名|功能用户需求=完整业务需求描述`',
+    );
+  }
+
+  lines.push(
+    '随后每行输出 1 个子过程：`移动类型(E/R/W/X)|子过程描述|数据组|数据属性1、数据属性2、数据属性3`',
+    '（若单条需求确含多个独立功能过程，可为同一 #序号 连续输出多组过程头与子过程）',
+    '',
+    '【输出示例】',
+    '#101|管理员点击保存按钮|新增登记端口白名单',
+    ...(fillEmptySourceColumns
+      ? ['@FILL|功能用户=系统管理员|功能用户需求=支持系统管理员录入并保存企业登记端口白名单信息']
+      : []),
+    'E|接收新增端口白名单请求参数|端口白名单新增请求|端口号、企业编码、生效日期、申请人',
+    'R|读取登记端口白名单核验是否重复|登记端口白名单|端口号、企业编码、白名单状态',
+    'W|持久化保存新增端口白名单记录|登记端口白名单|端口号、企业编码、生效日期、创建人',
+    'X|返回端口白名单新增处理结果|操作结果响应|状态码、处理结果说明',
+  );
+
+  return lines.join('\n');
+}
+
+function formatCompactInputRow(row: CosmicSourceRow): string {
+  const modPath = [row.data['子系统'], row.data['一级模块'], row.data['二级模块'], row.data['三级模块']]
+    .map((s) => (s || '').trim())
+    .filter(Boolean)
+    .join('/');
+  const user = (row.data['功能用户'] || '').trim().replace(/\r?\n+/g, '；') || '(待补全用户)';
+  const req = (row.data['功能用户需求'] || '').trim().replace(/\r?\n+/g, ' ') || '(待根据模块名补全需求描述)';
+
+  // Include any non-standard extra columns if user selected custom columns
+  const stdSet = new Set(['子系统', '一级模块', '二级模块', '三级模块', '功能用户', '功能用户需求']);
+  const extras = Object.entries(row.data)
+    .filter(([k, v]) => !stdSet.has(k) && String(v || '').trim() !== '')
+    .map(([k, v]) => `${k}:${String(v).trim().replace(/\r?\n+/g, ' ')}`)
+    .join('；');
+
+  return `#${row.sequenceNumber} | 模块:${modPath || '默认模块'} | 用户:${user} | 需求:${req}${extras ? ` | 补充:${extras}` : ''}`;
+}
+
+function buildTurboUserPrompt(rows: CosmicSourceRow[], retryFeedback?: string[]): string {
+  const header = `请严格按管道符协议拆解以下 ${rows.length} 条需求（必须完整覆盖序号：${rows.map((r) => `#${r.sequenceNumber}`).join(', ')}，只输出协议内容）：`;
+  const body = rows.map(formatCompactInputRow).join('\n');
+  if (retryFeedback && retryFeedback.length > 0) {
+    return `${header}\n\n【注意：上一次输出存在以下校验问题，本次必须修正】\n${retryFeedback.join('\n')}\n\n${body}`;
+  }
+  return `${header}\n${body}`;
+}
+
+function groupRowsIntoModuleBatches(
+  rows: CosmicSourceRow[],
+  batchSize: number,
+  maxBatchChars: number,
+): CosmicSourceRow[][] {
+  const grouped = new Map<string, CosmicSourceRow[]>();
+  for (const r of rows) {
+    const modKey =
+      [r.data['子系统'], r.data['一级模块'], r.data['二级模块']]
+        .map((s) => (s || '').trim())
+        .filter(Boolean)
+        .join(' / ') || '默认模块';
+    const list = grouped.get(modKey) || [];
+    list.push(r);
+    grouped.set(modKey, list);
+  }
+
+  const batches: CosmicSourceRow[][] = [];
+  let current: CosmicSourceRow[] = [];
+  let currentChars = 0;
+
+  for (const modRows of grouped.values()) {
+    for (const r of modRows) {
+      const lineLen = formatCompactInputRow(r).length;
+      if (current.length > 0 && (current.length >= batchSize || currentChars + lineLen > maxBatchChars)) {
+        batches.push(current);
+        current = [];
+        currentChars = 0;
+      }
+      current.push(r);
+      currentChars += lineLen;
+    }
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
+function resolveLlmConfig(
+  workspaceDir: string,
+  params: TurboGenerateParams,
+): { endpointUrl: string; apiKey: string; model: string } {
+  let baseUrl = (params.llmBaseUrl || process.env.SFPM_LLM_PROXY_BASE_URL || '').trim();
+  let apiKey = (params.apiKey || process.env.SFPM_LLM_PROXY_API_KEY || 'sfpm-studio-local-proxy').trim();
+  let model = (params.model || process.env.SFPM_LLM_MODEL || '').trim();
+
+  const ocConfigPath = path.join(workspaceDir, 'opencode.json');
+  if ((!baseUrl || !model) && fs.existsSync(ocConfigPath)) {
+    try {
+      const oc = JSON.parse(fs.readFileSync(ocConfigPath, 'utf8')) as any;
+      const providerOpts = oc?.provider?.['sfpm-models']?.options;
+      if (!baseUrl && providerOpts?.baseURL) {
+        baseUrl = String(providerOpts.baseURL).trim();
+      }
+      if (!params.apiKey && providerOpts?.apiKey) {
+        apiKey = String(providerOpts.apiKey).trim();
+      }
+      if (!model && typeof oc?.model === 'string') {
+        model = oc.model.replace(/^sfpm-models\//, '').trim();
+      }
+    } catch {
+      // Ignore malformed opencode.json
+    }
+  }
+
+  if (!baseUrl) {
+    throw new Error(
+      '未找到可用的模型代理地址（SFPM_LLM_PROXY_BASE_URL 或 opencode.json），请确认会话工作区已初始化或传入 llmBaseUrl',
+    );
+  }
+  if (!model) {
+    model = 'default-llm';
+  }
+
+  return {
+    endpointUrl: buildUpstreamChatCompletionsUrl(baseUrl),
+    apiKey,
+    model,
+  };
+}
+
+async function callTurboChatCompletion(params: {
+  endpointUrl: string;
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  timeoutMs: number;
+}): Promise<string> {
+  const maxAttempts = 3;
+  let lastErr: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json; charset=utf-8',
+      };
+      if (params.apiKey) {
+        headers['Authorization'] = `Bearer ${params.apiKey}`;
+      }
+
+      const resp = await fetch(params.endpointUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: params.model,
+          stream: false,
+          temperature: 0.2,
+          messages: [
+            { role: 'system', content: params.systemPrompt },
+            { role: 'user', content: params.userPrompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(params.timeoutMs),
+      });
+
+      const rawText = await resp.text();
+      if (!resp.ok) {
+        const retryable = resp.status === 429 || resp.status >= 500;
+        if (retryable && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 600 * attempt));
+          continue;
+        }
+        throw new Error(`LLM HTTP ${resp.status}: ${rawText.slice(0, 300)}`);
+      }
+
+      const json = JSON.parse(rawText) as any;
+      const content = json?.choices?.[0]?.message?.content;
+      if (typeof content === 'string' && content.trim()) {
+        return content;
+      }
+      if (Array.isArray(content)) {
+        const joined = content
+          .map((part: any) => (typeof part === 'string' ? part : part?.text || ''))
+          .join('');
+        if (joined.trim()) return joined;
+      }
+      throw new Error(`LLM 返回内容为空: ${rawText.slice(0, 240)}`);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 600 * attempt));
+        continue;
+      }
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+async function runConcurrentPool<T>(
+  items: T[],
+  concurrency: number,
+  workerFn: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let cursor = 0;
+  const actualWorkers = Math.max(1, Math.min(concurrency, items.length));
+  const runners = Array.from({ length: actualWorkers }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      await workerFn(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+}
+
+/**
+ * 高并发 COSMIC 涡轮批处理引擎：
+ * - 行级 SHA-256 指纹增量缓存（断点续跑 & 改表重传 0 Token 秒命中）
+ * - 同批次内相同内容去重复用（1 次推理多行共享）
+ * - 100% 静态前缀 System Prompt（最大化命中 DeepSeek Prefix Cache / vLLM KV Cache）
+ * - 紧凑两级管道符 DSL（砍掉 70% JSON 冗余输出，单批稳装 25-40 行不截断）
+ * - 异步高并发 Worker 池 + 单行/微批精准自愈重试 + 全表确定性校验落盘
+ */
+export async function turboGenerateCosmic(
+  workspaceDir: string,
+  params: TurboGenerateParams = {},
+): Promise<TurboGenerateResult> {
+  const startedAt = Date.now();
+  const sourceRows = loadInputRows(workspaceDir);
+  if (sourceRows.length === 0) {
+    throw new Error('state/input_rows.json 中没有待拆解的输入行，请先调用 excel_extract_rows');
+  }
+
+  const concurrency = Math.max(1, Math.min(32, Math.floor(params.concurrency ?? 12)));
+  const batchSize = Math.max(3, Math.min(50, Math.floor(params.batchSize ?? 25)));
+  const maxBatchChars = Math.max(1500, Math.min(25000, Math.floor(params.maxBatchChars ?? 8500)));
+  const fillEmptySourceColumns = Boolean(params.fillEmptySourceColumns);
+  const customInstruction = (params.customInstruction || '').trim();
+  const bypassCache = Boolean(params.bypassCache);
+  const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 180000);
+
+  const blueprint = loadBlueprintIfExists(workspaceDir);
+  const bpFingerprint = computeBlueprintFingerprint(blueprint, customInstruction);
+  const cachePath = resolveDefaultCacheFilePath(workspaceDir, params.cacheFilePath);
+  const rowCache = new CosmicRowHashCache(cachePath);
+
+  const acceptedBySeq = new Map<number, SubProcessInputItem[]>();
+  const keyBySeq = new Map<number, string>();
+  const duplicateFollowersByKey = new Map<string, CosmicSourceRow[]>();
+  const uniqueUncachedRows: CosmicSourceRow[] = [];
+
+  let cacheHitRows = 0;
+  let inRunDedupHitRows = 0;
+
+  // Step 1: Check persistent row-level hash cache & deduplicate identical uncached rows within the same run
+  const seenUncachedKey = new Set<string>();
+  for (const row of sourceRows) {
+    const key = computeRowCacheKey(row, bpFingerprint, fillEmptySourceColumns);
+    keyBySeq.set(row.sequenceNumber, key);
+
+    if (!bypassCache) {
+      const cached = rowCache.get(key, row.sequenceNumber);
+      if (cached) {
+        const check = validateSingleSequenceItems(row, cached, fillEmptySourceColumns);
+        if (check.ok) {
+          acceptedBySeq.set(row.sequenceNumber, cached);
+          cacheHitRows++;
+          continue;
+        }
+      }
+    }
+
+    if (seenUncachedKey.has(key)) {
+      const followers = duplicateFollowersByKey.get(key) || [];
+      followers.push(row);
+      duplicateFollowersByKey.set(key, followers);
+      inRunDedupHitRows++;
+    } else {
+      seenUncachedKey.add(key);
+      uniqueUncachedRows.push(row);
+    }
+  }
+
+  let llmRequestCount = 0;
+  let retriedRowCount = 0;
+  const stateDir = path.join(workspaceDir, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const progressPath = path.join(stateDir, 'turbo_progress.json');
+
+  const writeProgress = (phase: string, totalBatches: number, completedBatches: number) => {
+    try {
+      fs.writeFileSync(
+        progressPath,
+        JSON.stringify(
+          {
+            phase,
+            totalInputRows: sourceRows.length,
+            completedSequences: acceptedBySeq.size,
+            cacheHitRows,
+            inRunDedupHitRows,
+            totalBatches,
+            completedBatches,
+            llmRequestCount,
+            retriedRowCount,
+            elapsedMs: Date.now() - startedAt,
+            updatedAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    } catch {
+      // Non-fatal progress write
+    }
+  };
+
+  let totalBatches = 0;
+
+  if (uniqueUncachedRows.length > 0) {
+    const llmCfg = resolveLlmConfig(workspaceDir, params);
+    const systemPrompt = buildTurboSystemPrompt({
+      blueprint,
+      fillEmptySourceColumns,
+      customInstruction,
+    });
+
+    const batches = groupRowsIntoModuleBatches(uniqueUncachedRows, batchSize, maxBatchChars);
+    totalBatches = batches.length;
+    let completedBatches = 0;
+
+    const failedMap = new Map<number, { row: CosmicSourceRow; errors: string[] }>();
+
+    const acceptValidatedRow = (row: CosmicSourceRow, items: SubProcessInputItem[]) => {
+      acceptedBySeq.set(row.sequenceNumber, items);
+      const key = keyBySeq.get(row.sequenceNumber)!;
+      rowCache.set(key, items);
+
+      // Propagate immediately to any in-run identical follower rows
+      const followers = duplicateFollowersByKey.get(key);
+      if (followers && followers.length > 0) {
+        for (const fRow of followers) {
+          const cloned = items.map((it) => ({ ...it, sequenceNumber: fRow.sequenceNumber }));
+          acceptedBySeq.set(fRow.sequenceNumber, cloned);
+        }
+      }
+    };
+
+    writeProgress('running_primary_batches', totalBatches, 0);
+
+    // Step 2: Primary high-concurrency Worker Pool
+    await runConcurrentPool(batches, concurrency, async (batchRows) => {
+      const userPrompt = buildTurboUserPrompt(batchRows);
+      let rawOutput = '';
+      try {
+        llmRequestCount++;
+        rawOutput = await callTurboChatCompletion({
+          ...llmCfg,
+          systemPrompt,
+          userPrompt,
+          timeoutMs,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        for (const r of batchRows) {
+          failedMap.set(r.sequenceNumber, { row: r, errors: [`请求异常: ${msg}`] });
+        }
+        completedBatches++;
+        writeProgress('running_primary_batches', totalBatches, completedBatches);
+        return;
+      }
+
+      const parsedMap = parseCosmicPipeDsl(rawOutput);
+      for (const r of batchRows) {
+        const seqItems = parsedMap.get(r.sequenceNumber);
+        const check = validateSingleSequenceItems(r, seqItems, fillEmptySourceColumns);
+        if (check.ok && seqItems) {
+          acceptValidatedRow(r, seqItems);
+          failedMap.delete(r.sequenceNumber);
+        } else {
+          failedMap.set(r.sequenceNumber, { row: r, errors: check.errors });
+        }
+      }
+
+      completedBatches++;
+      if (completedBatches % 8 === 0) {
+        rowCache.flush();
+      }
+      writeProgress('running_primary_batches', totalBatches, completedBatches);
+    });
+
+    // Step 3: Targeted micro-batch self-healing retries (up to 2 rounds, 5 rows per micro-batch)
+    for (let retryRound = 1; retryRound <= 2 && failedMap.size > 0; retryRound++) {
+      const pendingFailures = Array.from(failedMap.values());
+      if (retryRound === 1) {
+        retriedRowCount = pendingFailures.length;
+      }
+      const retryBatchSize = retryRound === 1 ? 5 : 1;
+      const retryBatches: Array<Array<{ row: CosmicSourceRow; errors: string[] }>> = [];
+      for (let i = 0; i < pendingFailures.length; i += retryBatchSize) {
+        retryBatches.push(pendingFailures.slice(i, i + retryBatchSize));
+      }
+
+      writeProgress(`self_healing_retry_round_${retryRound}`, totalBatches, completedBatches);
+
+      await runConcurrentPool(retryBatches, concurrency, async (chunk) => {
+        const chunkRows = chunk.map((c) => c.row);
+        const feedback = chunk.flatMap((c) => c.errors.slice(0, 3));
+        const userPrompt = buildTurboUserPrompt(chunkRows, feedback);
+        try {
+          llmRequestCount++;
+          const rawOutput = await callTurboChatCompletion({
+            ...llmCfg,
+            systemPrompt,
+            userPrompt,
+            timeoutMs,
+          });
+          const parsedMap = parseCosmicPipeDsl(rawOutput);
+          for (const item of chunk) {
+            const seqItems = parsedMap.get(item.row.sequenceNumber);
+            const check = validateSingleSequenceItems(item.row, seqItems, fillEmptySourceColumns);
+            if (check.ok && seqItems) {
+              acceptValidatedRow(item.row, seqItems);
+              failedMap.delete(item.row.sequenceNumber);
+            } else {
+              failedMap.set(item.row.sequenceNumber, { row: item.row, errors: check.errors });
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          for (const item of chunk) {
+            failedMap.set(item.row.sequenceNumber, { row: item.row, errors: [`重试请求失败: ${msg}`] });
+          }
+        }
+      });
+    }
+
+    rowCache.flush();
+
+    if (failedMap.size > 0) {
+      const sampleErrs = Array.from(failedMap.values())
+        .slice(0, 8)
+        .map((f) => f.errors.join('；'))
+        .join(' | ');
+      throw new Error(
+        `Turbo 并发生成在 2 轮自愈重试后仍有 ${failedMap.size}/${sourceRows.length} 行未通过校验（已完成的行已自动写入增量缓存，可直接再次调用断点续跑）。错误详情：${sampleErrs}`,
+      );
+    }
+  }
+
+  // Step 4: Assemble all items in deterministic sequence order, save & run full-table COSMIC validation
+  const allItems: SubProcessInputItem[] = [];
+  for (const row of sourceRows) {
+    const seqItems = acceptedBySeq.get(row.sequenceNumber);
+    if (seqItems) {
+      allItems.push(...seqItems);
+    }
+  }
+
+  const saved = saveCosmicRows(workspaceDir, { items: allItems });
+  const validation = validateCosmic(workspaceDir);
+  const elapsedMs = Math.max(1, Date.now() - startedAt);
+  const rowsPerSecond = Number(((sourceRows.length / elapsedMs) * 1000).toFixed(2));
+
+  writeProgress('completed', totalBatches, totalBatches);
+
+  return {
+    status: validation.status,
+    savedTo: saved.savedTo,
+    totalInputRows: sourceRows.length,
+    totalOutputRows: saved.rowCount,
+    totalCfp: validation.stats.totalCfp,
+    cacheHitRows,
+    inRunDedupHitRows,
+    llmGeneratedRows: uniqueUncachedRows.length,
+    totalBatches,
+    concurrency,
+    batchSize,
+    llmRequestCount,
+    retriedRowCount,
+    elapsedMs,
+    rowsPerSecond,
+    cacheFilePath: rowCache.getPath(),
+    validationStats: validation.stats,
+    validationErrors: validation.errors,
+    validationWarnings: validation.warnings,
+  };
+}

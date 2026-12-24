@@ -38,9 +38,10 @@ G:\sfpm-opencode-studio\
 │   └── src\
 │       ├── types.ts                     # 统一类型定义（模型/Token/多产物/交互卡片）
 │       ├── cosmic-engine.ts             # COSMIC 确定性引擎（检表/抽行/锁列/分批/校验/去重/修补/导出）
+│       ├── cosmic-turbo.ts              # 千行大表高并发涡轮引擎（12-32路并发Worker池/紧凑管道符DSL/静态前缀缓存对齐/行级SHA-256增量缓存/单行自愈重试）
 │       ├── diagram-engine.ts            # HTML 1280x720 校验、PlantUML/架构 JSON 离线 SVG 渲染、Edge/Chrome 高 DPI 截图
 │       ├── reqdoc-picture-engine.ts     # 需求文档(.docx)解析/校验/插图导出、交互选项卡片、上下游血缘过期提醒
-│       ├── mcp-cosmic-server.ts         # Stdio MCP Server（sfpm-suite，暴露 24 个确定性工具）
+│       ├── mcp-cosmic-server.ts         # Stdio MCP Server（sfpm-suite，暴露 25 个确定性工具，含 cosmic_turbo_generate）
 │       ├── store.ts                     # 无库 JSON 持久化 & 每会话独立工作区同步
 │       ├── opencode-bridge.ts           # OpenCode 1.19.6 HTTP/SSE 桥接、多模型本地代理、Token 统计与模型连通性/工具调用探活
 │       ├── server.ts & main.ts          # :3300 HTTP/SSE 服务 & 静态前端托管

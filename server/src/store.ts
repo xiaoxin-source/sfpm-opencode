@@ -369,9 +369,11 @@ export class StudioStore {
           command: [process.execPath, mcpEntryJs],
           environment: {
             SFPM_WORKSPACE_DIR: wsDir,
+            SFPM_LLM_PROXY_BASE_URL: `${serverBaseUrl.replace(/\/+$/, '')}/llm-proxy/conv/${encodeURIComponent(convId)}/v1`,
+            SFPM_DATA_DIR: this.dataDir,
           },
           enabled: true,
-          timeout: 120000,
+          timeout: 1800000,
         },
       },
       agent: {

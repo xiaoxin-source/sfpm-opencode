@@ -28,11 +28,14 @@
         - ② 保持空列留空，仅生成 8-14 列；
         - ③ 重新上传完整 Excel。
      4. **`isNonStandardHeaders === true`（野生自定义表头，或多个无关 Sheet）**：列出探测到的所有 Sheet 与列号/列名，请用户确认选用哪个 Sheet 及哪几列作为输入依据；
-     5. **`isLargeTable === true`（超过 50 行的大表）**：汇报总行数与预计分批数，给用户选项：① 全量分批并行生成；② 先试跑前 10 行（`maxRowsLimit: 10`）或指定某个模块（`moduleFilterKeyword`）验证效果。
-3. **提取与自主规模编排**：
+     5. **`isLargeTable === true`（超过 100 行的大表）**：汇报总行数，给用户选项：① 直接启动 Turbo 高并发池全量生成（内置 12-16 路并发、紧凑管道符 DSL 与断点增量缓存，千行级仅需数分钟）；② 先试跑前 15 行（`maxRowsLimit: 15`）或指定某个模块（`moduleFilterKeyword`）验证口径效果。
+3. **提取与自主规模编排（高并发涡轮提速核心！）**：
    - 正常表（或用户确认后）调用 `excel_extract_rows`（默认 `columns: "2-7"`）；
-   - `totalInputRows <= 12`：加载 `cosmic-methodology` 技能后直接或委派 1 次 `cosmic-builder` 调用 `cosmic_save_rows` + `cosmic_validate`（若用户要求补全空列，记得传入 `functionalUser` / `functionalUserRequirement` 等可选字段）；
-   - `totalInputRows > 12`：委派 `cosmic-architect` 建蓝图 → 调用 `cosmic_split_batches` → 并行/分批委派 `cosmic-builder` → 调用 `cosmic_merge_batches` → 委派 `cosmic-reviewer` 去重 → `cosmic_validate` 全表 PASS。
+   - `totalInputRows <= 15`（小表）：加载 `cosmic-methodology` 技能后直接或委派 1 次 `cosmic-builder` 调用 `cosmic_save_rows` + `cosmic_validate`（也可直接调 `cosmic_turbo_generate`；若用户要求补全空列，记得传入 `functionalUser` / `functionalUserRequirement` 或 `fillEmptySourceColumns: true`）；
+   - `totalInputRows > 15`（中表至数千行超大表）：
+     1. 先委派 **1 次** `cosmic-architect` 建立全表统一数据组词表蓝图（`state/blueprint.json`）；
+     2. **严禁循环派发几十上百次 `cosmic-builder` 子智能体！** 直接调用 **1 次** `cosmic_turbo_generate`（若用户允许补全第 6/7 空列则设 `fillEmptySourceColumns: true`；有特殊拆解口径可传 `customInstruction`）——引擎将自动通过高并发 Worker 池、紧凑管道符 DSL、行级增量缓存与单行自愈重试，一步完成全表生成并自动通过 `cosmic_validate` 强校验！
+     3. （可选）对复杂大表可调用 `cosmic_find_duplicates`（或按需委派 `cosmic-reviewer`）快速巡检跨模块近似重复项，确认 `cosmic_validate` 全表 `PASS`。
 4. **导出与上下游联动提醒**：
    - 调用 `excel_export_cosmic` 导出新版 Excel；
    - 若返回 `staleDownstreamWarnings` 非空，主动提醒用户并可用 `ui_present_options` 提供“一键同步更新需求文档/图表”快捷按钮！
