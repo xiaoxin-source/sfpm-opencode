@@ -28,6 +28,7 @@ import {
   parseCosmicPipeDsl,
   validateSingleSequenceItems,
 } from '../src/cosmic-batch.js';
+import { batchGenerateDiagrams } from '../src/diagram-batch.js';
 import { validateDiagramCode } from '../src/diagram-engine.js';
 import {
   createSampleRequirementTemplateDocx,
@@ -1290,6 +1291,66 @@ test('5. COSMIC Concurrent Batch Engine: Pipe DSL parser, Prefix-Cache prompt in
 
     const exported = await exportCosmicExcel(workspaceDir, { note: '并发批量 61行增量导出' });
     assert.equal(exported.stats?.totalCfp, 244);
+
+    // 5c. Also verify unlimited diagram planning (maxDiagrams: 0 -> >25 diagrams supported!) & concurrent batch diagram engine
+    const picPlan = picPlanTasks(workspaceDir, {
+      excelPath: 'latest_cosmic',
+      includeArchitecture: true,
+      architectureSyntax: 'architecture-json',
+      includeUseCase: true,
+      includeSequence: true,
+      groupByHeader: '三级模块',
+      maxDiagrams: 0,
+    });
+    assert.ok(picPlan.totalTasks > 25, `全量不限张数时应能规划超过 25 张图（实际规划 ${picPlan.totalTasks} 张）`);
+
+    // Create a mock diagram LLM server returning valid arch JSON / PlantUML usecase / PlantUML sequence
+    const mockDiagramLlm = http.createServer(async (req, res) => {
+      const bufs: Buffer[] = [];
+      for await (const ch of req) bufs.push(ch as Buffer);
+      const body = JSON.parse(Buffer.concat(bufs).toString('utf8')) as {
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const sys = body.messages?.[0]?.content || '';
+      let content = '';
+      if (sys.includes('4 层功能架构 JSON')) {
+        content = JSON.stringify({
+          groups: [
+            {
+              title: '行业网关总体架构',
+              sections: [{ title: '短信能力', nodes: [{ title: '白名单管理', items: ['查询白名单', '鉴权'] }] }],
+            },
+          ],
+        });
+      } else if (sys.includes('时序图')) {
+        content = `@startuml\ntitle 测试时序图\nactor "系统管理员" as U1\nparticipant "白名单服务" as S1\ndatabase "白名单库" as DB1\nU1 -> S1 : 发起查询\nS1 -> DB1 : 读取白名单\nDB1 --> S1 : 返回数据\nS1 --> U1 : 返回结果\n@enduml`;
+      } else {
+        content = `@startuml\nleft to right direction\ntitle 测试用例图\nactor "系统管理员" as A1\nusecase "查询端口白名单" as UC1\nusecase "核验白名单状态" as UC2\nusecase "导出白名单列表" as UC3\nA1 --> UC1\nA1 --> UC2\nA1 --> UC3\n@enduml`;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          id: 'mock-pic',
+          choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => mockDiagramLlm.listen(0, '127.0.0.1', resolve));
+    const picLlmPort = (mockDiagramLlm.address() as any).port;
+    try {
+      const subsetIds = picPlan.tasks.slice(0, 7).map((t) => t.diagramId);
+      const picBatchRes = await batchGenerateDiagrams(workspaceDir, {
+        concurrency: 6,
+        diagramIds: subsetIds,
+        llmBaseUrl: `http://127.0.0.1:${picLlmPort}/v1`,
+        model: 'mock-pic-model',
+      });
+      assert.equal(picBatchRes.status, 'PASS');
+      assert.equal(picBatchRes.succeededCount, 7, '并发批量制图引擎应全部通过校验并保存 7 张图');
+      assert.equal(picBatchRes.failedCount, 0);
+    } finally {
+      mockDiagramLlm.close();
+    }
   } finally {
     studio.httpServer.close();
     mockUpstream.close();

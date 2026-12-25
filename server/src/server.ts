@@ -777,6 +777,10 @@ export function createStudioServer(params: {
             try {
               const prog = JSON.parse(fs.readFileSync(batchProgressPath, 'utf8')) as {
                 runId?: string;
+                taskKind?: string;
+                taskTitle?: string;
+                unitLabel?: string;
+                toolName?: string;
                 startedAtMs?: number;
                 phase?: string;
                 note?: string;
@@ -816,27 +820,32 @@ export function createStudioServer(params: {
                   : 0;
               const inFlight = prog.inFlightBatches ?? 0;
               const streamingChars = prog.streamingChars ?? 0;
+              const unit = prog.unitLabel || '行';
+              const baseTitle = prog.taskTitle || 'COSMIC 并发批量生成';
+              const toolName = prog.toolName || 'cosmic_batch_generate';
 
               const phaseLabel = isDone
-                ? `✅ COSMIC 并发批量生成完成：${doneRows}/${totalRows} 行全部完成（耗时 ${sec}s）`
+                ? `✅ ${baseTitle}完成：${doneRows}/${totalRows} ${unit}全部完成（耗时 ${sec}s）`
                 : prog.phase?.startsWith('retry_round_')
-                  ? `🔧 COSMIC 失败行重跑中：已完成 ${doneRows}/${totalRows} 行（${prog.note || '微批重跑'}，已耗时 ${sec}s）`
-                  : `⚡ COSMIC 并发批量生成中：已完成 ${doneRows}/${totalRows} 行${streamingRows > doneRows ? `（流式接收 ${streamingRows}/${totalRows} 行）` : ''} · 第 ${prog.completedBatches ?? 0}/${prog.totalBatches ?? 0} 批 · 已耗时 ${sec}s`;
+                  ? `🔧 ${baseTitle}失败重试中：已完成 ${doneRows}/${totalRows} ${unit}（${prog.note || '重试中'}，已耗时 ${sec}s）`
+                  : `⚡ ${baseTitle}中：已完成 ${doneRows}/${totalRows} ${unit}${streamingRows > doneRows ? `（流式接收 ${streamingRows}/${totalRows} ${unit}）` : ''} · 已耗时 ${sec}s`;
               const detailParts = [
                 ...(inFlight > 0 && !isDone ? [`并发进行中 ${inFlight} 路`] : []),
                 ...(streamingChars > 0 ? [`已输出 ${streamingChars.toLocaleString()} 字`] : []),
-                `缓存命中 ${prog.cacheHitRows ?? 0} 行`,
+                ...(prog.cacheHitRows ? [`缓存命中 ${prog.cacheHitRows} ${unit}`] : []),
                 `模型请求 ${prog.llmRequestCount ?? 0} 次`,
                 ...(prog.note ? [prog.note] : []),
               ];
               const trace: TraceEventItem = {
                 id: `batch_live_${prog.runId || 'current'}`,
                 kind: 'tool',
-                toolName: 'cosmic_batch_generate',
+                toolName,
                 title: phaseLabel,
                 outputPreview: detailParts.join(' · '),
                 status: isDone ? 'completed' : 'running',
                 progress: {
+                  taskTitle: baseTitle,
+                  unitLabel: unit,
                   phase: prog.phase || 'running_primary_batches',
                   totalRows,
                   completedRows: doneRows,

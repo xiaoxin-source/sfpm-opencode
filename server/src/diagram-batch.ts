@@ -1,0 +1,502 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { buildUpstreamChatCompletionsUrl } from './opencode-bridge.js';
+import { picSaveDiagram } from './reqdoc-picture-engine.js';
+import type { DiagramKind, DiagramSyntax } from './types.js';
+
+export interface BatchGenerateDiagramsParams {
+  /** 并发推理路数，默认 6（范围 1-32） */
+  concurrency?: number;
+  /** 可选仅生成指定 diagramIds（不传则生成 state/pic_plan.json 中全部已规划任务） */
+  diagramIds?: string[];
+  /** 可选覆盖 LLM Base URL */
+  llmBaseUrl?: string;
+  /** 可选覆盖 API Key */
+  apiKey?: string;
+  /** 可选覆盖模型 ID */
+  model?: string;
+  /** 单次 HTTP 请求硬超时毫秒数，默认 120000 */
+  requestTimeoutMs?: number;
+  /** 流式静默超时毫秒数，默认 45000 */
+  idleTimeoutMs?: number;
+}
+
+export interface BatchGenerateDiagramsResult {
+  status: 'PASS' | 'PARTIAL';
+  totalPlanned: number;
+  succeededCount: number;
+  failedCount: number;
+  failedDiagramIds: string[];
+  failedDetails: string[];
+  concurrency: number;
+  llmRequestCount: number;
+  retriedCount: number;
+  elapsedMs: number;
+  savedDiagramIds: string[];
+}
+
+interface PlannedPicTaskEntry {
+  diagramId: string;
+  kind: DiagramKind;
+  diagramSyntax: DiagramSyntax;
+  title: string;
+  titlePath: string[];
+  specFile: string;
+}
+
+function resolveLlmConfig(
+  workspaceDir: string,
+  params: BatchGenerateDiagramsParams,
+): { endpointUrl: string; apiKey: string; model: string } {
+  let baseUrl = (params.llmBaseUrl || process.env.SFPM_LLM_PROXY_BASE_URL || '').trim();
+  let apiKey = (params.apiKey || process.env.SFPM_LLM_PROXY_API_KEY || 'sfpm-studio-local-proxy').trim();
+  let model = (params.model || process.env.SFPM_LLM_MODEL || '').trim();
+
+  const ocConfigPath = path.join(workspaceDir, 'opencode.json');
+  if ((!baseUrl || !model) && fs.existsSync(ocConfigPath)) {
+    try {
+      const oc = JSON.parse(fs.readFileSync(ocConfigPath, 'utf8')) as any;
+      const providerOpts = oc?.provider?.['sfpm-models']?.options;
+      if (!baseUrl && providerOpts?.baseURL) {
+        baseUrl = String(providerOpts.baseURL).trim();
+      }
+      if (!params.apiKey && providerOpts?.apiKey) {
+        apiKey = String(providerOpts.apiKey).trim();
+      }
+      if (!model && typeof oc?.model === 'string') {
+        model = oc.model.replace(/^sfpm-models\//, '').trim();
+      }
+    } catch {
+      // Ignore malformed opencode.json
+    }
+  }
+
+  if (!baseUrl) {
+    throw new Error(
+      '未找到可用的模型代理地址（SFPM_LLM_PROXY_BASE_URL 或 opencode.json），请确认会话工作区已初始化或传入 llmBaseUrl',
+    );
+  }
+  if (!model) {
+    model = 'default-llm';
+  }
+
+  return {
+    endpointUrl: buildUpstreamChatCompletionsUrl(baseUrl),
+    apiKey,
+    model,
+  };
+}
+
+function buildStaticDiagramSystemPrompt(syntax: DiagramSyntax): string {
+  if (syntax === 'html') {
+    return [
+      '你是资深的系统架构图视觉设计师。请根据输入的系统与模块层级数据，直接输出一份纯离线静态 HTML（含内联 <style>）。',
+      '',
+      '【严格规范（必须 100% 遵守）】',
+      '1. 画布尺寸：最外层容器固定 `width: 1280px; height: 720px; box-sizing: border-box; overflow: hidden; padding: 20px 24px;`。',
+      '2. 视觉布局：顶部为深蓝渐变主标题横幅（高约 56px）；主体采用 CSS Grid 多列分层卡片，二级模块为浅色圆角分组框，三级功能点采用紧凑横向多列芯片标签（`display: flex; flex-wrap: wrap; gap: 6px;`）。',
+      '3. 防溢出红线：总 `<li>` 标签数严格 <= 32 个，细碎功能点请使用 `<span>` 紧凑芯片横向排列，确保 720px 高度绝不溢出。',
+      '4. 安全红线：严禁出现 `<script>`、`<link>`、`<iframe>`、`<img>`、`<svg>`、`on*=` 事件、`http://`、`https://`、`@import`、`url(`、`data:`。',
+      '5. 输出格式：只输出纯 HTML 源码，不要输出任何 Markdown 代码围栏或额外解释文字。',
+    ].join('\n');
+  }
+
+  if (syntax === 'architecture-json') {
+    return [
+      '你是资深的系统功能架构设计师。请根据输入的系统与模块层级数据，输出严格的 4 层功能架构 JSON。',
+      '',
+      '【严格规范（必须 100% 遵守）】',
+      '1. 输出结构必须严格为：',
+      '   {"groups":[{"title":"系统总名称","sections":[{"title":"一级业务域","nodes":[{"title":"二级模块","items":["核心功能1","核心功能2"]}]}]}]}',
+      '2. `groups` 数组长度必须严格为 1；每个 `node` 内只允许 `title` 和 `items`（字符串数组），禁止在 `nodes` 内再嵌套 `nodes`。',
+      '3. 输出格式：只输出合法 JSON 字符串，不要包裹 Markdown 代码围栏，不要输出任何解释文字。',
+    ].join('\n');
+  }
+
+  if (syntax === 'plantuml-sequence') {
+    return [
+      '你是资深的 UML 业务时序图设计师。请根据输入的业务模块、参与者与核心功能过程，输出标准 PlantUML 时序图源码。',
+      '',
+      '【严格规范（必须 100% 遵守）】',
+      '1. 必须以 `@startuml` 开头、以 `@enduml` 结尾，包含 `title <图表标题>`。',
+      '2. 参与者关键字硬性规定：仅允许使用 `actor`、`participant`、`database` 三种关键字！严禁使用 `boundary`、`control`、`entity`、`collections`、`queue`。',
+      '3. 参与者声明示例：`actor "业务用户" as U1`、`participant "核心服务" as S1`、`database "业务数据存储" as DB1`。',
+      '4. 按真实业务交互顺序使用 `->`（请求）和 `-->`（响应）绘制清晰时序；如有 `alt / else / opt / loop` 必须与 `end` 严格配对。',
+      '5. 输出格式：只输出纯 PlantUML 代码，不要包裹 Markdown 代码围栏，不要输出解释文字。',
+    ].join('\n');
+  }
+
+  // Default: plantuml (Use Case)
+  return [
+    '你是资深的 UML 业务用例图设计师。请根据输入的业务模块、角色与核心功能过程，输出标准 PlantUML 用例图源码。',
+    '',
+    '【严格规范（必须 100% 遵守）】',
+    '1. 必须以 `@startuml` 开头、以 `@enduml` 结尾，包含 `left to right direction` 与 `title <图表标题>`。',
+    '2. 角色声明：`actor "角色名" as A1`（1-5 个）。',
+    '3. 用例声明：`usecase "核心业务用例名" as UC1`（3-10 个核心业务用例，硬上限 12 个；严禁把接收报文、格式校验、返回响应等子步骤拆成独立用例）。',
+    '4. 连线完整性：使用 `A1 --> UC1` 连线，每一个声明的 `UC` 都必须有至少一条连线，严禁孤立无连线用例。',
+    '5. 输出格式：只输出纯 PlantUML 代码，不要包裹 Markdown 代码围栏，不要输出解释文字。',
+  ].join('\n');
+}
+
+function buildDiagramUserPrompt(specObj: Record<string, unknown>, retryErrors?: string[]): string {
+  const compactSpec = JSON.stringify(specObj, null, 2);
+  if (retryErrors && retryErrors.length > 0) {
+    return [
+      '请根据以下图表任务规格重新生成图表源码。',
+      '',
+      '【注意：上一次输出未通过校验，本次必须严格修正以下问题】',
+      ...retryErrors.map((e) => `- ${e}`),
+      '',
+      '【图表任务规格】',
+      compactSpec,
+    ].join('\n');
+  }
+  return ['请根据以下图表任务规格生成图表源码（只输出纯源码）：', '', compactSpec].join('\n');
+}
+
+function stripCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:[a-zA-Z0-9_-]+)?\s*\r?\n([\s\S]*?)\r?\n?```$/);
+  if (fenced) return fenced[1].trim();
+  return trimmed
+    .replace(/^```(?:[a-zA-Z0-9_-]+)?\s*\r?\n?/, '')
+    .replace(/\r?\n?```$/, '')
+    .trim();
+}
+
+async function callDiagramChatCompletion(params: {
+  endpointUrl: string;
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  timeoutMs: number;
+  idleTimeoutMs: number;
+  onStreamChars?: (chars: number) => void;
+}): Promise<string> {
+  const controller = new AbortController();
+  let timedOutReason = '';
+  const hardTimer = setTimeout(() => {
+    timedOutReason = `单图生成耗时超过 ${Math.round(params.timeoutMs / 1000)}s`;
+    controller.abort();
+  }, params.timeoutMs);
+
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      timedOutReason = `连续 ${Math.round(params.idleTimeoutMs / 1000)}s 未收到模型输出`;
+      controller.abort();
+    }, params.idleTimeoutMs);
+  };
+
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json; charset=utf-8',
+    };
+    if (params.apiKey) {
+      headers['Authorization'] = `Bearer ${params.apiKey}`;
+    }
+
+    resetIdleTimer();
+    const resp = await fetch(params.endpointUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: params.model,
+        stream: true,
+        temperature: 0.2,
+        messages: [
+          { role: 'system', content: params.systemPrompt },
+          { role: 'user', content: params.userPrompt },
+        ],
+      }),
+      signal: controller.signal,
+    });
+
+    if (!resp.ok) {
+      const errBody = await resp.text();
+      throw new Error(`LLM HTTP ${resp.status}: ${errBody.slice(0, 260)}`);
+    }
+
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/event-stream') && resp.body) {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuf = '';
+      let contentAcc = '';
+      let lastEmitAt = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          resetIdleTimer();
+          sseBuf += decoder.decode(value, { stream: true });
+          const lines = sseBuf.split(/\r?\n/);
+          sseBuf = lines.pop() || '';
+          for (const rawLine of lines) {
+            const trimmed = rawLine.trim();
+            if (!trimmed.startsWith('data:')) continue;
+            const payload = trimmed.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+            try {
+              const obj = JSON.parse(payload);
+              const delta = obj?.choices?.[0]?.delta;
+              if (typeof delta?.content === 'string') {
+                contentAcc += delta.content;
+              }
+              const msgContent = obj?.choices?.[0]?.message?.content;
+              if (!delta && typeof msgContent === 'string') {
+                contentAcc += msgContent;
+              }
+            } catch {
+              // Ignore partial chunk
+            }
+          }
+          const now = Date.now();
+          if (params.onStreamChars && now - lastEmitAt >= 600) {
+            lastEmitAt = now;
+            params.onStreamChars(contentAcc.length);
+          }
+        }
+      }
+      if (params.onStreamChars) params.onStreamChars(contentAcc.length);
+      if (contentAcc.trim()) return contentAcc;
+      throw new Error('LLM 流式响应结束但图表源码为空');
+    }
+
+    // Non-stream JSON fallback
+    const rawText = await resp.text();
+    resetIdleTimer();
+    const json = JSON.parse(rawText) as any;
+    const content = json?.choices?.[0]?.message?.content;
+    if (typeof content === 'string' && content.trim()) {
+      if (params.onStreamChars) params.onStreamChars(content.length);
+      return content;
+    }
+    throw new Error(`LLM 返回图表内容为空: ${rawText.slice(0, 200)}`);
+  } catch (err) {
+    if (timedOutReason) {
+      throw new Error(timedOutReason);
+    }
+    throw err instanceof Error ? err : new Error(String(err));
+  } finally {
+    clearTimeout(hardTimer);
+    if (idleTimer) clearTimeout(idleTimer);
+  }
+}
+
+async function runPool<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return;
+  let cursor = 0;
+  const workers = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= items.length) break;
+        await fn(items[idx]);
+      }
+    }),
+  );
+}
+
+/**
+ * 架构图与 UML 图并发批量生成引擎：
+ * - 支持全量（数十至数百张）图表高并发流式生成；
+ * - 按图种固定静态 System Prompt，命中 Prefix Cache；
+ * - 内置 validateDiagramCode 强校验 + 失败单张自动带错误信息重跑（最多 2 轮）；
+ * - 实时写入 state/batch_progress.json 供前端展示双层实时进度条。
+ */
+export async function batchGenerateDiagrams(
+  workspaceDir: string,
+  params: BatchGenerateDiagramsParams = {},
+): Promise<BatchGenerateDiagramsResult> {
+  const startedAt = Date.now();
+  const stateDir = path.join(workspaceDir, 'state');
+  const planPath = path.join(stateDir, 'pic_plan.json');
+  if (!fs.existsSync(planPath)) {
+    throw new Error('未找到 state/pic_plan.json，请先调用 pic_plan_tasks 规划图表任务');
+  }
+
+  const plan = JSON.parse(fs.readFileSync(planPath, 'utf8')) as { tasks?: PlannedPicTaskEntry[] };
+  let tasks = plan.tasks || [];
+  if (params.diagramIds && params.diagramIds.length > 0) {
+    const filterSet = new Set(params.diagramIds);
+    tasks = tasks.filter((t) => filterSet.has(t.diagramId));
+  }
+  if (tasks.length === 0) {
+    throw new Error('没有待生成的图表任务，请检查 pic_plan_tasks 参数');
+  }
+
+  const concurrency = Math.max(1, Math.min(32, Math.floor(params.concurrency ?? 6)));
+  const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 120000);
+  const idleTimeoutMs = Math.max(10000, params.idleTimeoutMs ?? 45000);
+  const llmCfg = resolveLlmConfig(workspaceDir, params);
+  const runId = `pic_batch_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+  const progressPath = path.join(stateDir, 'batch_progress.json');
+
+  const succeededIds = new Set<string>();
+  const failedMap = new Map<string, { task: PlannedPicTaskEntry; spec: Record<string, unknown>; errors: string[] }>();
+  const inFlightChars = new Map<string, number>();
+  let completedChars = 0;
+  let llmRequestCount = 0;
+  let retriedCount = 0;
+  let lastProgressWriteAt = 0;
+
+  const writeProgress = (phase: string, note?: string, throttled = false) => {
+    const now = Date.now();
+    if (throttled && now - lastProgressWriteAt < 800) return;
+    lastProgressWriteAt = now;
+    try {
+      let activeChars = 0;
+      for (const c of inFlightChars.values()) activeChars += c;
+      const streamingCount = Math.min(tasks.length, succeededIds.size + inFlightChars.size);
+      fs.writeFileSync(
+        progressPath,
+        JSON.stringify(
+          {
+            runId,
+            taskKind: 'diagram',
+            taskTitle: '架构图与 UML 并发批量生成',
+            unitLabel: '张',
+            toolName: 'pic_batch_generate',
+            startedAtMs: startedAt,
+            phase,
+            note: note || '',
+            totalInputRows: tasks.length,
+            completedSequences: succeededIds.size,
+            streamingSequences: streamingCount,
+            inFlightBatches: inFlightChars.size,
+            concurrency,
+            streamingChars: completedChars + activeChars,
+            cacheHitRows: 0,
+            totalBatches: tasks.length,
+            completedBatches: succeededIds.size,
+            llmRequestCount,
+            retriedRowCount: retriedCount,
+            elapsedMs: now - startedAt,
+            updatedAt: new Date(now).toISOString(),
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const loadTaskSpec = (task: PlannedPicTaskEntry): Record<string, unknown> => {
+    const absSpec = path.resolve(workspaceDir, task.specFile);
+    if (fs.existsSync(absSpec)) {
+      return JSON.parse(fs.readFileSync(absSpec, 'utf8')) as Record<string, unknown>;
+    }
+    return {
+      diagramId: task.diagramId,
+      kind: task.kind,
+      diagramSyntax: task.diagramSyntax,
+      title: task.title,
+      titlePath: task.titlePath,
+    };
+  };
+
+  const runOneTask = async (
+    task: PlannedPicTaskEntry,
+    spec: Record<string, unknown>,
+    phase: string,
+    retryErrors?: string[],
+  ): Promise<void> => {
+    const systemPrompt = buildStaticDiagramSystemPrompt(task.diagramSyntax);
+    const userPrompt = buildDiagramUserPrompt(spec, retryErrors);
+    inFlightChars.set(task.diagramId, 0);
+    writeProgress(phase, undefined, true);
+    try {
+      llmRequestCount++;
+      const raw = await callDiagramChatCompletion({
+        ...llmCfg,
+        systemPrompt,
+        userPrompt,
+        timeoutMs,
+        idleTimeoutMs,
+        onStreamChars: (chars) => {
+          inFlightChars.set(task.diagramId, chars);
+          writeProgress(phase, undefined, true);
+        },
+      });
+      completedChars += raw.length;
+      const cleaned = stripCodeFences(raw);
+      const saved = picSaveDiagram(workspaceDir, {
+        diagramId: task.diagramId,
+        kind: task.kind,
+        title: task.title,
+        diagramSyntax: task.diagramSyntax,
+        diagramCode: cleaned,
+        titlePath: task.titlePath,
+      });
+      if (saved.status === 'PASS') {
+        succeededIds.add(task.diagramId);
+        failedMap.delete(task.diagramId);
+      } else {
+        failedMap.set(task.diagramId, {
+          task,
+          spec,
+          errors: saved.errors.length > 0 ? saved.errors : ['图表校验未通过'],
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      failedMap.set(task.diagramId, {
+        task,
+        spec,
+        errors: [`请求或解析异常: ${msg}`],
+      });
+    } finally {
+      inFlightChars.delete(task.diagramId);
+      writeProgress(phase);
+    }
+  };
+
+  writeProgress('running_primary_batches');
+
+  // Round 1: Primary concurrent pool
+  await runPool(tasks, concurrency, async (task) => {
+    const spec = loadTaskSpec(task);
+    await runOneTask(task, spec, 'running_primary_batches');
+  });
+
+  // Round 2 & 3: Targeted retries for failed diagrams with exact validation feedback
+  for (let retryRound = 1; retryRound <= 2 && failedMap.size > 0; retryRound++) {
+    const pending = Array.from(failedMap.values());
+    if (retryRound === 1) retriedCount = pending.length;
+    const phase = `retry_round_${retryRound}`;
+    writeProgress(phase, `第 ${retryRound} 轮失败图表重跑（剩余 ${pending.length} 张）`);
+    await runPool(pending, concurrency, async (item) => {
+      await runOneTask(item.task, item.spec, phase, item.errors);
+    });
+  }
+
+  writeProgress('completed');
+
+  const failedDetails = Array.from(failedMap.values()).map(
+    (f) => `${f.task.diagramId}(${f.task.title}): ${f.errors.join('；')}`,
+  );
+
+  return {
+    status: failedMap.size === 0 ? 'PASS' : 'PARTIAL',
+    totalPlanned: tasks.length,
+    succeededCount: succeededIds.size,
+    failedCount: failedMap.size,
+    failedDiagramIds: Array.from(failedMap.keys()),
+    failedDetails,
+    concurrency,
+    llmRequestCount,
+    retriedCount,
+    elapsedMs: Math.max(1, Date.now() - startedAt),
+    savedDiagramIds: Array.from(succeededIds),
+  };
+}

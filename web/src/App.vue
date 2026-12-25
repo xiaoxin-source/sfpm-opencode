@@ -523,7 +523,7 @@ function getDiagramFormDraft(card: InteractiveOptionCard): DiagramFormDraft {
       groupByHeader: spec.groupByHeader || spec.allHeaders[0] || '二级模块',
       actorField: spec.actorField || '功能用户',
       moduleFilterKeyword: '',
-      maxDiagrams: spec.maxDiagrams || 8,
+      maxDiagrams: spec.maxDiagrams ?? 0,
       embedIntoRequirementDoc: Boolean(spec.embedIntoRequirementDoc && spec.hasRequirementDoc),
       architectureInsertMode: spec.architectureInsertMode || 'TOP',
     };
@@ -548,6 +548,7 @@ async function submitDiagramConfigForm(card: InteractiveOptionCard) {
     ...(draft.includeSequence ? ['业务时序图(PlantUML)'] : []),
   ];
 
+  const normalizedMax = Math.max(0, Math.min(500, Math.floor(Number(draft.maxDiagrams) || 0)));
   const payload = {
     excelPath: spec.excelPath,
     includeArchitecture: draft.includeArchitecture,
@@ -556,8 +557,7 @@ async function submitDiagramConfigForm(card: InteractiveOptionCard) {
     includeSequence: draft.includeSequence,
     groupByHeader: draft.groupByHeader,
     actorField: draft.actorField,
-    ...(draft.moduleFilterKeyword.trim() ? { moduleFilterKeyword: draft.moduleFilterKeyword.trim() } : {}),
-    maxDiagrams: Math.max(1, Math.min(25, Number(draft.maxDiagrams) || 8)),
+    maxDiagrams: normalizedMax,
     embedIntoRequirementDoc: Boolean(spec.hasRequirementDoc && draft.embedIntoRequirementDoc),
     architectureInsertMode: draft.architectureInsertMode,
   };
@@ -566,8 +566,7 @@ async function submitDiagramConfigForm(card: InteractiveOptionCard) {
     `已确认架构图与 UML 制图参数，请直接调用 pic_plan_tasks 并立即开始生成（无需再次确认）：\n` +
     `- 数据源：${spec.excelFileName}（${spec.excelPath}）\n` +
     `- 生成图种：${chosenKinds.join('、')}\n` +
-    `- 切图模块列：${draft.groupByHeader}｜角色列：${draft.actorField}｜上限：${payload.maxDiagrams} 张` +
-    `${draft.moduleFilterKeyword.trim() ? `｜筛选模块：${draft.moduleFilterKeyword.trim()}` : ''}\n` +
+    `- 切图模块列：${draft.groupByHeader}｜角色列：${draft.actorField}｜生成张数：${normalizedMax === 0 ? '全量生成（不限张数）' : `最多 ${normalizedMax} 张`}\n` +
     `- 嵌入需求文档：${payload.embedIntoRequirementDoc ? `是（架构图位置：${draft.architectureInsertMode}）` : '否（仅生成审图卡片）'}\n` +
     `\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
 
@@ -1154,8 +1153,8 @@ onMounted(async () => {
                     <span class="pulsing">⚡</span>
                     {{
                       getActiveBatchProgress(msg)!.phase.startsWith('retry_round_')
-                        ? 'COSMIC 失败行微批重跑中'
-                        : 'COSMIC 并发批量生成中'
+                        ? `${getActiveBatchProgress(msg)!.taskTitle || 'COSMIC 并发批量生成'}失败重试中`
+                        : `${getActiveBatchProgress(msg)!.taskTitle || 'COSMIC 并发批量生成'}中`
                     }}
                   </span>
                   <span class="live-progress-pct">
@@ -1182,14 +1181,14 @@ onMounted(async () => {
                   <span>
                     已校验完成
                     <strong>{{ getActiveBatchProgress(msg)!.completedRows }}/{{ getActiveBatchProgress(msg)!.totalRows }}</strong>
-                    行
+                    {{ getActiveBatchProgress(msg)!.unitLabel || '行' }}
                   </span>
                   <span v-if="getActiveBatchProgress(msg)!.streamingRows > getActiveBatchProgress(msg)!.completedRows">
                     流式接收
                     <strong>{{ getActiveBatchProgress(msg)!.streamingRows }}/{{ getActiveBatchProgress(msg)!.totalRows }}</strong>
-                    行
+                    {{ getActiveBatchProgress(msg)!.unitLabel || '行' }}
                   </span>
-                  <span>
+                  <span v-if="(getActiveBatchProgress(msg)!.unitLabel || '行') === '行'">
                     批次
                     <strong>{{ getActiveBatchProgress(msg)!.completedBatches }}/{{ getActiveBatchProgress(msg)!.totalBatches }}</strong>
                   </span>
@@ -1200,7 +1199,7 @@ onMounted(async () => {
                     已输出 <strong>{{ getActiveBatchProgress(msg)!.streamingChars.toLocaleString() }}</strong> 字
                   </span>
                   <span v-if="getActiveBatchProgress(msg)!.cacheHitRows > 0">
-                    缓存命中 <strong>{{ getActiveBatchProgress(msg)!.cacheHitRows }}</strong> 行
+                    缓存命中 <strong>{{ getActiveBatchProgress(msg)!.cacheHitRows }}</strong> {{ getActiveBatchProgress(msg)!.unitLabel || '行' }}
                   </span>
                 </div>
                 <div v-if="getActiveBatchProgress(msg)!.note" class="live-progress-note">
@@ -1479,25 +1478,44 @@ onMounted(async () => {
                         </option>
                       </select>
                     </div>
-                    <div class="reqform-field">
-                      <label class="reqform-hint">单次最多生成张数（1-25）：</label>
-                      <input
-                        v-model.number="getDiagramFormDraft(msg.optionCard).maxDiagrams"
-                        type="number"
-                        min="1"
-                        max="25"
-                        class="reqform-num-input"
-                        style="width: 100%"
-                      />
-                    </div>
-                    <div class="reqform-field">
-                      <label class="reqform-hint">重点模块筛选关键词（选填，留空全量）：</label>
-                      <input
-                        v-model="getDiagramFormDraft(msg.optionCard).moduleFilterKeyword"
-                        type="text"
-                        placeholder="如：白名单、审批"
-                        class="reqform-select"
-                      />
+                    <div class="reqform-field" style="grid-column: 1 / -1">
+                      <label class="reqform-hint">生成张数范围（默认全量生成，支持数十至数百张并发批量出图）：</label>
+                      <div class="reqform-chip-list" style="align-items: center">
+                        <button
+                          type="button"
+                          class="reqform-chip"
+                          :class="{ active: (getDiagramFormDraft(msg.optionCard).maxDiagrams || 0) === 0 }"
+                          @click="getDiagramFormDraft(msg.optionCard).maxDiagrams = 0"
+                        >
+                          全量生成（不限张数）
+                        </button>
+                        <button
+                          type="button"
+                          class="reqform-chip"
+                          :class="{ active: (getDiagramFormDraft(msg.optionCard).maxDiagrams || 0) > 0 }"
+                          @click="
+                            if ((getDiagramFormDraft(msg.optionCard).maxDiagrams || 0) === 0)
+                              getDiagramFormDraft(msg.optionCard).maxDiagrams = 20;
+                          "
+                        >
+                          限制张数上限
+                        </button>
+                        <input
+                          v-if="(getDiagramFormDraft(msg.optionCard).maxDiagrams || 0) > 0"
+                          v-model.number="getDiagramFormDraft(msg.optionCard).maxDiagrams"
+                          type="number"
+                          min="1"
+                          max="500"
+                          class="reqform-num-input"
+                          style="width: 96px"
+                        />
+                        <span
+                          v-if="(getDiagramFormDraft(msg.optionCard).maxDiagrams || 0) > 0"
+                          class="reqform-hint"
+                        >
+                          张（1-500）
+                        </span>
+                      </div>
                     </div>
                   </div>
 

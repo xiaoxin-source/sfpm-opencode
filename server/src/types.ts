@@ -237,6 +237,8 @@ export interface InteractiveOptionCard {
 }
 
 export interface TraceProgressInfo {
+  taskTitle?: string;
+  unitLabel?: string;
   phase: string;
   totalRows: number;
   completedRows: number;

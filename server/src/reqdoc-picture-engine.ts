@@ -251,7 +251,7 @@ export function presentUserOptions(
         includeSequence: false,
         groupByHeader: defaultGroupHeader,
         actorField: defaultActorField,
-        maxDiagrams: 8,
+        maxDiagrams: 0,
         embedIntoRequirementDoc: Boolean(latestDoc),
         architectureInsertMode: 'TOP',
       };
@@ -1405,7 +1405,10 @@ export function picPlanTasks(
     ? table.rows.filter((r) => Object.values(r).join(' ').toLowerCase().includes(kw))
     : table.rows;
 
-  const maxDiagrams = Math.max(1, Math.min(25, params.maxDiagrams ?? 10));
+  const maxDiagrams =
+    params.maxDiagrams === undefined || params.maxDiagrams === null || params.maxDiagrams <= 0
+      ? Infinity
+      : Math.max(1, Math.min(500, Math.floor(params.maxDiagrams)));
   const tasks: Array<{
     diagramId: string;
     kind: DiagramKind;

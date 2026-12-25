@@ -18,6 +18,7 @@ import {
   validateCosmic,
 } from './cosmic-engine.js';
 import { batchGenerateCosmic } from './cosmic-batch.js';
+import { batchGenerateDiagrams } from './diagram-batch.js';
 import {
   picPlanTasks,
   picPublishBundle,
@@ -682,11 +683,44 @@ server.tool(
       .optional()
       .describe('可选模块筛选关键词（大表只为指定重点模块画图时传入，防止一次画过多图）'),
     actorField: z.string().optional().default('功能用户').describe('提取角色 Actor 的列名，默认 "功能用户"'),
-    maxDiagrams: z.number().int().min(1).max(25).optional().default(8).describe('单次规划最大图表张数上限，默认 8'),
+    maxDiagrams: z
+      .number()
+      .int()
+      .min(0)
+      .max(500)
+      .optional()
+      .default(0)
+      .describe('最大图表张数上限：0 表示全量生成不限张数（默认 0），或传 1-500 限制张数'),
   },
   async (args) => {
     try {
       return jsonTextResult(picPlanTasks(workspaceDir, args));
+    } catch (err) {
+      return errorTextResult(err);
+    }
+  },
+);
+
+server.tool(
+  'pic_batch_generate',
+  '【架构图与 UML 并发批量生成引擎：支持数张至数百张全量出图】在调用 pic_plan_tasks 规划 state/pic_tasks/*.json 后调用：内部启动高并发异步流式任务池（默认 6 路并发，范围 1-32），自动按图种使用静态前缀提示词命中 Prefix Cache，逐张执行防溢出与 PlantUML 离线 SVG 强校验，失败图表自动带错误信息重跑（最多 2 轮），并实时推送前端进度条！生成数十至数百张图时严禁循环派发几十上百次 diagram-designer，直接调用本工具一步完成。',
+  {
+    concurrency: z
+      .number()
+      .int()
+      .min(1)
+      .max(32)
+      .optional()
+      .default(6)
+      .describe('并发制图路数，默认 6（范围 1-32）'),
+    diagramIds: z
+      .array(z.string())
+      .optional()
+      .describe('可选：仅批量生成指定的 diagramId 列表；不传则生成全部已规划任务'),
+  },
+  async ({ concurrency, diagramIds }) => {
+    try {
+      return jsonTextResult(await batchGenerateDiagrams(workspaceDir, { concurrency, diagramIds }));
     } catch (err) {
       return errorTextResult(err);
     }
