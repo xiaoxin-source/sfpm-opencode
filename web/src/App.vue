@@ -17,6 +17,7 @@ import {
   type ReqDocConfigFormSpec,
   type TokenUsageSummary,
   type TraceEventItem,
+  type TraceProgressInfo,
   type UploadedAttachment,
   type WorkspaceAssetsSummary,
 } from './api';
@@ -605,6 +606,26 @@ function isTraceExpanded(msgId: string, msgStatus?: string): boolean {
   return msgStatus === 'streaming';
 }
 
+function getActiveBatchProgress(msg: ChatMessageRecord): TraceProgressInfo | null {
+  if (msg.role !== 'assistant' || msg.status !== 'streaming' || !msg.traces?.length) return null;
+  for (let i = msg.traces.length - 1; i >= 0; i--) {
+    const tr = msg.traces[i];
+    if (tr.status === 'running' && tr.progress) {
+      return tr.progress;
+    }
+  }
+  return null;
+}
+
+function getActiveRunningTrace(msg: ChatMessageRecord): TraceEventItem | null {
+  if (msg.role !== 'assistant' || msg.status !== 'streaming' || !msg.traces?.length) return null;
+  for (let i = msg.traces.length - 1; i >= 0; i--) {
+    const tr = msg.traces[i];
+    if (tr.status === 'running') return tr;
+  }
+  return null;
+}
+
 function applyQuickPrompt(prompt: string, autoSend = false) {
   inputText.value = prompt;
   if (autoSend) {
@@ -1125,6 +1146,74 @@ onMounted(async () => {
                 class="markdown-body"
                 v-html="renderMarkdown(msg.content || (msg.status === 'streaming' ? '正在调度工具与智能体处理中…' : ''))"
               ></div>
+
+              <!-- Live Batch Generation Progress Bar (shown right below assistant text while running) -->
+              <div v-if="getActiveBatchProgress(msg)" class="live-progress-card">
+                <div class="live-progress-head">
+                  <span class="live-progress-title">
+                    <span class="pulsing">⚡</span>
+                    {{
+                      getActiveBatchProgress(msg)!.phase.startsWith('retry_round_')
+                        ? 'COSMIC 失败行微批重跑中'
+                        : 'COSMIC 并发批量生成中'
+                    }}
+                  </span>
+                  <span class="live-progress-pct">
+                    {{
+                      Math.max(
+                        getActiveBatchProgress(msg)!.completedPercent,
+                        getActiveBatchProgress(msg)!.streamingPercent,
+                      )
+                    }}%
+                    · 已耗时 {{ getActiveBatchProgress(msg)!.elapsedSec }}s
+                  </span>
+                </div>
+                <div class="live-progress-track">
+                  <div
+                    class="live-progress-bar-stream"
+                    :style="{ width: Math.max(4, getActiveBatchProgress(msg)!.streamingPercent) + '%' }"
+                  ></div>
+                  <div
+                    class="live-progress-bar-done"
+                    :style="{ width: getActiveBatchProgress(msg)!.completedPercent + '%' }"
+                  ></div>
+                </div>
+                <div class="live-progress-meta">
+                  <span>
+                    已校验完成
+                    <strong>{{ getActiveBatchProgress(msg)!.completedRows }}/{{ getActiveBatchProgress(msg)!.totalRows }}</strong>
+                    行
+                  </span>
+                  <span v-if="getActiveBatchProgress(msg)!.streamingRows > getActiveBatchProgress(msg)!.completedRows">
+                    流式接收
+                    <strong>{{ getActiveBatchProgress(msg)!.streamingRows }}/{{ getActiveBatchProgress(msg)!.totalRows }}</strong>
+                    行
+                  </span>
+                  <span>
+                    批次
+                    <strong>{{ getActiveBatchProgress(msg)!.completedBatches }}/{{ getActiveBatchProgress(msg)!.totalBatches }}</strong>
+                  </span>
+                  <span v-if="getActiveBatchProgress(msg)!.inFlightBatches > 0">
+                    并发进行中 <strong>{{ getActiveBatchProgress(msg)!.inFlightBatches }}</strong> 路
+                  </span>
+                  <span v-if="getActiveBatchProgress(msg)!.streamingChars > 0">
+                    已输出 <strong>{{ getActiveBatchProgress(msg)!.streamingChars.toLocaleString() }}</strong> 字
+                  </span>
+                  <span v-if="getActiveBatchProgress(msg)!.cacheHitRows > 0">
+                    缓存命中 <strong>{{ getActiveBatchProgress(msg)!.cacheHitRows }}</strong> 行
+                  </span>
+                </div>
+                <div v-if="getActiveBatchProgress(msg)!.note" class="live-progress-note">
+                  {{ getActiveBatchProgress(msg)!.note }}
+                </div>
+              </div>
+              <div
+                v-else-if="msg.role === 'assistant' && msg.status === 'streaming' && getActiveRunningTrace(msg)"
+                class="live-running-hint"
+              >
+                <span class="pulsing">⏳</span>
+                <span>正在执行：{{ getActiveRunningTrace(msg)!.title }}</span>
+              </div>
 
               <div
                 v-if="msg.error && msg.status === 'error'"

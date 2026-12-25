@@ -768,6 +768,10 @@ export function createStudioServer(params: {
                 note?: string;
                 totalInputRows?: number;
                 completedSequences?: number;
+                streamingSequences?: number;
+                inFlightBatches?: number;
+                concurrency?: number;
+                streamingChars?: number;
                 cacheHitRows?: number;
                 totalBatches?: number;
                 completedBatches?: number;
@@ -776,20 +780,37 @@ export function createStudioServer(params: {
                 updatedAt?: string;
               };
               if (!prog || !prog.startedAtMs || prog.startedAtMs < turnStartedAtMs - 1000) return;
-              const sig = `${prog.runId}|${prog.phase}|${prog.completedSequences}|${prog.completedBatches}|${prog.note}|${prog.updatedAt}`;
-              if (sig === lastBatchProgressSig) return;
-              lastBatchProgressSig = sig;
 
               const doneRows = prog.completedSequences ?? 0;
               const totalRows = prog.totalInputRows ?? 0;
-              const sec = Math.max(1, Math.round((prog.elapsedMs ?? 0) / 1000));
+              const streamingRows = Math.max(doneRows, Math.min(totalRows, prog.streamingSequences ?? doneRows));
               const isDone = prog.phase === 'completed';
+              const sec = isDone
+                ? Math.max(1, Math.round((prog.elapsedMs ?? Date.now() - prog.startedAtMs) / 1000))
+                : Math.max(1, Math.round((Date.now() - prog.startedAtMs) / 1000));
+              const sig = isDone
+                ? `${prog.runId}|done|${doneRows}|${prog.completedBatches}|${prog.updatedAt}`
+                : `${prog.runId}|${prog.phase}|${doneRows}|${streamingRows}|${prog.completedBatches}|${prog.inFlightBatches}|${prog.streamingChars}|${prog.note}|${sec}`;
+              if (sig === lastBatchProgressSig) return;
+              lastBatchProgressSig = sig;
+
+              const completedPercent = totalRows > 0 ? Math.min(100, Math.round((doneRows / totalRows) * 100)) : 0;
+              const streamingPercent = isDone
+                ? 100
+                : totalRows > 0
+                  ? Math.min(99, Math.round((streamingRows / totalRows) * 100))
+                  : 0;
+              const inFlight = prog.inFlightBatches ?? 0;
+              const streamingChars = prog.streamingChars ?? 0;
+
               const phaseLabel = isDone
                 ? `✅ COSMIC 并发批量生成完成：${doneRows}/${totalRows} 行全部完成（耗时 ${sec}s）`
                 : prog.phase?.startsWith('retry_round_')
                   ? `🔧 COSMIC 失败行重跑中：已完成 ${doneRows}/${totalRows} 行（${prog.note || '微批重跑'}，已耗时 ${sec}s）`
-                  : `⚡ COSMIC 并发批量生成中：已完成 ${doneRows}/${totalRows} 行（第 ${prog.completedBatches ?? 0}/${prog.totalBatches ?? 0} 批，已耗时 ${sec}s）`;
+                  : `⚡ COSMIC 并发批量生成中：已完成 ${doneRows}/${totalRows} 行${streamingRows > doneRows ? `（流式接收 ${streamingRows}/${totalRows} 行）` : ''} · 第 ${prog.completedBatches ?? 0}/${prog.totalBatches ?? 0} 批 · 已耗时 ${sec}s`;
               const detailParts = [
+                ...(inFlight > 0 && !isDone ? [`并发进行中 ${inFlight} 路`] : []),
+                ...(streamingChars > 0 ? [`已输出 ${streamingChars.toLocaleString()} 字`] : []),
                 `缓存命中 ${prog.cacheHitRows ?? 0} 行`,
                 `模型请求 ${prog.llmRequestCount ?? 0} 次`,
                 ...(prog.note ? [prog.note] : []),
@@ -801,6 +822,23 @@ export function createStudioServer(params: {
                 title: phaseLabel,
                 outputPreview: detailParts.join(' · '),
                 status: isDone ? 'completed' : 'running',
+                progress: {
+                  phase: prog.phase || 'running_primary_batches',
+                  totalRows,
+                  completedRows: doneRows,
+                  streamingRows,
+                  completedPercent,
+                  streamingPercent,
+                  totalBatches: prog.totalBatches ?? 0,
+                  completedBatches: prog.completedBatches ?? 0,
+                  inFlightBatches: inFlight,
+                  concurrency: prog.concurrency,
+                  cacheHitRows: prog.cacheHitRows ?? 0,
+                  llmRequestCount: prog.llmRequestCount ?? 0,
+                  streamingChars,
+                  elapsedSec: sec,
+                  note: prog.note || undefined,
+                },
                 startedAt: prog.startedAtMs || turnStartedAtMs,
                 ...(isDone ? { finishedAt: Date.now() } : {}),
               };

@@ -773,6 +773,7 @@ async function callBatchChatCompletion(params: {
   userPrompt: string;
   timeoutMs: number;
   idleTimeoutMs: number;
+  onStreamProgress?: (stats: { sequencesSeen: number; chars: number }) => void;
 }): Promise<string> {
   const maxTransientAttempts = 2;
   let lastErr: unknown;
@@ -834,6 +835,30 @@ async function callBatchChatCompletion(params: {
         const decoder = new TextDecoder();
         let sseBuf = '';
         let contentAcc = '';
+        let lineScanPos = 0;
+        const seenSeqSet = new Set<string>();
+        let lastProgressEmitAt = 0;
+
+        const maybeEmitProgress = (force = false) => {
+          if (!params.onStreamProgress) return;
+          // Scan newly completed lines in contentAcc for #seq| headers
+          let nlIdx = contentAcc.indexOf('\n', lineScanPos);
+          while (nlIdx >= 0) {
+            const line = contentAcc.slice(lineScanPos, nlIdx).trim();
+            lineScanPos = nlIdx + 1;
+            const m = line.match(/^(?:[-*•]\s+)?\[?(?:#|序号\s*)?(\d+)\]?\s*[|｜]/);
+            if (m) seenSeqSet.add(m[1]);
+            nlIdx = contentAcc.indexOf('\n', lineScanPos);
+          }
+          const now = Date.now();
+          if (force || now - lastProgressEmitAt >= 600) {
+            lastProgressEmitAt = now;
+            params.onStreamProgress({
+              sequencesSeen: seenSeqSet.size,
+              chars: contentAcc.length,
+            });
+          }
+        };
 
         while (true) {
           const { done, value } = await reader.read();
@@ -862,8 +887,10 @@ async function callBatchChatCompletion(params: {
                 // Ignore partial/keepalive SSE chunk
               }
             }
+            maybeEmitProgress(false);
           }
         }
+        maybeEmitProgress(true);
         if (contentAcc.trim()) return contentAcc;
         throw new Error('LLM 流式响应结束但正文内容为空');
       }
@@ -993,12 +1020,32 @@ export async function batchGenerateCosmic(
 
   let llmRequestCount = 0;
   let retriedRowCount = 0;
+  let completedChars = 0;
+  let chunkSeqId = 0;
+  const inFlightChunks = new Map<number, { rowsSeen: number; chars: number }>();
+  let lastProgressWriteAt = 0;
   const stateDir = path.join(workspaceDir, 'state');
   fs.mkdirSync(stateDir, { recursive: true });
   const progressPath = path.join(stateDir, 'batch_progress.json');
 
-  const writeProgress = (phase: string, totalBatches: number, completedBatches: number, note?: string) => {
+  const writeProgress = (
+    phase: string,
+    totalBatches: number,
+    completedBatches: number,
+    note?: string,
+    throttled = false,
+  ) => {
+    const now = Date.now();
+    if (throttled && now - lastProgressWriteAt < 800) return;
+    lastProgressWriteAt = now;
     try {
+      let inFlightRows = 0;
+      let inFlightChars = 0;
+      for (const st of inFlightChunks.values()) {
+        inFlightRows += st.rowsSeen;
+        inFlightChars += st.chars;
+      }
+      const streamingSequences = Math.min(sourceRows.length, acceptedBySeq.size + inFlightRows);
       fs.writeFileSync(
         progressPath,
         JSON.stringify(
@@ -1009,14 +1056,18 @@ export async function batchGenerateCosmic(
             note: note || '',
             totalInputRows: sourceRows.length,
             completedSequences: acceptedBySeq.size,
+            streamingSequences,
+            inFlightBatches: inFlightChunks.size,
+            concurrency,
+            streamingChars: completedChars + inFlightChars,
             cacheHitRows,
             inRunDedupHitRows,
             totalBatches,
             completedBatches,
             llmRequestCount,
             retriedRowCount,
-            elapsedMs: Date.now() - startedAt,
-            updatedAt: new Date().toISOString(),
+            elapsedMs: now - startedAt,
+            updatedAt: new Date(now).toISOString(),
           },
           null,
           2,
@@ -1065,6 +1116,9 @@ export async function batchGenerateCosmic(
     const processPrimaryChunk = async (chunkRows: CosmicSourceRow[], depth = 0): Promise<void> => {
       const userPrompt = buildBatchUserPrompt(chunkRows);
       let rawOutput = '';
+      const cid = ++chunkSeqId;
+      inFlightChunks.set(cid, { rowsSeen: 0, chars: 0 });
+      writeProgress('running_primary_batches', totalBatches, completedBatches, undefined, true);
       try {
         llmRequestCount++;
         rawOutput = await callBatchChatCompletion({
@@ -1073,8 +1127,14 @@ export async function batchGenerateCosmic(
           userPrompt,
           timeoutMs,
           idleTimeoutMs,
+          onStreamProgress: ({ sequencesSeen, chars }) => {
+            inFlightChunks.set(cid, { rowsSeen: Math.min(chunkRows.length, sequencesSeen), chars });
+            writeProgress('running_primary_batches', totalBatches, completedBatches, undefined, true);
+          },
         });
+        completedChars += rawOutput.length;
       } catch (err) {
+        inFlightChunks.delete(cid);
         if (isTimeoutErr(err) && chunkRows.length >= 4 && depth < 2) {
           const mid = Math.ceil(chunkRows.length / 2);
           writeProgress(
@@ -1094,6 +1154,8 @@ export async function batchGenerateCosmic(
           failedMap.set(r.sequenceNumber, { row: r, errors: [`请求异常: ${msg}`] });
         }
         return;
+      } finally {
+        inFlightChunks.delete(cid);
       }
 
       const parsedMap = parseCosmicPipeDsl(rawOutput);
@@ -1143,6 +1205,8 @@ export async function batchGenerateCosmic(
         const chunkRows = chunk.map((c) => c.row);
         const feedback = chunk.flatMap((c) => c.errors.slice(0, 3));
         const userPrompt = buildBatchUserPrompt(chunkRows, feedback);
+        const cid = ++chunkSeqId;
+        inFlightChunks.set(cid, { rowsSeen: 0, chars: 0 });
         try {
           llmRequestCount++;
           const rawOutput = await callBatchChatCompletion({
@@ -1151,7 +1215,18 @@ export async function batchGenerateCosmic(
             userPrompt,
             timeoutMs,
             idleTimeoutMs,
+            onStreamProgress: ({ sequencesSeen, chars }) => {
+              inFlightChunks.set(cid, { rowsSeen: Math.min(chunkRows.length, sequencesSeen), chars });
+              writeProgress(
+                `retry_round_${retryRound}`,
+                totalBatches,
+                completedBatches,
+                `第 ${retryRound} 轮失败行重跑 ${retryCompleted}/${retryBatches.length}`,
+                true,
+              );
+            },
           });
+          completedChars += rawOutput.length;
           const parsedMap = parseCosmicPipeDsl(rawOutput);
           for (const item of chunk) {
             const seqItems = parsedMap.get(item.row.sequenceNumber);
@@ -1169,6 +1244,7 @@ export async function batchGenerateCosmic(
             failedMap.set(item.row.sequenceNumber, { row: item.row, errors: [`重试请求失败: ${msg}`] });
           }
         } finally {
+          inFlightChunks.delete(cid);
           retryCompleted++;
           rowCache.flush();
           writeProgress(

@@ -236,6 +236,24 @@ export interface InteractiveOptionCard {
   diagramForm?: DiagramConfigFormSpec;
 }
 
+export interface TraceProgressInfo {
+  phase: string;
+  totalRows: number;
+  completedRows: number;
+  streamingRows: number;
+  completedPercent: number;
+  streamingPercent: number;
+  totalBatches: number;
+  completedBatches: number;
+  inFlightBatches: number;
+  concurrency?: number;
+  cacheHitRows: number;
+  llmRequestCount: number;
+  streamingChars: number;
+  elapsedSec: number;
+  note?: string;
+}
+
 export interface TraceEventItem {
   id: string;
   kind: 'tool' | 'subagent' | 'reasoning' | 'status';
@@ -245,6 +263,7 @@ export interface TraceEventItem {
   status: 'running' | 'completed' | 'error';
   inputPreview?: string;
   outputPreview?: string;
+  progress?: TraceProgressInfo;
   startedAt: number;
   finishedAt?: number;
 }
