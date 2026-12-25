@@ -45,7 +45,7 @@ G:\sfpm-opencode-studio\
 │       ├── types.ts                     # 公共：统一 TypeScript 数据结构（含气泡内联表单类型）
 │       ├── mcp-cosmic-server.ts         # 进程3：Stdio MCP Server（sfpm-suite，共注册 27 个确定性工具）
 │       ├── cosmic-engine.ts             # 进程3：COSMIC 基础引擎（13 工具 + 路径围栏 + 0-Token 校验）
-│       ├── cosmic-turbo.ts              # 进程3：COSMIC 高并发批量生成引擎（1 工具 cosmic_turbo_generate）
+│       ├── cosmic-batch.ts              # 进程3：COSMIC 并发批量生成引擎（1 工具 cosmic_batch_generate）
 │       ├── reqdoc-picture-engine.ts     # 进程3：需求文档 Word / 气泡点选表单 / 画图规划（13 工具）
 │       └── diagram-engine.ts            # 进程3：1280x720 HTML 与 PlantUML 强校验、离线 SVG、无头浏览器截图
 │   └── test\studio-e2e.test.ts          # 5 组全量自动化回归与真实 OpenCode E2E 测试
@@ -71,14 +71,14 @@ G:\sfpm-opencode-studio\
 * 升级 `start-prod.ps1`：每次 `git pull` 后双击 `双击启动_公司部署版.bat`，自动重编 `web/dist` 与 `server/dist`、自动结束旧 `:3300` 进程并启动最新版（同时兼容系统 `npm` 与仅带 `bin\node.exe` 的环境）。
 
 ### 3.2 COSMIC 大表高并发流式引擎（解决公司内网慢与超时问题）
-* **触发策略**：`<= 15` 行走小表直出；`> 15` 行先派 `cosmic-architect` 建立全表统一标准数据组词典（`state/blueprint.json`），随后主控直调 1 次 `cosmic_turbo_generate`；超大表试跑确认阈值放宽至 `> 100` 行。
-* **高并发流式与防超时设计（`server/src/cosmic-turbo.ts`）**：
+* **触发策略**：`<= 15` 行走小表直出；`> 15` 行先派 `cosmic-architect` 建立全表统一标准数据组词典（`state/blueprint.json`），随后主控直调 1 次 `cosmic_batch_generate`；超大表试跑确认阈值放宽至 `> 100` 行。
+* **高并发流式与防超时设计（`server/src/cosmic-batch.ts`）**：
   * 默认 **6 路 SSE 流式并发 × 8 行小批**（受纯需求字数上限 `maxBatchReqChars = 1000` 自动缩批保护），直连本地模型代理 `/llm-proxy/conv/<ID>/v1`（不携带 27 个 MCP 工具菜单，同时 100% 继承多模型热切换与 4 处实时 Token 统计）；
-  * **45 秒静默断流熔断 + 超时自动对半拆批**（如 8 行自动拆成 `4 + 4` 并行重跑），彻底避免大包反复撞 180s 超时；
-  * **两级紧凑管道符 DSL**：节省约 70% 输出 Token；**100% 静态 `system` 前缀**对齐 Prefix Cache；
-  * **跨会话行级 SHA-256 内容指纹增量缓存**（`server/data/cache/cosmic_turbo_cache_v1.json`）：不绑定行号，表头插行导致行号平移时未改动行仍 0 Token 命中；用户说日常人话（如“重来/全部重新生成”）自动传 `bypassCache: true` 穿透缓存；
-  * **0-Token 纯代码校验 + 异常行 1-3 行微批自愈 + 蓝图同义词自动归一化**；
-  * `server.ts` 每 1.2 秒监听 `state/turbo_progress.json`，通过 SSE 实时原位刷新前端气泡轨迹进度条；`store.ts` 将 MCP 单次调用超时放宽至 30 分钟（`1800000ms`）。
+  * **45 秒静默超时中断 + 超时自动对半拆批**（如 8 行自动拆成 `4 + 4` 并行重跑），彻底避免大包反复撞 180s 超时；
+  * **两级紧凑管道符协议**：节省约 70% 输出 Token；**100% 静态 `system` 前缀**对齐 Prefix Cache；
+  * **跨会话行级 SHA-256 内容指纹增量缓存**（`server/data/cache/cosmic_batch_cache_v1.json`）：不绑定行号，表头插行导致行号平移时未改动行仍 0 Token 命中；用户说日常人话（如“重来/全部重新生成”）自动传 `bypassCache: true` 穿透缓存；
+  * **纯代码规则校验 + 异常行 1-3 行微批重跑 + 蓝图同义词自动归一化**；
+  * `server.ts` 每 1.2 秒监听 `state/batch_progress.json`，通过 SSE 实时原位刷新前端气泡轨迹进度条；`store.ts` 将 MCP 单次调用超时放宽至 30 分钟（`1800000ms`）。
 
 ### 3.3 需求规格说明书（Word `.docx`）精细化升级
 * **按级独立生成开关**：`req_plan_sections` 支持 `generateLevels`（如 `[3]`、`[2, 3]`、`[1, 2, 3]`）、`levelGenerateHeaders` 与 `levelWordCounts`。
@@ -105,10 +105,10 @@ G:\sfpm-opencode-studio\
   * `G:\sfpm-opencode-studio\web`：`npm run build` → **exit 0**
   * `G:\sfpm-opencode-studio\server`：`npm test` → **exit 0（5/5 PASS）**，包含：
     1. COSMIC 引擎确定性工作流单测；
-    2. 需求文档（含按级开关与气泡表单元数据）、图表校验、Word 嵌图与血缘过期测试；
-    3. 真实 `opencode serve` 1.19.6 4 轮全链路接力 E2E 测试；
+    2. 需求文档（含按级开关与气泡表单元数据）、图表校验、Word 嵌图与上下游版本过期测试；
+    3. 真实 `opencode serve` 1.19.6 4 轮全链路 E2E 测试；
     4. 10 项复杂/不规范 Excel 边界场景测试；
-    5. 高并发流式引擎（管道符 DSL、静态前缀一致性、故障自愈重试、行号平移增量缓存与本地代理 Token 记账）压测。
+    5. 并发批量流式引擎（管道符协议、静态前缀一致性、失败行微批重跑、行号平移增量缓存与本地代理 Token 记账）压测。
 
 ---
 

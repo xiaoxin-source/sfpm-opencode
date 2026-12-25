@@ -307,7 +307,7 @@ export class StudioStore {
    * 准备或同步某个对话的专属 OpenCode 工作区：
    * - AGENTS.md
    * - 3 套领域 Skills (cosmic-methodology / requirement-doc / picture-general)
-   * - 7 个自定义 Agents (1 个全能主控 sfpm-orchestrator + 3 支专业子智能体分队)
+   * - 7 个自定义 Agents (1 个项目交付主控 sfpm-orchestrator + 3 支专业子智能体分队)
    * - sfpm-suite 本地 MCP Server（24 个确定性原子工具）
    */
   prepareWorkspace(convId: string, serverBaseUrl: string): { workspaceDir: string; configChanged: boolean } {
@@ -379,7 +379,7 @@ export class StudioStore {
       agent: {
         'sfpm-orchestrator': {
           mode: 'primary',
-          description: 'SFPM 全能项目交付主控官：统筹 COSMIC 度量、需求规格说明书与架构/UML图生成及跨阶段资产接力',
+          description: 'SFPM 项目交付主控智能体：统筹 COSMIC 度量、需求规格说明书与架构/UML图生成及跨阶段资产衔接',
           prompt: this.readAgentPrompt('sfpm-orchestrator.md'),
           tools: {
             write: false,

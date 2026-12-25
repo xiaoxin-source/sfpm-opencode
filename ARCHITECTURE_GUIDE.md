@@ -15,14 +15,14 @@
 | **Skill（技能手册）** | 放在书架上的行业规范 Markdown 文档，平时只占 3 行书名目录，干对应活时才按需翻开看（**按需懒加载**） | 书架上的 **3 本专业 SOP 手册**（COSMIC / 需求文档 / 画图） |
 | **MCP（模型工具协议）** | 让只会吐文字的大模型能“动手操作电脑”的标准插口（通过 Stdio 标准输入输出管道通信） | 办公室里的 **27 台标准化确定性机器**（读写 Excel/Word、校验、并发、截图） |
 | **黑板文件（`state/` 目录）** | 每个对话窗口专属的本地文件夹，用来存大份中间数据（原始行、蓝图、结果、进度），各角色靠读写这里的 JSON 交接 | 项目组共用的**公共文件柜 / 大白板** |
-| **SSE 长连接** | Server-Sent Events（服务器单向实时推送流），浏览器与后端保持一根不断开的“直播水管” | 实时把吐字、轨迹、Turbo 进度条、Token 跳字和下载卡片推到网页上 |
+| **SSE 长连接** | Server-Sent Events（服务器单向实时推送流），浏览器与后端保持一根不断开的“直播水管” | 实时把吐字、轨迹、批量生成进度条、Token 跳字和下载卡片推到网页上 |
 | **本地模型代理** | `:3300` 后端内置的 `/llm-proxy/conv/<会话ID>/v1` 转发网关 | 统一中转站（网页一键热切模型、隐藏真实 API Key、实时统计 4 处 Token） |
-| **Prefix Cache（前缀缓存）** | 多次发给大模型的请求如果开头一模一样，大模型服务端直接复用算好的记忆 | Turbo 6 路并发时第 2 批及以后大幅省钱、提速 |
+| **Prefix Cache（前缀缓存）** | 多次发给大模型的请求如果开头一模一样，大模型服务端直接复用算好的记忆 | 并发批量生成时第 2 批及以后大幅省钱、提速 |
 | **SHA-256 指纹缓存** | 给每行需求原文和蓝图算一个独一无二的“数字身份证” | 改表重传或断点续跑时，未改动行 **0 毫秒、0 Token** 秒命中复用 |
 
 ---
 
-## 2. 后端总体架构全景（3 个进程 + 1 个无库目录 + 4 条数据流）
+## 2. 后端总体架构全景（3 个进程 + 本地存储目录 + 4 条数据流）
 
 ```mermaid
 flowchart TB
@@ -49,10 +49,10 @@ flowchart TB
 
     subgraph P3["进程 3：MCP 工具箱子进程 (每会话 1 个，Stdio 管道)"]
         MCP["mcp-cosmic-server.ts (接待员：注册 27 个 MCP 工具)"]
-        CE["cosmic-engine.ts (COSMIC基础车间：13个工具 + 路径围栏)"]
-        CT["cosmic-turbo.ts (COSMIC涡轮车间：1个工具 cosmic_turbo_generate)"]
-        RP["reqdoc-picture-engine.ts (文档与画图车间：13个工具)"]
-        DE["diagram-engine.ts (制图校验与无头浏览器截图帮手)"]
+        CE["cosmic-engine.ts (COSMIC基础引擎：13个工具 + 路径围栏)"]
+        CT["cosmic-batch.ts (COSMIC并发批量引擎：1个工具 cosmic_batch_generate)"]
+        RP["reqdoc-picture-engine.ts (文档与画图引擎：13个工具)"]
+        DE["diagram-engine.ts (制图校验与无头浏览器截图模块)"]
         MCP --> CE
         MCP --> CT
         MCP --> RP
@@ -60,7 +60,7 @@ flowchart TB
         RP --> DE
     end
 
-    Disk["硬盘目录 server/data/ (零数据库)"]
+    Disk["硬盘目录 server/data/ (本地文件存储，可扩展数据库)"]
     LLM["公司/公网真实大模型 API (如 deepseek-v4-flash)"]
 
     Browser <-->|"HTTP + SSE 实时流"| HTTP
@@ -78,16 +78,16 @@ flowchart TB
 
 * **进程 1：Studio 网站后端（`:3300`，你双击脚本启动）**——跑着 **4 个 `.ts`**：
   1. `main.ts`：点火开关，启动 `server.ts` 监听 `127.0.0.1:3300`。
-  2. `server.ts`：总前台，负责托管网页、接收上传、在线预览/下载、推 SSE 实时流（含每 1.2 秒读一次 Turbo 进度条）、挂载 `/llm-proxy` 本地模型代理。
+  2. `server.ts`：总前台，负责托管网页、接收上传、在线预览/下载、推 SSE 实时流（含每 1.2 秒读一次批量生成进度）、挂载 `/llm-proxy` 本地模型代理。
   3. `store.ts`：本地大管家，读写 `conversations.json` / `models.json` / `settings.json`，在每次发消息前建好隔离工作区、同步 `AGENTS.md` 和 3 套 Skill、生成或刷新 `opencode.json`。
   4. `opencode-bridge.ts`：通信桥梁，一头连 `:4096` OpenCode 发消息收事件流，另一头把代理请求转发给真实大模型并实时统计 Token。
 * **进程 2：OpenCode 调度引擎（`:4096`，由 `start-opencode-serve.ps1` 启动）**：
   * 运行官方编译好的 **`opencode.exe`**（不在 `server/src/` 里，便携版放根目录 `bin\opencode.exe`），负责驱动「思考 → 调工具 → 看结果 → 再思考」循环、切 Agent、按需翻 Skill、拉起和管理 MCP 进程。
 * **进程 3：MCP 工具箱子进程（每会话独立 1 个，无端口，Stdio 管道）**——跑着 **5 个 `.ts`**：
   5. `mcp-cosmic-server.ts`：MCP 接待员，把下面 4 个引擎里的函数打包注册成 **27 个标准 MCP 工具**。
-  6. `cosmic-engine.ts`：COSMIC 基础车间（实现 **13 个工具** + 路径围栏 + 0-Token 规则强校验）。
-  7. `cosmic-turbo.ts`：COSMIC 高并发涡轮车间（实现 **1 个超级工具** `cosmic_turbo_generate`）。
-  8. `reqdoc-picture-engine.ts`：需求文档 Word 与画图规划车间（实现 **13 个工具**，含气泡可视化点选表单）。
+  6. `cosmic-engine.ts`：COSMIC 基础引擎（实现 **13 个工具** + 路径围栏 + 纯代码规则强校验）。
+  7. `cosmic-batch.ts`：COSMIC 并发批量生成引擎（实现 **1 个核心工具** `cosmic_batch_generate`）。
+  8. `reqdoc-picture-engine.ts`：需求文档 Word 与画图规划引擎（实现 **13 个工具**，含气泡可视化点选表单）。
   9. `diagram-engine.ts`：幕后制图帮手（HTML 1280×720 与 PlantUML 强校验、离线 SVG、无头 Edge/Chrome 高清截图）。
 * **公共类型图纸（1 个 `.ts`）**：
   10. `types.ts`：定义会话、模型、Token、COSMIC 行、需求章节、图表、气泡表单的数据结构，编译时供进程 1 和进程 3 共用。
@@ -117,15 +117,15 @@ sfpm-opencode-studio/
 │   ├── src/                              # 上述 10 个核心 .ts 源码
 │   ├── test/studio-e2e.test.ts           # 5 组全自动回归与真实 OpenCode E2E 测试
 │   ├── dist/                             # (Git忽略) tsc 编译产物 .js
-│   └── data/                             # (Git忽略) 零数据库本地持久化目录
+│   └── data/                             # (Git忽略) 本地持久化目录（后续可扩展接入数据库）
 │       ├── settings.json / models.json / conversations.json
-│       ├── cache/cosmic_turbo_cache_v1.json  # 跨会话行级 SHA-256 增量缓存
+│       ├── cache/cosmic_batch_cache_v1.json  # 跨会话行级 SHA-256 增量缓存
 │       └── workspaces/conv_<会话ID>/     # 每会话独立隔离沙箱
 │           ├── opencode.json             # 本会话专属总控配置文件（store.ts 生成）
 │           ├── AGENTS.md                 # 同步拷贝的全局底线
 │           ├── .opencode/skills/         # 同步拷贝的 3 套 Skill 手册
 │           ├── uploads/                  # 用户上传的原始 Excel 与 Word 模板（只读）
-│           ├── state/                    # 公共黑板文件（input_rows / outline / blueprint / cosmic_rows / turbo_progress 等）
+│           ├── state/                    # 公共黑板文件（input_rows / outline / blueprint / cosmic_rows / batch_progress 等）
 │           └── outputs/                  # 导出的各版本 Excel / Word / 架构图集
 │
 ├── web/                                  # 【Vue 3 + Vite 对话前端】
@@ -174,7 +174,7 @@ sfpm-opencode-studio/
 
 ### 4.4 7 个 Agent 不是每次全出动，而是按需上场
 * **COSMIC 小表（`<= 15` 行）**：主控直拆或派 1 次 `cosmic-builder`；
-* **COSMIC 中大表（`> 15` 行）**：主控 → 派 1 次 `cosmic-architect` 建全局蓝图 → 主控直调 1 次 `cosmic_turbo_generate` 涡轮并发池完成（`cosmic-reviewer` 按需用于深度查重）；
+* **COSMIC 中大表（`> 15` 行）**：主控 → 派 1 次 `cosmic-architect` 建全局蓝图 → 主控直调 1 次 `cosmic_batch_generate` 并发批量生成完成（`cosmic-reviewer` 按需用于深度查重）；
 * **需求文档（`> 5` 节）**：主控 → 派 1 次 `req-architect` → 分批派 `req-writer`；
 * **架构图 / UML 图**：主控 → 派 `diagram-designer`（多图可并行）。
 
@@ -185,7 +185,7 @@ sfpm-opencode-studio/
 ### 5.1 27 个工具与 4 个引擎的对应关系
 * **全局资产与交互表单（2 个，位于 `reqdoc-picture-engine.ts`）**：`workspace_list_assets`、`ui_present_options`（支持自动注入真实表头渲染「需求文档 / 架构图气泡内联点选表单」）。
 * **COSMIC 基础引擎（13 个，位于 `cosmic-engine.ts`）**：`excel_inspect`、`excel_extract_rows`、`cosmic_create_from_text`、`cosmic_import_existing`、`cosmic_save_blueprint`、`cosmic_split_batches`、`cosmic_save_rows`、`cosmic_merge_batches`、`cosmic_validate`、`cosmic_find_duplicates`、`cosmic_query_rows`、`cosmic_patch_rows`、`excel_export_cosmic`。
-* **COSMIC 涡轮并发引擎（1 个，位于 `cosmic-turbo.ts`）**：`cosmic_turbo_generate`。
+* **COSMIC 并发批量引擎（1 个，位于 `cosmic-batch.ts`）**：`cosmic_batch_generate`。
 * **需求文档 Word 引擎（7 个，位于 `reqdoc-picture-engine.ts`）**：`req_inspect_and_recommend`、`req_plan_sections`（支持按级独立开关与分级字数/依据列）、`req_save_blueprint`、`req_save_sections`、`req_validate`、`req_query_sections`、`req_export_docx`（单列自动去重编号列表 / 多列防跨页劈行重复表头表格 / 自动高清嵌图）。
 * **架构与 UML 画图引擎（4 个，位于 `reqdoc-picture-engine.ts` + 幕后 `diagram-engine.ts`）**：`pic_plan_tasks`、`pic_save_diagram`、`pic_query_diagrams`、`pic_publish_bundle`。
 
@@ -201,13 +201,13 @@ sfpm-opencode-studio/
 2. **组装工作区与建立 SSE**：点击发送 → `server.ts` 建立 SSE 长连接 → `store.prepareWorkspace` 生成 `opencode.json` 与同步资产 → 拉起 `:4096` OpenCode 与本会话专属 MCP 进程。
 3. **主控探查锁列**：`sfpm-orchestrator` 调 `excel_inspect` 确认 44 行（中表 `> 15` 行）→ 调 `excel_extract_rows` 展开合并单元格并锁死第 2-7 列，写入 `state/input_rows.json` 与目录骨架 `state/outline.json`。
 4. **派蓝图师建全表词典**：主控调 `task(subagent_type="cosmic-architect")` → OpenCode 开干净隔离的子 Session → 蓝图师读 `outline.json`、定好全表统一标准数据组词表与禁用同义词、调 `cosmic_save_blueprint` 写入 `state/blueprint.json` → 回一句短汇报后子 Session 销毁。
-5. **主控直调 1 次 `cosmic_turbo_generate` 涡轮并发生产**：
+5. **主控直调 1 次 `cosmic_batch_generate` 并发批量生产**：
    * 自动读取 `state/blueprint.json` 拼入静态前缀并参与缓存指纹；
    * 查跨会话 `SHA-256` 行级增量缓存（改表重传或行号平移，未改行 0 Token 秒命中）；
-   * 按 `8` 行小批（受纯需求 `1000` 字上限自动缩批保护）切成 6 批，开启 **6 路 SSE 流式并发**直连本地代理 `/llm-proxy/conv/<会话ID>/v1`（**不带 27 个工具菜单**、**静态前缀命中 Prefix Cache**、**紧凑管道符 DSL 省 70% 输出**）；
-   * 45 秒静默断流熔断 + **超时自动对半拆批** + **100% 纯代码 0-Token 铁面质检** + 仅对出错行微批自愈重试 + 蓝图同义词 0-Token 自动归一化；
+   * 按 `8` 行小批（受纯需求 `1000` 字上限自动缩批保护）切成 6 批，开启 **6 路 SSE 流式并发**直连本地代理 `/llm-proxy/conv/<会话ID>/v1`（**不带 27 个工具菜单**、**静态前缀命中 Prefix Cache**、**紧凑管道符协议省 70% 输出**）；
+   * 45 秒静默超时中断 + **超时自动对半拆批** + **100% 纯代码规则强校验** + 仅对出错行微批重跑 + 蓝图同义词纯代码自动归一化；
    * 强制用客户原始 2-7 列覆盖锁死落盘 `state/cosmic_rows.json`，并跑全表 `validateCosmic` 确认 `PASS`；
-   * 期间 `server.ts` 每 1.2 秒读 `state/turbo_progress.json` 通过 SSE 向网页推实时进度条，同时代理实时推 4 处 Token 跳字。
+   * 期间 `server.ts` 每 1.2 秒读 `state/batch_progress.json` 通过 SSE 向网页推实时进度条，同时代理实时推 4 处 Token 跳字。
 6. **导出与弹出下载卡片**：主控调 `excel_export_cosmic` 保留原多 Sheet 样式导出 `outputs/COSMIC_xxx_v1.xlsx` → OpenCode 通过事件流通知 `:3300` 该工具已完成 → `server.ts` 立刻通过 SSE 推送绿色下载卡片到网页（可继续一键点选气泡表单接力生成 Word 需求文档和架构图）。
 
 ---
@@ -216,8 +216,8 @@ sfpm-opencode-studio/
 
 * **Q1：是每个会话一个 MCP，还是每个 Agent 一个 MCP？**
   答：**每个会话共享 1 个 MCP 进程**，会话内所有 7 个 Agent 共用这 1 个进程；删除会话时先关闭该进程再删目录。
-* **Q2：为什么不专门再加一个子 Agent 来启动 `cosmic_turbo_generate`？**
-  答：启动 Turbo 只是“按一下开关”，多套一层子 Agent 传话会白烧几千 Token 工具菜单税和多跑 2 轮对话，没有额外智能收益；只有需要独立思考和隔离上下文的岗位才设子 Agent。
+* **Q2：为什么不专门再加一个子 Agent 来启动 `cosmic_batch_generate`？**
+  答：启动批量并发生成只是调用一次工具，多套一层子 Agent 传话会白烧几千 Token 的工具定义开销并多跑 2 轮对话，没有额外智能收益；只有需要独立思考和隔离上下文的岗位才设子 Agent。
 * **Q3：0-Token 铁面质检（`validateCosmic`）是调大模型检查的吗？**
   答：**不是，100% 纯 TypeScript 代码检查**（几毫秒、0 费用），逐行核对零漏行、原文未篡改、7 列非空、`E/R/W/X` 合法、每过程含 `E` 且 `>= 2` 条子过程、无完全重复行。
 * **Q4：6 个子 Agent 对主控来说是什么？**

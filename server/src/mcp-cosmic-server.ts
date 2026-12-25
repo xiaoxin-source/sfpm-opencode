@@ -17,7 +17,7 @@ import {
   splitBatches,
   validateCosmic,
 } from './cosmic-engine.js';
-import { turboGenerateCosmic } from './cosmic-turbo.js';
+import { batchGenerateCosmic } from './cosmic-batch.js';
 import {
   picPlanTasks,
   picPublishBundle,
@@ -253,8 +253,8 @@ server.tool(
 );
 
 server.tool(
-  'cosmic_turbo_generate',
-  '【中大表主力推荐：16-5000+ 行高并发涡轮生成引擎】在已提取 state/input_rows.json（及可选由 cosmic-architect 生成 state/blueprint.json）后调用：内部直接启动高并发异步 Worker 池（无子 Agent 多轮工具税、100% 静态前缀命中 DeepSeek Prefix Cache、紧凑两级管道符 DSL 省 70% 输出 Token、行级 SHA-256 指纹增量缓存支持断点续跑与改表 0 Token 命中、单行自愈重试），一步完成全表生成、锁列拼合与 cosmic_validate 强校验闭环！',
+  'cosmic_batch_generate',
+  '【中大表主力推荐：16-5000+ 行 COSMIC 并发批量生成引擎】在已提取 state/input_rows.json（及可选由 cosmic-architect 生成 state/blueprint.json）后调用：内部直接启动并发异步任务池（无子 Agent 多轮工具调用开销、静态前缀命中服务端 Prefix Cache、紧凑两级管道符协议节省约 70% 输出 Token、行级 SHA-256 指纹增量缓存支持断点续跑与改表复用、异常行自动微批重跑），一步完成全表生成、源列锁定拼合与 cosmic_validate 强校验！',
   {
     concurrency: z
       .number()
@@ -271,7 +271,7 @@ server.tool(
       .max(40)
       .optional()
       .default(8)
-      .describe('每批处理的需求行数，默认 8（管道符 DSL 下单批仅约 1K 输出、20-35 秒即返，永不撞长超时）'),
+      .describe('每批处理的需求行数，默认 8（紧凑管道符协议下单批约 1K 输出、20-35 秒即返，避免长超时）'),
     fillEmptySourceColumns: z
       .boolean()
       .optional()
@@ -291,7 +291,7 @@ server.tool(
   },
   async ({ concurrency, batchSize, fillEmptySourceColumns, customInstruction, bypassCache }) => {
     try {
-      const res = await turboGenerateCosmic(workspaceDir, {
+      const res = await batchGenerateCosmic(workspaceDir, {
         concurrency,
         batchSize,
         fillEmptySourceColumns,
@@ -517,7 +517,7 @@ server.tool(
 
 server.tool(
   'req_plan_sections',
-  '按确认后的需求文档参数构建全书章节目录树（state/req_outline.json、state/req_sections.json），零幻觉提取叶子章节的原始展示明细表 displayRows，并按 batchSize 切分待撰写章节批次 state/req_batches_in/req_batch_XX.json。',
+  '按确认后的需求文档参数构建全书章节目录树（state/req_outline.json、state/req_sections.json），直接从源表原样提取叶子章节的展示明细表 displayRows，并按 batchSize 切分待撰写章节批次 state/req_batches_in/req_batch_XX.json。',
   {
     excelPath: z.string().optional().describe('数据源 Excel 路径，或 "latest_cosmic"'),
     templatePath: z

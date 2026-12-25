@@ -25,14 +25,14 @@ interface CacheFilePayload {
   entries: Record<string, CacheEntryRecord>;
 }
 
-export interface TurboGenerateParams {
+export interface BatchGenerateParams {
   /** 并发请求路数，默认 6（范围 1-32，兼顾吞吐与内网代理/账号限流稳定） */
   concurrency?: number;
-  /** 每批处理的需求行数，默认 8（范围 2-40，配合紧凑管道符 DSL 单批仅约 1K 输出，20-35 秒即返回，不撞长超时） */
+  /** 每批处理的需求行数，默认 8（范围 2-40，配合紧凑管道符协议单批仅约 1K 输出，20-35 秒即返回，不撞长超时） */
   batchSize?: number;
   /** 单批最大输入字符数兜底，默认 3500（防止超长单行需求撑爆单批输出） */
   maxBatchChars?: number;
-  /** 单批纯需求描述字数上限，默认 1000（自动挡：短需求跑满 8 行/批，300 字以上长复杂需求自动缩至 3-4 行/批） */
+  /** 单批纯需求描述字数上限，默认 1000（动态分批：短需求跑满 8 行/批，300 字以上长复杂需求自动缩至 3-4 行/批） */
   maxBatchReqChars?: number;
   /** 当源表第 2-7 列存在空列（如功能用户或功能用户需求为空）且用户允许 AI 补全时设为 true */
   fillEmptySourceColumns?: boolean;
@@ -50,11 +50,11 @@ export interface TurboGenerateParams {
   cacheFilePath?: string;
   /** 单次 HTTP 请求硬超时毫秒数，默认 120000 (2 分钟) */
   requestTimeoutMs?: number;
-  /** 流式响应静默断流超时毫秒数，默认 45000 (连续 45 秒无新 token 吐出才熔断) */
+  /** 流式响应静默断流超时毫秒数，默认 45000 (连续 45 秒无新 token 吐出才超时中断) */
   idleTimeoutMs?: number;
 }
 
-export interface TurboGenerateResult {
+export interface BatchGenerateResult {
   status: 'PASS' | 'FAIL';
   savedTo: string;
   totalInputRows: number;
@@ -385,9 +385,9 @@ function resolveDefaultCacheFilePath(workspaceDir: string, explicitPath?: string
   if (explicitPath) return path.resolve(explicitPath);
   if (process.env.SFPM_CACHE_FILE) return path.resolve(process.env.SFPM_CACHE_FILE);
   if (process.env.SFPM_DATA_DIR) {
-    return path.join(path.resolve(process.env.SFPM_DATA_DIR), 'cache', 'cosmic_turbo_cache_v1.json');
+    return path.join(path.resolve(process.env.SFPM_DATA_DIR), 'cache', 'cosmic_batch_cache_v1.json');
   }
-  return path.join(path.resolve(workspaceDir), 'state', 'cosmic_turbo_cache_v1.json');
+  return path.join(path.resolve(workspaceDir), 'state', 'cosmic_batch_cache_v1.json');
 }
 
 class CosmicRowHashCache {
@@ -463,7 +463,7 @@ class CosmicRowHashCache {
  * 构建 100% 静态的 System Prompt（不含任何批次号或动态时间戳），
  * 确保多批次高并发时 100% 命中 DeepSeek Prefix Cache / vLLM KV Cache！
  */
-export function buildTurboSystemPrompt(params: {
+export function buildBatchSystemPrompt(params: {
   blueprint: CosmicBlueprint | null;
   fillEmptySourceColumns: boolean;
   customInstruction?: string;
@@ -553,7 +553,7 @@ function formatCompactInputRow(row: CosmicSourceRow): string {
   return `#${row.sequenceNumber} | 模块:${modPath || '默认模块'} | 用户:${user} | 需求:${req}${extras ? ` | 补充:${extras}` : ''}`;
 }
 
-function buildTurboUserPrompt(rows: CosmicSourceRow[], retryFeedback?: string[]): string {
+function buildBatchUserPrompt(rows: CosmicSourceRow[], retryFeedback?: string[]): string {
   const header = `请严格按管道符协议拆解以下 ${rows.length} 条需求（必须完整覆盖序号：${rows.map((r) => `#${r.sequenceNumber}`).join(', ')}，只输出协议内容）：`;
   const body = rows.map(formatCompactInputRow).join('\n');
   if (retryFeedback && retryFeedback.length > 0) {
@@ -703,7 +703,7 @@ export function normalizeSynonymDataGroups(
 
 function resolveLlmConfig(
   workspaceDir: string,
-  params: TurboGenerateParams,
+  params: BatchGenerateParams,
 ): { endpointUrl: string; apiKey: string; model: string } {
   let baseUrl = (params.llmBaseUrl || process.env.SFPM_LLM_PROXY_BASE_URL || '').trim();
   let apiKey = (params.apiKey || process.env.SFPM_LLM_PROXY_API_KEY || 'sfpm-studio-local-proxy').trim();
@@ -744,16 +744,16 @@ function resolveLlmConfig(
   };
 }
 
-class TurboTimeoutError extends Error {
+class BatchTimeoutError extends Error {
   readonly isTimeout = true;
   constructor(message: string) {
     super(message);
-    this.name = 'TurboTimeoutError';
+    this.name = 'BatchTimeoutError';
   }
 }
 
 function isTimeoutErr(err: unknown): boolean {
-  if (err instanceof TurboTimeoutError) return true;
+  if (err instanceof BatchTimeoutError) return true;
   const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
   return /abort|timeout|timed out/i.test(msg);
 }
@@ -761,11 +761,11 @@ function isTimeoutErr(err: unknown): boolean {
 /**
  * 走流式 SSE（stream: true）调用大模型并带「静默断流检测 + 硬超时」：
  * - 只要模型还在持续吐字（含 reasoning_content），绝不误杀；
- * - 连续 idleTimeoutMs（默认 45s）无字节到达则快速熔断；
- * - 遇到超时绝不原地重试 3 次，而是立刻抛出 TurboTimeoutError 交由上层自动对半拆批！
+ * - 连续 idleTimeoutMs（默认 45s）无字节到达则及时中断；
+ * - 遇到超时绝不原地重试 3 次，而是立刻抛出 BatchTimeoutError 交由上层自动对半拆批！
  * - 同时向下兼容直接返回 application/json 非流式响应的代理或测试桩。
  */
-async function callTurboChatCompletion(params: {
+async function callBatchChatCompletion(params: {
   endpointUrl: string;
   apiKey: string;
   model: string;
@@ -886,7 +886,7 @@ async function callTurboChatCompletion(params: {
     } catch (err) {
       if (timedOutReason || isTimeoutErr(err)) {
         // Timeout must NOT be retried 3x on the same oversized batch; fail fast so caller halves the batch!
-        throw new TurboTimeoutError(timedOutReason || (err instanceof Error ? err.message : String(err)));
+        throw new BatchTimeoutError(timedOutReason || (err instanceof Error ? err.message : String(err)));
       }
       lastErr = err;
       if (attempt < maxTransientAttempts) {
@@ -921,17 +921,17 @@ async function runConcurrentPool<T>(
 }
 
 /**
- * 高并发 COSMIC 涡轮批处理引擎：
- * - 行级 SHA-256 指纹增量缓存（断点续跑 & 改表重传 0 Token 秒命中）
+ * COSMIC 并发批量生成引擎：
+ * - 行级 SHA-256 指纹增量缓存（断点续跑与改表重传直接复用未改动行）
  * - 同批次内相同内容去重复用（1 次推理多行共享）
- * - 100% 静态前缀 System Prompt（最大化命中 DeepSeek Prefix Cache / vLLM KV Cache）
- * - 紧凑两级管道符 DSL（砍掉 70% JSON 冗余输出，单批稳装 25-40 行不截断）
- * - 异步高并发 Worker 池 + 单行/微批精准自愈重试 + 全表确定性校验落盘
+ * - 100% 静态前缀 System Prompt（命中模型服务端 Prefix Cache / KV Cache）
+ * - 紧凑两级管道符协议（减少约 70% JSON 冗余输出，单批高效稳定）
+ * - 异步并发任务池 + 失败行微批自动重跑 + 全表规则校验落盘
  */
-export async function turboGenerateCosmic(
+export async function batchGenerateCosmic(
   workspaceDir: string,
-  params: TurboGenerateParams = {},
-): Promise<TurboGenerateResult> {
+  params: BatchGenerateParams = {},
+): Promise<BatchGenerateResult> {
   const startedAt = Date.now();
   const sourceRows = loadInputRows(workspaceDir);
   if (sourceRows.length === 0) {
@@ -947,7 +947,7 @@ export async function turboGenerateCosmic(
   const bypassCache = Boolean(params.bypassCache);
   const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 120000);
   const idleTimeoutMs = Math.max(10000, params.idleTimeoutMs ?? 45000);
-  const runId = `turbo_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+  const runId = `batch_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
 
   const blueprint = loadBlueprintIfExists(workspaceDir);
   const bpFingerprint = computeBlueprintFingerprint(blueprint, customInstruction);
@@ -995,7 +995,7 @@ export async function turboGenerateCosmic(
   let retriedRowCount = 0;
   const stateDir = path.join(workspaceDir, 'state');
   fs.mkdirSync(stateDir, { recursive: true });
-  const progressPath = path.join(stateDir, 'turbo_progress.json');
+  const progressPath = path.join(stateDir, 'batch_progress.json');
 
   const writeProgress = (phase: string, totalBatches: number, completedBatches: number, note?: string) => {
     try {
@@ -1032,7 +1032,7 @@ export async function turboGenerateCosmic(
 
   if (uniqueUncachedRows.length > 0) {
     const llmCfg = resolveLlmConfig(workspaceDir, params);
-    const systemPrompt = buildTurboSystemPrompt({
+    const systemPrompt = buildBatchSystemPrompt({
       blueprint,
       fillEmptySourceColumns,
       customInstruction,
@@ -1063,11 +1063,11 @@ export async function turboGenerateCosmic(
 
     // Helper: process one batch; if it hits a timeout and has > 2 rows, auto-halve instead of blind retrying!
     const processPrimaryChunk = async (chunkRows: CosmicSourceRow[], depth = 0): Promise<void> => {
-      const userPrompt = buildTurboUserPrompt(chunkRows);
+      const userPrompt = buildBatchUserPrompt(chunkRows);
       let rawOutput = '';
       try {
         llmRequestCount++;
-        rawOutput = await callTurboChatCompletion({
+        rawOutput = await callBatchChatCompletion({
           ...llmCfg,
           systemPrompt,
           userPrompt,
@@ -1119,7 +1119,7 @@ export async function turboGenerateCosmic(
       writeProgress('running_primary_batches', totalBatches, completedBatches);
     });
 
-    // Step 3: Targeted micro-batch self-healing retries (up to 2 rounds, 3 rows then 1 row)
+    // Step 3: Targeted micro-batch retries for failed rows (up to 2 rounds, 3 rows then 1 row)
     for (let retryRound = 1; retryRound <= 2 && failedMap.size > 0; retryRound++) {
       const pendingFailures = Array.from(failedMap.values());
       if (retryRound === 1) {
@@ -1133,19 +1133,19 @@ export async function turboGenerateCosmic(
 
       let retryCompleted = 0;
       writeProgress(
-        `self_healing_retry_round_${retryRound}`,
+        `retry_round_${retryRound}`,
         totalBatches,
         completedBatches,
-        `第 ${retryRound} 轮自愈微批 0/${retryBatches.length}`,
+        `第 ${retryRound} 轮失败行重跑 0/${retryBatches.length}`,
       );
 
       await runConcurrentPool(retryBatches, concurrency, async (chunk) => {
         const chunkRows = chunk.map((c) => c.row);
         const feedback = chunk.flatMap((c) => c.errors.slice(0, 3));
-        const userPrompt = buildTurboUserPrompt(chunkRows, feedback);
+        const userPrompt = buildBatchUserPrompt(chunkRows, feedback);
         try {
           llmRequestCount++;
-          const rawOutput = await callTurboChatCompletion({
+          const rawOutput = await callBatchChatCompletion({
             ...llmCfg,
             systemPrompt,
             userPrompt,
@@ -1172,10 +1172,10 @@ export async function turboGenerateCosmic(
           retryCompleted++;
           rowCache.flush();
           writeProgress(
-            `self_healing_retry_round_${retryRound}`,
+            `retry_round_${retryRound}`,
             totalBatches,
             completedBatches,
-            `第 ${retryRound} 轮自愈微批 ${retryCompleted}/${retryBatches.length}`,
+            `第 ${retryRound} 轮失败行重跑 ${retryCompleted}/${retryBatches.length}`,
           );
         }
       });
@@ -1189,7 +1189,7 @@ export async function turboGenerateCosmic(
         .map((f) => f.errors.join('；'))
         .join(' | ');
       throw new Error(
-        `Turbo 并发生成在 2 轮自愈重试后仍有 ${failedMap.size}/${sourceRows.length} 行未通过校验（已完成的行已自动写入增量缓存，可直接再次调用断点续跑）。错误详情：${sampleErrs}`,
+        `COSMIC 并发批量生成在 2 轮重试后仍有 ${failedMap.size}/${sourceRows.length} 行未通过校验（已完成的行已自动写入增量缓存，可直接再次调用断点续跑）。错误详情：${sampleErrs}`,
       );
     }
   }

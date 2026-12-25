@@ -22,11 +22,11 @@ import {
   validateCosmic,
 } from '../src/cosmic-engine.js';
 import {
+  batchGenerateCosmic,
   groupRowsIntoModuleBatches,
   normalizeSynonymDataGroups,
   parseCosmicPipeDsl,
-  turboGenerateCosmic,
-} from '../src/cosmic-turbo.js';
+} from '../src/cosmic-batch.js';
 import { validateDiagramCode } from '../src/diagram-engine.js';
 import {
   createSampleRequirementTemplateDocx,
@@ -940,7 +940,7 @@ test('4. Non-standard user edge cases: empty cols 6-7 auto-fill, partial COSMIC 
   }
 });
 
-test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt invariance, self-healing retry, shifted-row hash cache & proxy Token accounting', async () => {
+test('5. COSMIC Concurrent Batch Engine: Pipe DSL parser, Prefix-Cache prompt invariance, micro-batch retry, shifted-row hash cache & proxy Token accounting', async () => {
   // 5a. Resilient Pipe DSL parser checks (markdown fences, full-width pipes, @FILL, multi-process per sequence)
   const sampleDsl = [
     '```text',
@@ -1023,7 +1023,7 @@ test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt inv
   assert.equal(synItems[1].dataGroup, '登记端口白名单');
 
   // 5b. Launch mock upstream LLM + real Studio local proxy (:0) to verify concurrency, static prefix, retry & Token stats
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-turbo-test-'));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-batch-test-'));
   let inFlight = 0;
   let maxInFlight = 0;
   let upstreamCalls = 0;
@@ -1084,14 +1084,14 @@ test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt inv
       for (const part of chunksOut) {
         res.write(
           `data: ${JSON.stringify({
-            id: `mock-turbo-${upstreamCalls}`,
+            id: `mock-batch-${upstreamCalls}`,
             choices: [{ index: 0, delta: { content: part }, finish_reason: null }],
           })}\n\n`,
         );
       }
       res.write(
         `data: ${JSON.stringify({
-          id: `mock-turbo-${upstreamCalls}`,
+          id: `mock-batch-${upstreamCalls}`,
           choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
           usage: {
             prompt_tokens: 500,
@@ -1107,7 +1107,7 @@ test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt inv
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
-          id: `mock-turbo-${upstreamCalls}`,
+          id: `mock-batch-${upstreamCalls}`,
           choices: [{ index: 0, message: { role: 'assistant', content: fullContent }, finish_reason: 'stop' }],
           usage: {
             prompt_tokens: 500,
@@ -1140,16 +1140,16 @@ test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt inv
       isDefault: true,
     });
 
-    const conv = studio.store.createConversation({ title: 'Turbo 60行压测' });
+    const conv = studio.store.createConversation({ title: '并发批量 60行压测' });
     const { workspaceDir } = studio.store.prepareWorkspace(conv.id, studioBaseUrl);
-    const cacheFile = path.join(tmpRoot, 'shared_turbo_cache.json');
+    const cacheFile = path.join(tmpRoot, 'shared_batch_cache.json');
 
     // Create a 60-row Excel + blueprint
     const excel60 = path.join(workspaceDir, 'uploads', '网关60行大表.xlsx');
     await buildMultiSheet14ColExcel(excel60, 60);
     const ins60 = inspectExcel(workspaceDir, 'uploads/网关60行大表.xlsx');
     assert.equal(ins60.totalDataRows, 60);
-    assert.equal(ins60.isLargeTable, false, '60 行属于 16-100 行中型表，应直接走 Turbo 不弹超大表拦截');
+    assert.equal(ins60.isLargeTable, false, '60 行属于 16-100 行中型表，应直接走并发批量生成不弹超大表拦截');
     assert.equal(ins60.recommendedStrategy, 'multi_agent_batched');
 
     extractInputRows(workspaceDir, { excelPath: 'uploads/网关60行大表.xlsx', columns: '2-7' });
@@ -1162,8 +1162,8 @@ test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt inv
       granularityRules: ['标准 E+R+W+X 拆解'],
     });
 
-    // Run 1: Cold cache -> 60 rows / batchSize 10 = 6 primary batches at concurrency 6 + 1 micro-batch self-healing retry!
-    const run1 = await turboGenerateCosmic(workspaceDir, {
+    // Run 1: Cold cache -> 60 rows / batchSize 10 = 6 primary batches at concurrency 6 + 1 micro-batch retry!
+    const run1 = await batchGenerateCosmic(workspaceDir, {
       concurrency: 6,
       batchSize: 10,
       cacheFilePath: cacheFile,
@@ -1172,7 +1172,7 @@ test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt inv
     assert.equal(run1.totalInputRows, 60);
     assert.equal(run1.totalOutputRows, 240);
     assert.equal(run1.cacheHitRows, 0);
-    assert.equal(run1.retriedRowCount, 2, '应精准定位并仅自愈重试故障的 2 行');
+    assert.equal(run1.retriedRowCount, 2, '应精准定位并仅重跑故障的 2 行');
     assert.ok(maxInFlight >= 3, `应真正并发执行 Worker 池 (实测最大并发=${maxInFlight})`);
     assert.equal(
       seenSystemPrompts.size,
@@ -1187,7 +1187,7 @@ test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt inv
 
     // Run 2: Warm cache on exact same 60 rows -> 0 LLM calls!
     const callsBeforeRun2 = upstreamCalls;
-    const run2 = await turboGenerateCosmic(workspaceDir, {
+    const run2 = await batchGenerateCosmic(workspaceDir, {
       concurrency: 6,
       batchSize: 10,
       cacheFilePath: cacheFile,
@@ -1224,7 +1224,7 @@ test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt inv
 
     extractInputRows(workspaceDir, { excelPath: 'uploads/网关61行插入修改版.xlsx', columns: '2-7' });
     const callsBeforeRun3 = upstreamCalls;
-    const run3 = await turboGenerateCosmic(workspaceDir, {
+    const run3 = await batchGenerateCosmic(workspaceDir, {
       concurrency: 6,
       batchSize: 10,
       cacheFilePath: cacheFile,
@@ -1235,7 +1235,7 @@ test('5. Turbo High-Concurrency Engine: Pipe DSL parser, Prefix-Cache prompt inv
     assert.equal(run3.llmGeneratedRows, 2, '仅对新增的 1 行与修改的 1 行发起增量推理');
     assert.equal(upstreamCalls - callsBeforeRun3, 1, '2 条增量行仅需 1 次微批 LLM 请求');
 
-    const exported = await exportCosmicExcel(workspaceDir, { note: 'Turbo 61行增量导出' });
+    const exported = await exportCosmicExcel(workspaceDir, { note: '并发批量 61行增量导出' });
     assert.equal(exported.stats?.totalCfp, 244);
   } finally {
     studio.httpServer.close();

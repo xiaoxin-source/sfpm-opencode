@@ -998,7 +998,7 @@ onMounted(async () => {
             <div class="agent-flow-grid">
               <div class="agent-flow-box">
                 <div class="agent-flow-name">主控：sfpm-orchestrator</div>
-                <div class="agent-flow-text">全能交付总管：跨阶段资产识别、缺件提醒、推荐参数确认、上下游变更同步联动</div>
+                <div class="agent-flow-text">主控协调器：跨阶段资产识别、缺件提醒、推荐参数确认、上下游变更同步联动</div>
               </div>
               <div class="agent-flow-box">
                 <div class="agent-flow-name">分队1：COSMIC 度量组</div>

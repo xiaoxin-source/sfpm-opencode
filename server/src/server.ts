@@ -756,12 +756,12 @@ export function createStudioServer(params: {
           ]);
 
           const turnStartedAtMs = Date.now();
-          const turboProgressPath = path.join(workspaceDir, 'state', 'turbo_progress.json');
-          let lastTurboProgressSig = '';
-          const syncTurboProgressTrace = () => {
-            if (!fs.existsSync(turboProgressPath)) return;
+          const batchProgressPath = path.join(workspaceDir, 'state', 'batch_progress.json');
+          let lastBatchProgressSig = '';
+          const syncBatchProgressTrace = () => {
+            if (!fs.existsSync(batchProgressPath)) return;
             try {
-              const prog = JSON.parse(fs.readFileSync(turboProgressPath, 'utf8')) as {
+              const prog = JSON.parse(fs.readFileSync(batchProgressPath, 'utf8')) as {
                 runId?: string;
                 startedAtMs?: number;
                 phase?: string;
@@ -777,27 +777,27 @@ export function createStudioServer(params: {
               };
               if (!prog || !prog.startedAtMs || prog.startedAtMs < turnStartedAtMs - 1000) return;
               const sig = `${prog.runId}|${prog.phase}|${prog.completedSequences}|${prog.completedBatches}|${prog.note}|${prog.updatedAt}`;
-              if (sig === lastTurboProgressSig) return;
-              lastTurboProgressSig = sig;
+              if (sig === lastBatchProgressSig) return;
+              lastBatchProgressSig = sig;
 
               const doneRows = prog.completedSequences ?? 0;
               const totalRows = prog.totalInputRows ?? 0;
               const sec = Math.max(1, Math.round((prog.elapsedMs ?? 0) / 1000));
               const isDone = prog.phase === 'completed';
               const phaseLabel = isDone
-                ? `✅ Turbo 高并发引擎：${doneRows}/${totalRows} 行全部完成（耗时 ${sec}s）`
-                : prog.phase?.startsWith('self_healing')
-                  ? `🔧 Turbo 自愈修复中：已完成 ${doneRows}/${totalRows} 行（${prog.note || '微批修复'}，已耗时 ${sec}s）`
-                  : `⚡ Turbo 高并发生成中：已完成 ${doneRows}/${totalRows} 行（第 ${prog.completedBatches ?? 0}/${prog.totalBatches ?? 0} 批，已耗时 ${sec}s）`;
+                ? `✅ COSMIC 并发批量生成完成：${doneRows}/${totalRows} 行全部完成（耗时 ${sec}s）`
+                : prog.phase?.startsWith('retry_round_')
+                  ? `🔧 COSMIC 失败行重跑中：已完成 ${doneRows}/${totalRows} 行（${prog.note || '微批重跑'}，已耗时 ${sec}s）`
+                  : `⚡ COSMIC 并发批量生成中：已完成 ${doneRows}/${totalRows} 行（第 ${prog.completedBatches ?? 0}/${prog.totalBatches ?? 0} 批，已耗时 ${sec}s）`;
               const detailParts = [
                 `缓存命中 ${prog.cacheHitRows ?? 0} 行`,
                 `模型请求 ${prog.llmRequestCount ?? 0} 次`,
                 ...(prog.note ? [prog.note] : []),
               ];
               const trace: TraceEventItem = {
-                id: `turbo_live_${prog.runId || 'current'}`,
+                id: `batch_live_${prog.runId || 'current'}`,
                 kind: 'tool',
-                toolName: 'cosmic_turbo_generate',
+                toolName: 'cosmic_batch_generate',
                 title: phaseLabel,
                 outputPreview: detailParts.join(' · '),
                 status: isDone ? 'completed' : 'running',
@@ -815,7 +815,7 @@ export function createStudioServer(params: {
             }
           };
 
-          const turboPollTimer = setInterval(syncTurboProgressTrace, 1200);
+          const batchPollTimer = setInterval(syncBatchProgressTrace, 1200);
           let finalReply = '';
           try {
             finalReply = await bridge.executeTurnWithLiveStream({
@@ -844,9 +844,9 @@ export function createStudioServer(params: {
                 },
               },
             });
-            syncTurboProgressTrace();
+            syncBatchProgressTrace();
           } finally {
-            clearInterval(turboPollTimer);
+            clearInterval(batchPollTimer);
           }
 
           syncNewArtifactsAndCards();

@@ -417,7 +417,7 @@ export function inspectExcel(workspaceDir: string, excelPath: string, sheetName?
   }
   if (isLargeTable) {
     attentionNotes.push(
-      `数据量较大（共 ${totalRows} 行 > 100 行），建议先向用户确认是直接启动 Turbo 高并发池全量生成，还是先试跑前 15 行/前 2 个模块验证效果`,
+      `数据量较大（共 ${totalRows} 行 > 100 行），建议先向用户确认是直接启动并发批量全量生成，还是先试跑前 15 行/前 2 个模块验证效果`,
     );
   }
 
@@ -428,13 +428,13 @@ export function inspectExcel(workspaceDir: string, excelPath: string, sheetName?
     strategyReason = '上传的 Excel 有效数据为 0 行，无法拆分，请先提醒用户上传含有效需求行的 Excel';
   } else if (isLargeTable) {
     recommendedStrategy = 'large_confirm_first';
-    strategyReason = `有效数据行共 ${totalRows} 行（>100 行），建议先通过选项卡片确认启动 cosmic_turbo_generate 全量高并发生成还是先试跑前 15 行`;
+    strategyReason = `有效数据行共 ${totalRows} 行（>100 行），建议先通过选项卡片确认启动 cosmic_batch_generate 全量并发批量生成还是先试跑前 15 行`;
   } else if (totalRows <= 15) {
     recommendedStrategy = 'small_direct';
-    strategyReason = `有效数据行共 ${totalRows} 行（<=15 行），可直接单次拆解（或调用 cosmic_turbo_generate）并校验导出`;
+    strategyReason = `有效数据行共 ${totalRows} 行（<=15 行），可直接单次拆解（或调用 cosmic_batch_generate）并校验导出`;
   } else {
     recommendedStrategy = 'multi_agent_batched';
-    strategyReason = `有效数据行共 ${totalRows} 行（>15 行），建议先派 cosmic-architect 建立全局蓝图，随后直接调用 cosmic_turbo_generate 启动内置高并发 Worker 池 + 紧凑管道符 DSL + 行级增量缓存一步完成全表生成与强校验`;
+    strategyReason = `有效数据行共 ${totalRows} 行（>15 行），建议先派 cosmic-architect 建立全局蓝图，随后直接调用 cosmic_batch_generate 启动内置并发批量任务池 + 紧凑管道符协议 + 行级增量缓存一步完成全表生成与强校验`;
   }
 
   return {
