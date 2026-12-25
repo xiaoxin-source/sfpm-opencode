@@ -333,8 +333,16 @@ export function validateSingleSequenceItems(
       errors.push(`#${seq} 功能过程「${fp}」仅 1 个子过程（至少需 2 个数据移动）`);
     }
     const seenExact = new Set<string>();
+    const seenMoveType = new Set<string>();
     for (const x of fpItems) {
-      const k = `${String(x.dataMovementType || '').toUpperCase()}::${(x.dataGroup || '').trim()}::${(x.subProcessDesc || '').trim()}`;
+      const m = String(x.dataMovementType || '').trim().toUpperCase();
+      if (VALID_MOVES.has(m)) {
+        if (seenMoveType.has(m)) {
+          errors.push(`#${seq} 功能过程「${fp}」中数据移动类型「${m}」重复出现（同一功能过程内 E/R/W/X 每种类型最多只能出现 1 次）`);
+        }
+        seenMoveType.add(m);
+      }
+      const k = `${m}::${(x.dataGroup || '').trim()}::${(x.subProcessDesc || '').trim()}`;
       if (seenExact.has(k)) {
         errors.push(`#${seq} 功能过程「${fp}」存在完全重复子过程 (${k})`);
       }
@@ -475,10 +483,11 @@ export function buildBatchSystemPrompt(params: {
     '',
     '【核心度量铁律】',
     '1. 零漏行：输入的每个 #序号 都必须输出拆解结果。',
-    '2. 功能过程闭环：每个功能过程名称须为动宾结构，由外部触发事件启动，至少包含 2 个子过程：至少 1 个 E（进入）+ 至少 1 个 R/W/X。',
-    '   - 查询/核验/鉴权类典型为 E + R + X（涉及多独立业务实体核验可含多个不同数据组的 R）；',
-    '   - 新增/修改/删除/办理类典型为 E + R(前置校验,按真实语义) + W + X。',
-    '3. 数据移动红线：仅允许 E / R / W / X；纯内存计算/格式校验不单独算移动；同一功能过程内禁止对完全相同的(移动类型+数据组+子过程描述)重复计点。',
+    '2. 功能过程完整性与移动类型唯一性（硬性红线）：每个功能过程名称须为动宾结构，由外部触发事件启动，包含 2-4 个子过程：必须含 1 个 E（进入）+ 至少 1 个 R/W/X，且【同一功能过程内每种数据移动类型 E / R / W / X 最多只能出现 1 次】！',
+    '   - 严禁在同一个功能过程内出现多个 R、多个 W、多个 E 或多个 X（例如严禁 E+R+R+R+X）；',
+    '   - 若业务上确需查询多个实体，请合并为一条综合读取 R 子过程，或拆分为多个独立的功能过程；',
+    '   - 查询/核验/鉴权类典型为 E + R + X（3 条）；新增/修改/删除/办理类典型为 E + R + W + X（4 条）或 E + W + X（3 条）。',
+    '3. 数据移动红线：仅允许 E / R / W / X；纯内存计算/格式校验不单独算移动；同一功能过程内每种类型 E/R/W/X 仅限 1 条，严禁重复计点。',
     '4. 数据组规范：必须是单一业务概念实体名词（严禁带“表/接口/JSON/报文”等物理后缀，严禁把两个实体用“和/及”拼在一起）；数据属性写 3-6 个关键业务字段，用中文顿号“、”分隔。',
   ];
 

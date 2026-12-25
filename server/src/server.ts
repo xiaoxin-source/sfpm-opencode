@@ -545,14 +545,28 @@ export function createStudioServer(params: {
               artifact,
               docPreview: {
                 totalSections: sections.length,
-                sections: sections.map((s) => ({
-                  sectionId: s.sectionId,
-                  numberLabel: s.numberLabel,
-                  level: s.level,
-                  title: s.title,
-                  content: s.content,
-                  displayRows: s.displayRows.slice(0, 30),
-                })),
+                sections: sections.map((s) => {
+                  const dedupDisplayRows: Array<Record<string, string>> = [];
+                  const seenRowKey = new Set<string>();
+                  for (const r of s.displayRows || []) {
+                    const keys = Object.keys(r);
+                    const vals = keys.map((k) => String(r[k] ?? '').trim());
+                    if (vals.every((v) => !v)) continue;
+                    const sig = vals.join('\u0001');
+                    if (!seenRowKey.has(sig)) {
+                      seenRowKey.add(sig);
+                      dedupDisplayRows.push(r);
+                    }
+                  }
+                  return {
+                    sectionId: s.sectionId,
+                    numberLabel: s.numberLabel,
+                    level: s.level,
+                    title: s.title,
+                    content: s.content,
+                    displayRows: dedupDisplayRows.slice(0, 50),
+                  };
+                }),
               },
             });
             return;

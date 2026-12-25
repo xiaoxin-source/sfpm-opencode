@@ -1489,14 +1489,23 @@ export function validateCosmic(
       }
 
       const seenMoveGroup = new Set<string>();
+      const seenMoveType = new Set<string>();
       for (const x of fpRows) {
-        const key = `${(x.data['数据移动类型'] || '').toUpperCase()}::${(x.data['数据组'] || '').trim()}::${(x.data['子过程描述'] || '').trim()}`;
+        const moveUpper = (x.data['数据移动类型'] || '').trim().toUpperCase();
+        if (moveUpper && seenMoveType.has(moveUpper)) {
+          errors.push(
+            `序号 #${src.sequenceNumber} 功能过程「${fp}」中数据移动类型「${moveUpper}」重复出现（同一功能过程内 E/R/W/X 每种类型最多只能出现 1 次）`,
+          );
+        }
+        if (moveUpper) seenMoveType.add(moveUpper);
+
+        const key = `${moveUpper}::${(x.data['数据组'] || '').trim()}::${(x.data['子过程描述'] || '').trim()}`;
         if (seenMoveGroup.has(key)) {
           errors.push(`序号 #${src.sequenceNumber} 功能过程「${fp}」内存在完全重复的子过程 (${key})`);
         }
         seenMoveGroup.add(key);
 
-        const moveGroupPair = `${(x.data['数据移动类型'] || '').toUpperCase()}::${(x.data['数据组'] || '').trim()}`;
+        const moveGroupPair = `${moveUpper}::${(x.data['数据组'] || '').trim()}`;
         if (seenMoveGroup.has(`PAIR::${moveGroupPair}`)) {
           warnings.push(`序号 #${src.sequenceNumber} 功能过程「${fp}」内对同一数据组重复执行了相同移动类型 (${moveGroupPair})`);
         }

@@ -26,6 +26,7 @@ import {
   groupRowsIntoModuleBatches,
   normalizeSynonymDataGroups,
   parseCosmicPipeDsl,
+  validateSingleSequenceItems,
 } from '../src/cosmic-batch.js';
 import { validateDiagramCode } from '../src/diagram-engine.js';
 import {
@@ -628,7 +629,9 @@ test('3. Real OpenCode 1.19.6 Full Relay E2E: COSMIC -> Ask Options/Template -> 
     for (let i = 0; i < 40; i++) {
       const r = await fetch(`${baseUrl}/api/health`);
       healthJson = await r.json();
-      if (healthJson?.opencode?.healthy) break;
+      if (healthJson?.opencode?.healthy && healthJson?.opencode?.mcpServers?.['sfpm-suite']?.status === 'connected') {
+        break;
+      }
       await new Promise((res) => setTimeout(res, 350));
     }
 
@@ -962,6 +965,56 @@ test('5. COSMIC Concurrent Batch Engine: Pipe DSL parser, Prefix-Cache prompt in
   assert.equal(seq101[0].functionalUser, '系统管理员');
   assert.equal(seq101[0].dataAttributes, '端口号、企业编码、生效日期', '逗号与分号应自动规范化为中文顿号');
   assert.equal(seq101[1].dataGroup, '端口白名单', '应自动剥离“数据表”物理后缀');
+
+  // 5a-1b. Duplicate dataMovementType (e.g. multiple R) inside the same functional process MUST fail validation
+  const dupMoveCheck = validateSingleSequenceItems(
+    {
+      sequenceNumber: 101,
+      excelRowNumber: 2,
+      lockedFields: ['功能用户需求'],
+      data: { 功能用户需求: '测试多R拦截' },
+    },
+    [
+      {
+        sequenceNumber: 101,
+        triggerCondition: '收到请求',
+        functionalProcess: '执行鉴权',
+        subProcessDesc: '接收请求',
+        dataMovementType: 'E',
+        dataGroup: '鉴权请求',
+        dataAttributes: '端口号、签名',
+      },
+      {
+        sequenceNumber: 101,
+        triggerCondition: '收到请求',
+        functionalProcess: '执行鉴权',
+        subProcessDesc: '读取白名单',
+        dataMovementType: 'R',
+        dataGroup: '端口白名单',
+        dataAttributes: '端口号、状态',
+      },
+      {
+        sequenceNumber: 101,
+        triggerCondition: '收到请求',
+        functionalProcess: '执行鉴权',
+        subProcessDesc: '读取EC业务信息',
+        dataMovementType: 'R',
+        dataGroup: 'EC业务信息',
+        dataAttributes: 'EC编码、状态',
+      },
+      {
+        sequenceNumber: 101,
+        triggerCondition: '收到请求',
+        functionalProcess: '执行鉴权',
+        subProcessDesc: '返回结果',
+        dataMovementType: 'X',
+        dataGroup: '鉴权响应',
+        dataAttributes: '结果、状态码',
+      },
+    ],
+  );
+  assert.equal(dupMoveCheck.ok, false, '同一功能过程内出现多个 R 必须被校验拦截');
+  assert.ok(dupMoveCheck.errors.some((e) => e.includes('数据移动类型「R」重复出现')));
 
   // 5a-2. Auto-adaptive batching by pure requirement length (short rows pack 25, long 350-char rows auto-shrink!)
   const longRows = Array.from({ length: 20 }, (_, i) => ({

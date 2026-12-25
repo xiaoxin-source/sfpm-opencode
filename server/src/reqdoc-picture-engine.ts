@@ -714,14 +714,25 @@ export function reqPlanSections(
       };
       const nodeRows = collectRows(node);
 
-      const displayRows =
+      const rawDisplayRows =
         isLeaf && docMode === 'doc1' && displayHeaders.length > 0
           ? nodeRows.map((r) => {
               const d: Record<string, string> = {};
-              for (const h of displayHeaders) d[h] = r[h] ?? '';
+              for (const h of displayHeaders) d[h] = String(r[h] ?? '').trim();
               return d;
             })
           : [];
+      const displayRows: Array<Record<string, string>> = [];
+      const seenDisplayKeys = new Set<string>();
+      for (const rowObj of rawDisplayRows) {
+        const vals = displayHeaders.map((h) => rowObj[h] ?? '');
+        if (vals.every((v) => !v)) continue;
+        const k = vals.join('\u0001');
+        if (!seenDisplayKeys.has(k)) {
+          seenDisplayKeys.add(k);
+          displayRows.push(rowObj);
+        }
+      }
 
       const sourceRecords = generateEnabled
         ? nodeRows.slice(0, 25).map((r) => {
@@ -1035,17 +1046,19 @@ export async function reqExportDocx(
       })
     : {};
 
-  // Load template intro paragraphs if user uploaded a custom .docx template
+  // Load uploaded Word template metadata (use meaningful title only; never dump template sample/placeholder body paragraphs like A/B/C/D/E into output)
   let templateTitle = '';
-  let templateIntroParagraphs: Array<{ text: string; isHeading: boolean }> = [];
   let templateLabel = '系统内置标准模板';
   if (ctx.templatePath && ctx.templatePath !== 'builtin') {
     const absTpl = resolveSafePath(workspaceDir, ctx.templatePath);
     if (fs.existsSync(absTpl)) {
       templateLabel = path.basename(absTpl);
       const extracted = extractDocxTemplateParagraphs(fs.readFileSync(absTpl));
-      templateTitle = extracted.title;
-      templateIntroParagraphs = extracted.introParagraphs;
+      const candidateTitle = (extracted.title || '').trim();
+      // Ignore single-letter or placeholder sample headings (e.g. "A", "B", "1", "标题1")
+      if (candidateTitle.length >= 4 && !/^(?:[A-Za-z]\d*|标题\s*\d*|Heading\s*\d*)$/i.test(candidateTitle)) {
+        templateTitle = candidateTitle;
+      }
     }
   }
 
@@ -1082,18 +1095,6 @@ export async function reqExportDocx(
       spacing: { after: 320 },
     }),
   ];
-
-  // Preserve uploaded Word template's introductory paragraphs (skipping duplicate document title)
-  for (const tp of templateIntroParagraphs) {
-    if (tp.text === docTitle) continue;
-    children.push(
-      new Paragraph({
-        text: tp.text,
-        heading: tp.isHeading ? HeadingLevel.HEADING_1 : undefined,
-        spacing: { before: tp.isHeading ? 220 : 80, after: 100 },
-      }),
-    );
-  }
 
   let embeddedDiagramCount = 0;
   const usedDiagramIds = new Set<string>();
