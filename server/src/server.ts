@@ -36,6 +36,7 @@ interface ActiveTurnContext {
 }
 
 function setCors(res: ServerResponse): void {
+  if (res.headersSent || res.writableEnded) return;
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-File-Name');
@@ -65,6 +66,7 @@ function computeConversationStages(conv: ConversationRecord): {
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  if (res.headersSent || res.writableEnded) return;
   setCors(res);
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -912,38 +914,38 @@ export function createStudioServer(params: {
           },
         });
 
-        const { workspaceDir, configChanged } = store.prepareWorkspace(convId, serverBaseUrl);
-        if (configChanged) {
-          await bridge.disposeWorkspaceInstance(store.getSettings(), workspaceDir);
-        }
-
-        const artifactsBefore = new Set(store.readWorkspaceArtifacts(convId).map((a) => a.id));
-        const optionCardsBefore = new Set(store.readWorkspaceOptionCards(convId).map((c) => c.id));
-
-        const syncNewArtifactsAndCards = () => {
-          const latestArtifacts = store.readWorkspaceArtifacts(convId);
-          for (const art of latestArtifacts) {
-            if (!artifactsBefore.has(art.id)) {
-              artifactsBefore.add(art.id);
-              assistantMsg.artifacts = [...(assistantMsg.artifacts || []), art];
-              if (!conv.artifacts.some((x) => x.id === art.id)) {
-                conv.artifacts.push(art);
-              }
-              sendSse('artifact', { artifact: art });
-            }
-          }
-
-          const latestCards = store.readWorkspaceOptionCards(convId);
-          for (const card of latestCards) {
-            if (!optionCardsBefore.has(card.id)) {
-              optionCardsBefore.add(card.id);
-              assistantMsg.optionCard = card;
-              sendSse('options', { optionCard: card });
-            }
-          }
-        };
-
         try {
+          const { workspaceDir, configChanged } = store.prepareWorkspace(convId, serverBaseUrl);
+          if (configChanged) {
+            await bridge.disposeWorkspaceInstance(store.getSettings(), workspaceDir);
+          }
+
+          const artifactsBefore = new Set(store.readWorkspaceArtifacts(convId).map((a) => a.id));
+          const optionCardsBefore = new Set(store.readWorkspaceOptionCards(convId).map((c) => c.id));
+
+          const syncNewArtifactsAndCards = () => {
+            const latestArtifacts = store.readWorkspaceArtifacts(convId);
+            for (const art of latestArtifacts) {
+              if (!artifactsBefore.has(art.id)) {
+                artifactsBefore.add(art.id);
+                assistantMsg.artifacts = [...(assistantMsg.artifacts || []), art];
+                if (!conv.artifacts.some((x) => x.id === art.id)) {
+                  conv.artifacts.push(art);
+                }
+                sendSse('artifact', { artifact: art });
+              }
+            }
+
+            const latestCards = store.readWorkspaceOptionCards(convId);
+            for (const card of latestCards) {
+              if (!optionCardsBefore.has(card.id)) {
+                optionCardsBefore.add(card.id);
+                assistantMsg.optionCard = card;
+                sendSse('options', { optionCard: card });
+              }
+            }
+          };
+
           if (!conv.opencodeSessionId) {
             conv.opencodeSessionId = await bridge.createSession(
               store.getSettings(),
@@ -1180,9 +1182,13 @@ export function createStudioServer(params: {
 
       sendJson(res, 404, { error: `Not Found: ${method} ${pathname}` });
     } catch (err) {
-      sendJson(res, 500, {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[sfpm-opencode-studio] HTTP 请求异常 (${method} ${pathname}):`, msg);
+      if (!res.headersSent && !res.writableEnded) {
+        sendJson(res, 500, { error: msg });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 

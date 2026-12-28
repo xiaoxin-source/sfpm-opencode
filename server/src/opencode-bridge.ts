@@ -247,12 +247,15 @@ export async function forwardModelProxyRequest(params: {
     let completionTextAcc = '';
 
     const reader = upstream.body.getReader();
+    let streamInterrupted = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value) {
-          res.write(Buffer.from(value));
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(Buffer.from(value));
+          }
           const chunkStr = decoder.decode(value, { stream: true });
           if (isEventStream) {
             sseBuffer += chunkStr;
@@ -285,8 +288,19 @@ export async function forwardModelProxyRequest(params: {
           }
         }
       }
+    } catch (streamErr) {
+      streamInterrupted = true;
+      await reader.cancel().catch(() => {});
+      if (!clientAbort.signal.aborted && !res.destroyed && !res.writableEnded) {
+        const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+        console.error(`[sfpm-opencode-studio] 模型流式转发中断 (${profile.modelId}):`, msg);
+      }
     } finally {
       if (!res.writableEnded) res.end();
+    }
+
+    if (streamInterrupted) {
+      return;
     }
 
     if (upstream.ok && onUsage) {
