@@ -48,6 +48,7 @@ import {
   workspaceListAssets,
 } from '../src/reqdoc-picture-engine.js';
 import { createStudioServer } from '../src/server.js';
+import { StudioStore } from '../src/store.js';
 import { COSMIC_TEMPLATE_14_HEADERS } from '../src/types.js';
 
 async function buildMultiSheet14ColExcel(filePath: string, rowCount = 15): Promise<void> {
@@ -1486,6 +1487,61 @@ test('5. COSMIC Concurrent Batch Engine: Pipe DSL parser, Prefix-Cache prompt in
       const cacheReader = new CosmicRowHashCache(sharedMultiCachePath);
       assert.ok(cacheReader.get('hash_session_a', 1), '会话 A 写入的缓存不应被并发的会话 B 覆盖丢失');
       assert.ok(cacheReader.get('hash_session_b', 2), '会话 B 写入的缓存应完整保留');
+
+      // 5i. Verify .opencode deps seed auto-harvest, junction pre-seeding, and safe conversation deletion
+      const seedTestRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-studio-seed-test-'));
+      try {
+        const seedServerRoot = path.join(seedTestRoot, 'server');
+        fs.mkdirSync(seedServerRoot, { recursive: true });
+        const seedStore = new StudioStore(seedServerRoot);
+
+        // Simulate an existing healthy workspace (like on company PC before upgrade)
+        const existingConv = seedStore.createConversation({ title: '存量健康会话' });
+        const existingWs = seedStore.getWorkspaceDir(existingConv.id);
+        const existingPluginDir = path.join(existingWs, '.opencode', 'node_modules', '@opencode-ai', 'plugin');
+        fs.mkdirSync(existingPluginDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(existingWs, '.opencode', 'package.json'),
+          JSON.stringify({ dependencies: { '@opencode-ai/plugin': '1.19.6' } }),
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(existingWs, '.opencode', 'package-lock.json'),
+          JSON.stringify({ name: 'opencode-ws', lockfileVersion: 3 }),
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(existingPluginDir, 'package.json'),
+          JSON.stringify({ name: '@opencode-ai/plugin', version: '1.19.6' }),
+          'utf8',
+        );
+
+        // Prepare a brand-new conversation workspace -> should harvest seed & pre-seed via junction
+        const freshConv = seedStore.createConversation({ title: '新会话离线启动测试' });
+        const { workspaceDir: freshWs } = seedStore.prepareWorkspace(freshConv.id, 'http://127.0.0.1:4390');
+        assert.ok(
+          fs.existsSync(path.join(seedStore.opencodeDepsSeedDir, 'node_modules', '@opencode-ai', 'plugin', 'package.json')),
+          '应自动从存量健康工作区提取共享依赖种子到 opencode-deps-seed',
+        );
+        assert.ok(
+          fs.existsSync(path.join(freshWs, '.opencode', 'package.json')),
+          '新会话工作区应预置 .opencode/package.json',
+        );
+        assert.ok(
+          fs.existsSync(path.join(freshWs, '.opencode', 'node_modules', '@opencode-ai', 'plugin', 'package.json')),
+          '新会话工作区应预置 .opencode/node_modules 依赖',
+        );
+
+        // Delete the seeded conversation -> must remove workspace cleanly WITHOUT harming shared seed
+        assert.equal(seedStore.deleteConversation(freshConv.id), true);
+        assert.equal(fs.existsSync(freshWs), false, '删除会话后工作区目录应被清理');
+        assert.ok(
+          fs.existsSync(path.join(seedStore.opencodeDepsSeedDir, 'node_modules', '@opencode-ai', 'plugin', 'package.json')),
+          '删除带联接的会话绝不能删坏共享 opencode-deps-seed 依赖目录',
+        );
+      } finally {
+        fs.rmSync(seedTestRoot, { recursive: true, force: true });
+      }
     } finally {
       mockDiagramLlm.close();
     }

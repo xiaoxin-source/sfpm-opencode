@@ -31,6 +31,7 @@ export function emptyTokenUsage(): TokenUsageSummary {
 export class StudioStore {
   public readonly dataDir: string;
   public readonly workspacesDir: string;
+  public readonly opencodeDepsSeedDir: string;
   public readonly assetsDir: string;
   private readonly settingsPath: string;
   private readonly modelsPath: string;
@@ -44,6 +45,7 @@ export class StudioStore {
   constructor(public readonly serverRootDir: string) {
     this.dataDir = path.join(serverRootDir, 'data');
     this.workspacesDir = path.join(this.dataDir, 'workspaces');
+    this.opencodeDepsSeedDir = path.join(this.dataDir, 'opencode-deps-seed');
     this.assetsDir = path.resolve(serverRootDir, '..', 'opencode-assets');
     this.settingsPath = path.join(this.dataDir, 'settings.json');
     this.modelsPath = path.join(this.dataDir, 'models.json');
@@ -279,6 +281,14 @@ export class StudioStore {
     this.saveConversations();
     const ws = this.getWorkspaceDir(id);
     if (fs.existsSync(ws)) {
+      const linkedNm = path.join(ws, '.opencode', 'node_modules');
+      try {
+        if (fs.lstatSync(linkedNm).isSymbolicLink()) {
+          fs.unlinkSync(linkedNm);
+        }
+      } catch {
+        // Ignore if not present or not a symlink/junction
+      }
       try {
         fs.rmSync(ws, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       } catch {
@@ -342,12 +352,151 @@ export class StudioStore {
     return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim() : '';
   }
 
+  private hasValidOpencodeDeps(opencodeDir: string): boolean {
+    const pkgPath = path.join(opencodeDir, 'package.json');
+    const nmPath = path.join(opencodeDir, 'node_modules');
+    if (!fs.existsSync(pkgPath) || !fs.existsSync(nmPath)) return false;
+    try {
+      if (fs.statSync(pkgPath).size < 2) return false;
+      return (
+        fs.existsSync(path.join(nmPath, '@opencode-ai', 'plugin')) ||
+        fs.existsSync(path.join(nmPath, '@ai-sdk', 'openai-compatible'))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 从任意健康会话工作区的 `.opencode` 目录提取一次共享依赖种子到 `server/data/opencode-deps-seed/`，
+   * 避免后续新会话在内网/弱网下由 OpenCode 重新联网安装 53MB 依赖导致 `POST /session` 超时卡死。
+   */
+  captureOpencodeDepsSeedFromWorkspace(wsDir: string): boolean {
+    if (this.hasValidOpencodeDeps(this.opencodeDepsSeedDir)) return true;
+    const srcDir = path.join(wsDir, '.opencode');
+    if (!this.hasValidOpencodeDeps(srcDir)) return false;
+
+    const srcNm = path.join(srcDir, 'node_modules');
+    try {
+      if (fs.lstatSync(srcNm).isSymbolicLink()) {
+        const resolved = fs.realpathSync(srcNm);
+        if (path.resolve(resolved) === path.resolve(path.join(this.opencodeDepsSeedDir, 'node_modules'))) {
+          return true;
+        }
+      }
+    } catch {
+      return false;
+    }
+
+    const stageDir = path.join(
+      this.dataDir,
+      `.opencode-deps-seed.${process.pid}.${crypto.randomBytes(2).toString('hex')}.tmp`,
+    );
+    try {
+      fs.mkdirSync(stageDir, { recursive: true });
+      for (const metaFile of ['package.json', 'package-lock.json', 'bun.lock', 'bun.lockb']) {
+        const srcMeta = path.join(srcDir, metaFile);
+        if (fs.existsSync(srcMeta)) {
+          fs.copyFileSync(srcMeta, path.join(stageDir, metaFile));
+        }
+      }
+      fs.cpSync(srcNm, path.join(stageDir, 'node_modules'), { recursive: true, dereference: true });
+
+      if (this.hasValidOpencodeDeps(this.opencodeDepsSeedDir)) {
+        fs.rmSync(stageDir, { recursive: true, force: true });
+        return true;
+      }
+      if (fs.existsSync(this.opencodeDepsSeedDir)) {
+        fs.rmSync(this.opencodeDepsSeedDir, { recursive: true, force: true });
+      }
+      fs.renameSync(stageDir, this.opencodeDepsSeedDir);
+      return this.hasValidOpencodeDeps(this.opencodeDepsSeedDir);
+    } catch {
+      try {
+        fs.rmSync(stageDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup failure
+      }
+      return false;
+    }
+  }
+
+  private ensureOpencodeDepsSeed(): boolean {
+    if (this.hasValidOpencodeDeps(this.opencodeDepsSeedDir)) return true;
+    if (!fs.existsSync(this.workspacesDir)) return false;
+    try {
+      const entries = fs.readdirSync(this.workspacesDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const candidateWs = path.join(this.workspacesDir, entry.name);
+        if (this.hasValidOpencodeDeps(path.join(candidateWs, '.opencode'))) {
+          if (this.captureOpencodeDepsSeedFromWorkspace(candidateWs)) {
+            return true;
+          }
+        }
+      }
+    } catch {
+      // Ignore scan error
+    }
+    return false;
+  }
+
+  /**
+   * 为新会话工作区预置 `.opencode/{package.json, package-lock.json, node_modules}`：
+   * 优先通过目录联接（Windows junction）共享 `opencode-deps-seed/node_modules`（<1ms、0 额外磁盘、0 联网）；
+   * 若受限文件系统不支持联接则自动回退为本地复制。
+   */
+  private seedWorkspaceOpencodeDeps(wsDir: string): void {
+    const wsOpencodeDir = path.join(wsDir, '.opencode');
+    fs.mkdirSync(wsOpencodeDir, { recursive: true });
+    if (this.hasValidOpencodeDeps(wsOpencodeDir)) return;
+    if (!this.ensureOpencodeDepsSeed()) return;
+
+    try {
+      for (const metaFile of ['package.json', 'package-lock.json', 'bun.lock', 'bun.lockb']) {
+        const seedMeta = path.join(this.opencodeDepsSeedDir, metaFile);
+        const targetMeta = path.join(wsOpencodeDir, metaFile);
+        if (fs.existsSync(seedMeta) && !fs.existsSync(targetMeta)) {
+          fs.copyFileSync(seedMeta, targetMeta);
+        }
+      }
+
+      const seedNm = path.join(this.opencodeDepsSeedDir, 'node_modules');
+      const targetNm = path.join(wsOpencodeDir, 'node_modules');
+      let targetExists = false;
+      try {
+        const stat = fs.lstatSync(targetNm);
+        targetExists = true;
+        if (stat.isSymbolicLink()) {
+          fs.unlinkSync(targetNm);
+          targetExists = false;
+        } else {
+          fs.rmSync(targetNm, { recursive: true, force: true });
+          targetExists = false;
+        }
+      } catch {
+        targetExists = false;
+      }
+
+      if (!targetExists) {
+        try {
+          fs.symlinkSync(seedNm, targetNm, process.platform === 'win32' ? 'junction' : 'dir');
+        } catch {
+          fs.cpSync(seedNm, targetNm, { recursive: true });
+        }
+      }
+    } catch {
+      // Non-fatal: OpenCode can still attempt bootstrap if seeding fails
+    }
+  }
+
   /**
    * 准备或同步某个对话的专属 OpenCode 工作区：
    * - AGENTS.md
    * - 3 套领域 Skills (cosmic-methodology / requirement-doc / picture-general)
    * - 7 个自定义 Agents (1 个项目交付主控 sfpm-orchestrator + 3 支专业子智能体分队)
-   * - sfpm-suite 本地 MCP Server（24 个确定性原子工具）
+   * - sfpm-suite 本地 MCP Server（29 个确定性工具）
+   * - 预置 `.opencode` 共享依赖（免除新会话联网装包超时）
    */
   prepareWorkspace(convId: string, serverBaseUrl: string): { workspaceDir: string; configChanged: boolean } {
     const wsDir = this.getWorkspaceDir(convId);
@@ -372,6 +521,8 @@ export class StudioStore {
         fs.copyFileSync(skillSrc, path.join(destDir, 'SKILL.md'));
       }
     }
+
+    this.seedWorkspaceOpencodeDeps(wsDir);
 
     const mcpEntryJs = path.join(this.serverRootDir, 'dist', 'src', 'mcp-cosmic-server.js');
     const modelsMap: Record<string, { name: string }> = {};

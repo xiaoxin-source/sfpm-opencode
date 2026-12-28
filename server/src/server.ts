@@ -760,6 +760,8 @@ export function createStudioServer(params: {
               workspaceDir,
               conv.title,
             );
+            // 首次会话建连成功后自动沉淀 `.opencode` 依赖种子，后续所有新会话零联网复用
+            store.captureOpencodeDepsSeedFromWorkspace(workspaceDir);
             store.saveConversations();
           }
 

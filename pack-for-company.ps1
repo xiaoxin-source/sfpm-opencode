@@ -49,6 +49,31 @@ try {
     Copy-Item (Join-Path $root "server\package-lock.json") $stageServer -ErrorAction SilentlyContinue
     Copy-Item (Join-Path $root "server\tsconfig.json") $stageServer
 
+    # 可选打包共享 .opencode 离线依赖种子（不含个人对话/API Key），让公司内网首个新会话也能秒级离线建会话
+    $seedSrc = Join-Path $root "server\data\opencode-deps-seed"
+    if (-not (Test-Path (Join-Path $seedSrc "node_modules"))) {
+        $wsRoot = Join-Path $root "server\data\workspaces"
+        if (Test-Path $wsRoot) {
+            foreach ($d in (Get-ChildItem $wsRoot -Directory -ErrorAction SilentlyContinue)) {
+                $cand = Join-Path $d.FullName ".opencode"
+                if ((Test-Path (Join-Path $cand "package.json")) -and (Test-Path (Join-Path $cand "node_modules"))) {
+                    $seedSrc = $cand
+                    break
+                }
+            }
+        }
+    }
+    if ((Test-Path (Join-Path $seedSrc "package.json")) -and (Test-Path (Join-Path $seedSrc "node_modules"))) {
+        $seedDst = Join-Path $stageServer "data\opencode-deps-seed"
+        New-Item -ItemType Directory -Force -Path $seedDst | Out-Null
+        foreach ($fn in @("package.json", "package-lock.json", "bun.lock", "bun.lockb")) {
+            $fp = Join-Path $seedSrc $fn
+            if (Test-Path $fp) { Copy-Item $fp $seedDst }
+        }
+        Copy-Item (Join-Path $seedSrc "node_modules") (Join-Path $seedDst "node_modules") -Recurse
+        Write-Host "  -> 已打包离线 .opencode 依赖种子（新会话免联网秒启）" -ForegroundColor Green
+    }
+
     if ($IncludeOpenCodeExe -or $IncludeNodeExe) {
         $binDir = Join-Path $stageDir "bin"
         New-Item -ItemType Directory -Force -Path $binDir | Out-Null

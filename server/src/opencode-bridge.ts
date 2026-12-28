@@ -597,7 +597,8 @@ export class OpenCodeBridgeClient {
       method: 'POST',
       headers: this.buildHeaders(settings, directory),
       body: JSON.stringify({ title }),
-      signal: AbortSignal.timeout(20_000),
+      // Allow up to 90s for first-ever cold workspace bootstrap on a fresh machine (seeded workspaces complete in ~1.3s)
+      signal: AbortSignal.timeout(90_000),
     });
     const text = await res.text();
     if (!res.ok) {
