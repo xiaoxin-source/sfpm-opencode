@@ -617,24 +617,52 @@ async function uploadFiles(files: File[], customHint = '') {
   isUploading.value = true;
   try {
     const convId = await ensureConversation();
+    const uploadedDocxList: UploadedAttachment[] = [];
     for (const f of files) {
       const att = await studioApi.uploadFile(convId, f);
-      pendingAttachments.value.push(att);
       if (currentConv.value && !currentConv.value.uploads.some((u) => u.id === att.id)) {
         currentConv.value.uploads.push(att);
       }
+      if (att.fileKind === 'docx-template' || att.originalName.toLowerCase().endsWith('.docx')) {
+        uploadedDocxList.push(att);
+      } else {
+        pendingAttachments.value.push(att);
+      }
     }
+
+    // If the user uploaded a Word template (.docx) while an inline ReqDoc config form is already open,
+    // bind it directly into the latest ReqDoc form card in-place instead of sending a chat message that could trigger premature generation!
+    const latestReqFormCard = [...(currentConv.value?.messages || [])]
+      .reverse()
+      .find((m) => m.optionCard?.reqDocForm)?.optionCard;
+
+    if (uploadedDocxList.length > 0 && latestReqFormCard?.reqDocForm) {
+      const latestDocx = uploadedDocxList[uploadedDocxList.length - 1];
+      latestReqFormCard.reqDocForm.hasUploadedTemplate = true;
+      latestReqFormCard.reqDocForm.selectedTemplatePath = latestDocx.relativePath;
+      const draft = getReqFormDraft(latestReqFormCard);
+      draft.useBuiltinTemplate = false;
+      // Do NOT auto-fill a send prompt or push into pendingAttachments when only a template was uploaded for the active form
+      if (pendingAttachments.value.length === 0) {
+        return;
+      }
+    } else if (uploadedDocxList.length > 0) {
+      for (const att of uploadedDocxList) {
+        pendingAttachments.value.push(att);
+      }
+    }
+
     if (customHint) {
       inputText.value = customHint;
     } else if (!inputText.value.trim()) {
       const hasDocx = pendingAttachments.value.some((a) => a.fileKind === 'docx-template' || a.originalName.endsWith('.docx'));
       const hasExcel = pendingAttachments.value.some((a) => a.fileKind === 'excel' || /\.xlsx?$/i.test(a.originalName));
       if (hasDocx && hasExcel) {
-        inputText.value = '我已上传数据 Excel 和 Word 模板，请帮我探查字段并询问确认需求规格说明书生成配置';
+        inputText.value = '我已上传数据 Excel 和 Word 模板，请先探查字段并展示需求规格说明书配置表单供我确认（先不要直接生成）';
       } else if (hasDocx) {
-        inputText.value = '我已上传 Word 需求文档模板，请结合当前会话数据帮我准备生成需求规格说明书';
+        inputText.value = '我已上传 Word 需求文档模板，请先展示需求规格说明书配置表单供我确认参数（先不要直接生成）';
       } else {
-        inputText.value = '请帮我把这个 Excel 进行 COSMIC 功能点生成（默认按第 2~7 列生成）';
+        inputText.value = '请帮我把这个 Excel 进行 COSMIC 功能点生成（默认按第 2-7 列生成）';
       }
     }
     textareaEl.value?.focus();
@@ -668,14 +696,26 @@ async function handleAttachSampleDocx(autoSendReply?: string) {
   try {
     const convId = await ensureConversation();
     const res = await studioApi.attachSampleDocx(convId);
+    if (currentConv.value && !currentConv.value.uploads.some((u) => u.id === res.attachment.id)) {
+      currentConv.value.uploads.push(res.attachment);
+    }
+    const latestReqFormCard = [...(currentConv.value?.messages || [])]
+      .reverse()
+      .find((m) => m.optionCard?.reqDocForm)?.optionCard;
+    if (latestReqFormCard?.reqDocForm) {
+      latestReqFormCard.reqDocForm.hasUploadedTemplate = true;
+      latestReqFormCard.reqDocForm.selectedTemplatePath = res.attachment.relativePath;
+      const draft = getReqFormDraft(latestReqFormCard);
+      draft.useBuiltinTemplate = false;
+      return;
+    }
     pendingAttachments.value.push(res.attachment);
-    if (currentConv.value) currentConv.value.uploads.push(res.attachment);
     if (autoSendReply) {
       inputText.value = autoSendReply;
       await handleSend();
     } else {
       if (!inputText.value.trim()) {
-        inputText.value = '我已载入标准 Word 需求模板，请帮我生成需求规格说明书';
+        inputText.value = '我已载入标准 Word 需求模板，请先展示需求规格说明书配置表单供我确认参数（先不要直接生成）';
       }
       textareaEl.value?.focus();
     }
@@ -1012,11 +1052,11 @@ async function handleOptionItemClick(opt: InteractiveOptionItem) {
     return;
   }
   if (action === 'upload-docx') {
-    triggerFileSelect('.docx', opt.replyText || '我已补充上传 Word 模板文件，请继续生成需求规格说明书');
+    triggerFileSelect('.docx', opt.replyText || '我已上传 Word 模板文件，请先展示需求文档配置表单供我确认参数（先不要直接生成）');
     return;
   }
   if (action === 'attach-sample-docx') {
-    await handleAttachSampleDocx(opt.replyText || '我已载入系统内置标准 Word 模板，请按推荐字段开始生成需求文档');
+    await handleAttachSampleDocx(opt.replyText || '我已载入系统内置标准 Word 模板，请先展示需求文档配置表单供我确认参数（先不要直接生成）');
     return;
   }
   inputText.value = opt.replyText || opt.label;
@@ -1888,16 +1928,29 @@ onUnmounted(() => {
                     <span class="reqform-badge">
                       📄 模板：
                       <strong v-if="msg.optionCard.reqDocForm.hasUploadedTemplate && !getReqFormDraft(msg.optionCard).useBuiltinTemplate">
-                        已上传模板
+                        {{
+                          msg.optionCard.reqDocForm.selectedTemplatePath
+                            ? msg.optionCard.reqDocForm.selectedTemplatePath.split('/').pop()
+                            : '已上传模板'
+                        }}
                       </strong>
                       <strong v-else>系统内置标准模板</strong>
                       <button
                         type="button"
                         class="reqform-link-btn"
                         :disabled="isStreaming"
-                        @click="triggerFileSelect('.docx', '我已上传自定义 Word 模板，请刷新需求文档配置表单')"
+                        @click="triggerFileSelect('.docx', '')"
                       >
-                        📎 上传自定义模板
+                        📎 {{ msg.optionCard.reqDocForm.hasUploadedTemplate ? '更换模板' : '上传自定义模板' }}
+                      </button>
+                      <button
+                        v-if="msg.optionCard.reqDocForm.hasUploadedTemplate"
+                        type="button"
+                        class="reqform-link-btn"
+                        :disabled="isStreaming"
+                        @click="getReqFormDraft(msg.optionCard).useBuiltinTemplate = !getReqFormDraft(msg.optionCard).useBuiltinTemplate"
+                      >
+                        {{ getReqFormDraft(msg.optionCard).useBuiltinTemplate ? '改用已上传模板' : '改用内置模板' }}
                       </button>
                     </span>
                   </div>
