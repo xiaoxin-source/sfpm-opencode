@@ -141,19 +141,34 @@ function buildStaticDiagramSystemPrompt(syntax: DiagramSyntax): string {
 }
 
 function buildDiagramUserPrompt(specObj: Record<string, unknown>, retryErrors?: string[]): string {
+  const customPrompt = typeof specObj.customPrompt === 'string' ? specObj.customPrompt.trim() : '';
   const compactSpec = JSON.stringify(specObj, null, 2);
+  const customBlock = customPrompt
+    ? [
+        '',
+        '【用户自定义制图要求（必须在遵守上述格式与校验红线的前提下落实）】',
+        customPrompt,
+      ]
+    : [];
+
   if (retryErrors && retryErrors.length > 0) {
     return [
       '请根据以下图表任务规格重新生成图表源码。',
       '',
       '【注意：上一次输出未通过校验，本次必须严格修正以下问题】',
       ...retryErrors.map((e) => `- ${e}`),
+      ...customBlock,
       '',
       '【图表任务规格】',
       compactSpec,
     ].join('\n');
   }
-  return ['请根据以下图表任务规格生成图表源码（只输出纯源码）：', '', compactSpec].join('\n');
+  return [
+    '请根据以下图表任务规格生成图表源码（只输出纯源码）：',
+    ...customBlock,
+    '',
+    compactSpec,
+  ].join('\n');
 }
 
 function stripCodeFences(raw: string): string {

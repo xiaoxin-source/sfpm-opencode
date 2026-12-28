@@ -119,15 +119,30 @@ export interface DiagramConfigFormSpec {
   allHeaders: string[];
   hasRequirementDoc: boolean;
   latestRequirementDocName?: string;
+  requirementDocSections?: Array<{
+    sectionId: string;
+    numberLabel: string;
+    title: string;
+    titlePath: string[];
+  }>;
   includeArchitecture: boolean;
   architectureSyntax: 'html' | 'architecture-json';
+  architectureFields?: string[];
+  architecturePrompt?: string;
   includeUseCase: boolean;
+  useCaseGroupByHeader?: string;
+  useCaseReferenceFields?: string[];
+  useCasePrompt?: string;
   includeSequence: boolean;
+  sequenceGroupByHeader?: string;
+  sequenceReferenceFields?: string[];
+  sequencePrompt?: string;
   groupByHeader: string;
   actorField: string;
   maxDiagrams: number;
   embedIntoRequirementDoc: boolean;
   architectureInsertMode: 'TOP' | 'CHAPTER';
+  architectureInsertTarget?: string;
 }
 
 export interface InteractiveOptionCard {

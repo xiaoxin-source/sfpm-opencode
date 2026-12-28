@@ -680,6 +680,10 @@ server.tool(
       .optional()
       .default('TOP')
       .describe('功能架构图插入位置：TOP=总体架构章置顶；CHAPTER=按章节对齐'),
+    architectureInsertTarget: z
+      .string()
+      .optional()
+      .describe('可选：指定功能架构图插入的目标章节标题、编号标题或 sectionId（非空时优先插到该章节下）'),
     note: z.string().optional().describe('版本备注'),
   },
   async (args) => {
@@ -708,14 +712,40 @@ server.tool(
       .enum(['html', 'architecture-json'])
       .optional()
       .default('html')
-      .describe('功能架构图渲染格式：html=1280x720高颜值分层卡片；architecture-json=标准4层结构图'),
+      .describe('功能架构图渲染格式：html=1280x720分层卡片；architecture-json=标准4层结构图'),
+    architectureFields: z
+      .array(z.string())
+      .optional()
+      .describe('可选：功能架构图参与绘制的展示列清单（按顺序组织层级，不传则默认取标题列）'),
+    architecturePrompt: z
+      .string()
+      .optional()
+      .describe('可选：功能架构图自定义补充制图要求（如配色、分层布局、重点模块等）'),
     includeUseCase: z.boolean().optional().default(false).describe('是否生成 PlantUML 业务用例图'),
+    useCaseGroupByHeader: z
+      .string()
+      .optional()
+      .describe('可选：用例图独立切图模块列（不传则回退 groupByHeader）'),
+    useCaseReferenceFields: z
+      .array(z.string())
+      .optional()
+      .describe('可选：用例图参与生成的参考列清单（不传则传全行字段）'),
+    useCasePrompt: z.string().optional().describe('可选：业务用例图自定义补充制图要求'),
     includeSequence: z.boolean().optional().default(false).describe('是否生成 PlantUML 业务时序图'),
+    sequenceGroupByHeader: z
+      .string()
+      .optional()
+      .describe('可选：时序图独立切图模块列（不传则回退 groupByHeader）'),
+    sequenceReferenceFields: z
+      .array(z.string())
+      .optional()
+      .describe('可选：时序图参与生成的参考列清单（不传则传全行字段）'),
+    sequencePrompt: z.string().optional().describe('可选：业务时序图自定义补充制图要求'),
     groupByHeader: z
       .string()
       .optional()
       .default('二级模块')
-      .describe('用例图与时序图按哪一级模块列切图（如 "一级模块" 或 "二级模块"）'),
+      .describe('默认用例图与时序图按哪一级模块列切图（如 "一级模块" 或 "二级模块"）'),
     moduleFilterKeyword: z
       .string()
       .optional()
@@ -812,6 +842,10 @@ server.tool(
       .default(false)
       .describe('是否同时将最新图表嵌入当前会话的需求规格说明书并导出新版 Word'),
     architectureInsertMode: z.enum(['TOP', 'CHAPTER']).optional().default('TOP'),
+    architectureInsertTarget: z
+      .string()
+      .optional()
+      .describe('可选：指定功能架构图插入到 Word 中的目标章节标题或 sectionId'),
     note: z.string().optional(),
   },
   async (args) => {

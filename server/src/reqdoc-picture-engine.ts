@@ -238,6 +238,35 @@ export function presentUserOptions(
         rec.allHeaders.find((h) => h.includes('用户') || h.includes('角色')) ||
         '功能用户';
 
+      const defaultArchFields =
+        rec.recommendedConfig.titleHeaders.length > 0
+          ? rec.recommendedConfig.titleHeaders
+          : rec.allHeaders.slice(0, Math.min(3, rec.allHeaders.length));
+      const defaultUseCaseRef = ['功能用户', '功能用户需求', '功能过程'].filter((h) => rec.allHeaders.includes(h));
+      const defaultSequenceRef = ['功能用户', '功能过程', '子过程描述', '数据移动类型', '数据组'].filter((h) =>
+        rec.allHeaders.includes(h),
+      );
+
+      let requirementDocSections: DiagramConfigFormSpec['requirementDocSections'];
+      const reqSectionsPath = path.join(stateDir, 'req_sections.json');
+      if (latestDoc && fs.existsSync(reqSectionsPath)) {
+        try {
+          const parsedSecs = JSON.parse(fs.readFileSync(reqSectionsPath, 'utf8')) as {
+            sections?: PlannedDocSection[];
+          };
+          if (Array.isArray(parsedSecs.sections) && parsedSecs.sections.length > 0) {
+            requirementDocSections = parsedSecs.sections.slice(0, 80).map((s) => ({
+              sectionId: s.sectionId,
+              numberLabel: s.numberLabel,
+              title: s.title,
+              titlePath: s.titlePath || [],
+            }));
+          }
+        } catch {
+          // Ignore malformed req_sections.json
+        }
+      }
+
       diagramForm = {
         excelPath: rec.sourceExcelPath,
         excelFileName: path.basename(rec.sourceExcelPath),
@@ -247,15 +276,27 @@ export function presentUserOptions(
         allHeaders: rec.allHeaders,
         hasRequirementDoc: Boolean(latestDoc),
         latestRequirementDocName: latestDoc?.fileName,
+        ...(requirementDocSections ? { requirementDocSections } : {}),
         includeArchitecture: true,
         architectureSyntax: 'html',
+        architectureFields: defaultArchFields,
+        architecturePrompt: '',
         includeUseCase: true,
+        useCaseGroupByHeader: defaultGroupHeader,
+        useCaseReferenceFields:
+          defaultUseCaseRef.length > 0 ? defaultUseCaseRef : rec.recommendedConfig.generateHeaders,
+        useCasePrompt: '',
         includeSequence: false,
+        sequenceGroupByHeader: defaultGroupHeader,
+        sequenceReferenceFields:
+          defaultSequenceRef.length > 0 ? defaultSequenceRef : rec.recommendedConfig.generateHeaders,
+        sequencePrompt: '',
         groupByHeader: defaultGroupHeader,
         actorField: defaultActorField,
         maxDiagrams: 0,
         embedIntoRequirementDoc: Boolean(latestDoc),
         architectureInsertMode: 'TOP',
+        architectureInsertTarget: '',
       };
     } catch {
       // Non-fatal
@@ -1208,6 +1249,7 @@ export async function reqExportDocx(
     documentTitle?: string;
     includeDiagrams?: boolean;
     architectureInsertMode?: 'TOP' | 'CHAPTER';
+    architectureInsertTarget?: string;
     note?: string;
   } = {},
 ): Promise<GeneratedArtifact> {
@@ -1368,9 +1410,19 @@ export async function reqExportDocx(
     usedDiagramIds.add(d.diagramId);
   };
 
-  // Top architecture diagrams
+  // Top architecture diagrams (unless user explicitly targeted a specific Word chapter)
   const archMode = params.architectureInsertMode || 'TOP';
-  if (archMode === 'TOP') {
+  const archTarget = (params.architectureInsertTarget || '').trim();
+  const hasMatchingArchTarget =
+    Boolean(archTarget) &&
+    sections.some(
+      (s) =>
+        s.sectionId === archTarget ||
+        s.title === archTarget ||
+        `${s.numberLabel} ${s.title}` === archTarget ||
+        s.titlePath.join('/') === archTarget,
+    );
+  if (archMode === 'TOP' && !hasMatchingArchTarget) {
     const archDiags = allDiagrams.filter((d) => d.kind === 'ARCHITECTURE');
     if (archDiags.length > 0) {
       children.push(
@@ -1516,10 +1568,17 @@ export async function reqExportDocx(
       }
     }
 
-    // Match chapter diagrams by exact titlePath, suffix match (when template omits top level), or leaf title
+    // Match chapter diagrams by explicit architectureInsertTarget, exact titlePath, suffix match, or leaf title
     const secPathKey = sec.titlePath.join('/');
+    const isArchTargetSection =
+      hasMatchingArchTarget &&
+      (sec.sectionId === archTarget ||
+        sec.title === archTarget ||
+        `${sec.numberLabel} ${sec.title}` === archTarget ||
+        secPathKey === archTarget);
     const chapterDiagrams = allDiagrams.filter((d) => {
       if (usedDiagramIds.has(d.diagramId)) return false;
+      if (d.kind === 'ARCHITECTURE' && isArchTargetSection) return true;
       if (d.titlePath && d.titlePath.length > 0) {
         const dPathKey = d.titlePath.join('/');
         if (dPathKey === secPathKey) return true;
@@ -1670,8 +1729,16 @@ export function picPlanTasks(
     excelPath?: string;
     includeArchitecture?: boolean;
     architectureSyntax?: 'html' | 'architecture-json';
+    architectureFields?: string[];
+    architecturePrompt?: string;
     includeUseCase?: boolean;
+    useCaseGroupByHeader?: string;
+    useCaseReferenceFields?: string[];
+    useCasePrompt?: string;
     includeSequence?: boolean;
+    sequenceGroupByHeader?: string;
+    sequenceReferenceFields?: string[];
+    sequencePrompt?: string;
     groupByHeader?: string;
     moduleFilterKeyword?: string;
     actorField?: string;
@@ -1730,21 +1797,34 @@ export function picPlanTasks(
     specFile: string;
   }> = [];
 
-  // 1. Architecture Diagram (panoramic hierarchy across modules)
+  // 1. Architecture Diagram (panoramic hierarchy across selected or default module fields)
   if (params.includeArchitecture !== false) {
     const archSyntax: DiagramSyntax = params.architectureSyntax || 'html';
+    const selectedArchFields =
+      Array.isArray(params.architectureFields) && params.architectureFields.length > 0
+        ? params.architectureFields.filter((h) => table.headers.includes(h))
+        : [];
+    const archCols = selectedArchFields.length > 0 ? selectedArchFields : effTitleHeaders;
     const sysName =
       filteredRows.find((r) => r['子系统'])?.['子系统'] ||
       path.basename(table.resolvedExcelPath, path.extname(table.resolvedExcelPath)).replace(/^COSMIC_/, '');
     const domainMap = new Map<string, Map<string, Set<string>>>();
     for (const r of filteredRows) {
-      const l1 = (r[effTitleHeaders[0]] || '核心业务域').trim();
-      const l2 = (r[effTitleHeaders[1] || effTitleHeaders[0]] || l1).trim();
-      const l3 = (r[effTitleHeaders[2] || '功能过程'] || r['功能用户需求'] || '').trim().slice(0, 28);
+      const l1 = (r[archCols[0]] || '核心业务域').trim();
+      const l2 = (r[archCols[1] || archCols[0]] || l1).trim();
+      const extraCols = archCols.slice(2);
+      const l3Raw =
+        extraCols.length > 0
+          ? extraCols
+              .map((c) => (r[c] || '').trim())
+              .filter(Boolean)
+              .join(' - ')
+          : (r['功能过程'] || r['功能用户需求'] || '').trim();
+      const l3 = l3Raw.slice(0, 36);
       if (!domainMap.has(l1)) domainMap.set(l1, new Map());
       const m2 = domainMap.get(l1)!;
       if (!m2.has(l2)) m2.set(l2, new Set());
-      if (l3 && m2.get(l2)!.size < 6) m2.get(l2)!.add(l3);
+      if (l3 && m2.get(l2)!.size < 8) m2.get(l2)!.add(l3);
     }
 
     const moduleHierarchy = Array.from(domainMap.entries()).map(([l1, m2]) => ({
@@ -1758,6 +1838,7 @@ export function picPlanTasks(
     const diagramId = 'arch_01';
     const specRel = `state/pic_tasks/${diagramId}.json`;
     const title = `${sysName}总体功能架构图`;
+    const archCustomPrompt = (params.architecturePrompt || '').trim();
     fs.writeFileSync(
       path.join(picTasksDir, `${diagramId}.json`),
       JSON.stringify(
@@ -1768,7 +1849,9 @@ export function picPlanTasks(
           title,
           titlePath: [],
           systemName: sysName,
+          selectedFields: archCols,
           moduleHierarchy,
+          ...(archCustomPrompt ? { customPrompt: archCustomPrompt } : {}),
         },
         null,
         2,
@@ -1785,12 +1868,11 @@ export function picPlanTasks(
     });
   }
 
-  // Group rows by groupHeader for Use-Case & Sequence diagrams
-  if (params.includeUseCase || params.includeSequence) {
+  // Helper to group rows by an independent module column & optionally project rows to selected reference fields
+  const buildModuleGroups = (targetGroupHeader: string) => {
     const moduleGroups = new Map<string, { titlePath: string[]; rows: Array<Record<string, string>> }>();
-    const stopIdx = effTitleHeaders.indexOf(groupHeader);
-    const pathCols = stopIdx >= 0 ? effTitleHeaders.slice(0, stopIdx + 1) : [groupHeader];
-
+    const stopIdx = effTitleHeaders.indexOf(targetGroupHeader);
+    const pathCols = stopIdx >= 0 ? effTitleHeaders.slice(0, stopIdx + 1) : [targetGroupHeader];
     for (const r of filteredRows) {
       const tPath = pathCols.map((c) => (r[c] || '').trim()).filter(Boolean);
       const key = tPath.join(' / ') || '核心业务模块';
@@ -1799,95 +1881,150 @@ export function picPlanTasks(
       }
       moduleGroups.get(key)!.rows.push(r);
     }
+    return moduleGroups;
+  };
+
+  const projectSampleRows = (
+    rows: Array<Record<string, string>>,
+    limit: number,
+    refFields: string[],
+    alwaysKeepCols: string[],
+  ): Array<Record<string, string>> => {
+    const sliced = rows.slice(0, limit);
+    if (refFields.length === 0) return sliced;
+    const keep = Array.from(new Set([...alwaysKeepCols.filter(Boolean), ...refFields]));
+    return sliced.map((r) => {
+      const obj: Record<string, string> = {};
+      for (const col of keep) {
+        if (r[col] !== undefined && r[col] !== '') obj[col] = r[col];
+      }
+      return obj;
+    });
+  };
+
+  const extractActorsAndProcesses = (rows: Array<Record<string, string>>) => {
+    const actors = Array.from(
+      new Set(
+        rows
+          .map((r) => (actorCol ? r[actorCol] : ''))
+          .filter(Boolean)
+          .flatMap((a) => a.split(/[\r\n；;、]+/).map((s) => s.replace(/^(发起者|接收者)[:：]\s*/, '').trim()))
+          .filter(Boolean),
+      ),
+    ).slice(0, 5);
+    const distinctProcesses = Array.from(
+      new Set(
+        rows
+          .map((r) => (r['功能过程'] || r[effTitleHeaders[effTitleHeaders.length - 1]] || r['功能用户需求'] || '').trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 10);
+    return { actors, distinctProcesses };
+  };
+
+  // 2. Use-Case Diagrams (independent groupByHeader + independent referenceFields + optional customPrompt)
+  if (params.includeUseCase) {
+    const ucGroupHeader =
+      params.useCaseGroupByHeader && table.headers.includes(params.useCaseGroupByHeader)
+        ? params.useCaseGroupByHeader
+        : groupHeader;
+    const ucRefFields = Array.isArray(params.useCaseReferenceFields)
+      ? params.useCaseReferenceFields.filter((h) => table.headers.includes(h))
+      : [];
+    const ucCustomPrompt = (params.useCasePrompt || '').trim();
+    const ucGroups = buildModuleGroups(ucGroupHeader);
 
     let ucIdx = 0;
-    let seqIdx = 0;
-    for (const [, grp] of moduleGroups.entries()) {
+    for (const [, grp] of ucGroups.entries()) {
       if (tasks.length >= maxDiagrams) break;
+      ucIdx++;
       const modTitle = grp.titlePath[grp.titlePath.length - 1] || '业务模块';
-      const actors = Array.from(
-        new Set(
-          grp.rows
-            .map((r) => (actorCol ? r[actorCol] : ''))
-            .filter(Boolean)
-            .flatMap((a) => a.split(/[\r\n；;、]+/).map((s) => s.replace(/^(发起者|接收者)[:：]\s*/, '').trim()))
-            .filter(Boolean),
+      const { actors, distinctProcesses } = extractActorsAndProcesses(grp.rows);
+      const diagramId = `uc_${String(ucIdx).padStart(2, '0')}`;
+      const specRel = `state/pic_tasks/${diagramId}.json`;
+      const title = `${modTitle}用例图`;
+      fs.writeFileSync(
+        path.join(picTasksDir, `${diagramId}.json`),
+        JSON.stringify(
+          {
+            diagramId,
+            kind: 'USE_CASE',
+            diagramSyntax: 'plantuml',
+            title,
+            titlePath: grp.titlePath,
+            groupByHeader: ucGroupHeader,
+            ...(ucRefFields.length > 0 ? { referenceFields: ucRefFields } : {}),
+            actors: actors.length > 0 ? actors : ['业务用户'],
+            distinctProcesses,
+            sampleRecords: projectSampleRows(grp.rows, 15, ucRefFields, [ucGroupHeader, actorCol]),
+            ...(ucCustomPrompt ? { customPrompt: ucCustomPrompt } : {}),
+          },
+          null,
+          2,
         ),
-      ).slice(0, 5);
+        'utf8',
+      );
+      tasks.push({
+        diagramId,
+        kind: 'USE_CASE',
+        diagramSyntax: 'plantuml',
+        title,
+        titlePath: grp.titlePath,
+        specFile: specRel,
+      });
+    }
+  }
 
-      const distinctProcesses = Array.from(
-        new Set(
-          grp.rows
-            .map((r) => (r['功能过程'] || r[effTitleHeaders[effTitleHeaders.length - 1]] || r['功能用户需求'] || '').trim())
-            .filter(Boolean),
+  // 3. Sequence Diagrams (independent groupByHeader + independent referenceFields + optional customPrompt)
+  if (params.includeSequence) {
+    const seqGroupHeader =
+      params.sequenceGroupByHeader && table.headers.includes(params.sequenceGroupByHeader)
+        ? params.sequenceGroupByHeader
+        : groupHeader;
+    const seqRefFields = Array.isArray(params.sequenceReferenceFields)
+      ? params.sequenceReferenceFields.filter((h) => table.headers.includes(h))
+      : [];
+    const seqCustomPrompt = (params.sequencePrompt || '').trim();
+    const seqGroups = buildModuleGroups(seqGroupHeader);
+
+    let seqIdx = 0;
+    for (const [, grp] of seqGroups.entries()) {
+      if (tasks.length >= maxDiagrams) break;
+      seqIdx++;
+      const modTitle = grp.titlePath[grp.titlePath.length - 1] || '业务模块';
+      const { actors, distinctProcesses } = extractActorsAndProcesses(grp.rows);
+      const diagramId = `seq_${String(seqIdx).padStart(2, '0')}`;
+      const specRel = `state/pic_tasks/${diagramId}.json`;
+      const title = `${modTitle}业务时序图`;
+      fs.writeFileSync(
+        path.join(picTasksDir, `${diagramId}.json`),
+        JSON.stringify(
+          {
+            diagramId,
+            kind: 'SEQUENCE',
+            diagramSyntax: 'plantuml-sequence',
+            title,
+            titlePath: grp.titlePath,
+            groupByHeader: seqGroupHeader,
+            ...(seqRefFields.length > 0 ? { referenceFields: seqRefFields } : {}),
+            actors: actors.length > 0 ? actors : ['发起方'],
+            distinctProcesses,
+            sampleRecords: projectSampleRows(grp.rows, 18, seqRefFields, [seqGroupHeader, actorCol]),
+            ...(seqCustomPrompt ? { customPrompt: seqCustomPrompt } : {}),
+          },
+          null,
+          2,
         ),
-      ).slice(0, 10);
-
-      if (params.includeUseCase && tasks.length < maxDiagrams) {
-        ucIdx++;
-        const diagramId = `uc_${String(ucIdx).padStart(2, '0')}`;
-        const specRel = `state/pic_tasks/${diagramId}.json`;
-        const title = `${modTitle}用例图`;
-        fs.writeFileSync(
-          path.join(picTasksDir, `${diagramId}.json`),
-          JSON.stringify(
-            {
-              diagramId,
-              kind: 'USE_CASE',
-              diagramSyntax: 'plantuml',
-              title,
-              titlePath: grp.titlePath,
-              actors: actors.length > 0 ? actors : ['业务用户'],
-              distinctProcesses,
-              sampleRecords: grp.rows.slice(0, 15),
-            },
-            null,
-            2,
-          ),
-          'utf8',
-        );
-        tasks.push({
-          diagramId,
-          kind: 'USE_CASE',
-          diagramSyntax: 'plantuml',
-          title,
-          titlePath: grp.titlePath,
-          specFile: specRel,
-        });
-      }
-
-      if (params.includeSequence && tasks.length < maxDiagrams) {
-        seqIdx++;
-        const diagramId = `seq_${String(seqIdx).padStart(2, '0')}`;
-        const specRel = `state/pic_tasks/${diagramId}.json`;
-        const title = `${modTitle}业务时序图`;
-        fs.writeFileSync(
-          path.join(picTasksDir, `${diagramId}.json`),
-          JSON.stringify(
-            {
-              diagramId,
-              kind: 'SEQUENCE',
-              diagramSyntax: 'plantuml-sequence',
-              title,
-              titlePath: grp.titlePath,
-              actors: actors.length > 0 ? actors : ['发起方'],
-              distinctProcesses,
-              sampleRecords: grp.rows.slice(0, 18),
-            },
-            null,
-            2,
-          ),
-          'utf8',
-        );
-        tasks.push({
-          diagramId,
-          kind: 'SEQUENCE',
-          diagramSyntax: 'plantuml-sequence',
-          title,
-          titlePath: grp.titlePath,
-          specFile: specRel,
-        });
-      }
+        'utf8',
+      );
+      tasks.push({
+        diagramId,
+        kind: 'SEQUENCE',
+        diagramSyntax: 'plantuml-sequence',
+        title,
+        titlePath: grp.titlePath,
+        specFile: specRel,
+      });
     }
   }
 
@@ -2010,6 +2147,7 @@ export async function picPublishBundle(
   params: {
     embedIntoRequirementDoc?: boolean;
     architectureInsertMode?: 'TOP' | 'CHAPTER';
+    architectureInsertTarget?: string;
     note?: string;
   } = {},
 ): Promise<{
@@ -2107,6 +2245,7 @@ export async function picPublishBundle(
     embeddedDocArtifact = await reqExportDocx(workspaceDir, {
       includeDiagrams: true,
       architectureInsertMode: params.architectureInsertMode || 'TOP',
+      architectureInsertTarget: params.architectureInsertTarget,
       note: params.note || `已嵌入最新确认的 ${diagrams.length} 张架构/UML设计图`,
     });
   }

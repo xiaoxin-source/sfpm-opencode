@@ -1835,3 +1835,11 @@ body,
   font-weight: 600;
   margin-right: 2px;
 }
+
+/* Diagram Per-Kind Subpanel */
+.diag-subpanel {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px 14px;
+}
