@@ -98,7 +98,7 @@ function buildStaticDiagramSystemPrompt(syntax: DiagramSyntax): string {
       '2. 视觉布局：顶部为深蓝渐变主标题横幅（高约 56px）；主体采用 CSS Grid 多列分层卡片，二级模块为浅色圆角分组框，三级功能点采用紧凑横向多列芯片标签（`display: flex; flex-wrap: wrap; gap: 6px;`）。',
       '3. 防溢出红线：总 `<li>` 标签数严格 <= 32 个，细碎功能点请使用 `<span>` 紧凑芯片横向排列，确保 720px 高度绝不溢出。',
       '4. 安全红线：严禁出现 `<script>`、`<link>`、`<iframe>`、`<img>`、`<svg>`、`on*=` 事件、`http://`、`https://`、`@import`、`url(`、`data:`。',
-      '5. 输出格式：只输出纯 HTML 源码，不要输出任何 Markdown 代码围栏或额外解释文字。',
+      '5. 输出格式与精简要求：只输出纯 HTML 源码（不要包裹 Markdown 代码围栏或额外解释）；CSS 类名与样式尽量简洁复用，代码总长度控制在 2000-4500 字左右，快速直出，无需冗长推演。',
     ].join('\n');
   }
 
@@ -242,6 +242,7 @@ async function callDiagramChatCompletion(params: {
       const decoder = new TextDecoder();
       let sseBuf = '';
       let contentAcc = '';
+      let reasoningChars = 0;
       let lastEmitAt = 0;
 
       while (true) {
@@ -263,6 +264,9 @@ async function callDiagramChatCompletion(params: {
               if (typeof delta?.content === 'string') {
                 contentAcc += delta.content;
               }
+              if (typeof delta?.reasoning_content === 'string') {
+                reasoningChars += delta.reasoning_content.length;
+              }
               const msgContent = obj?.choices?.[0]?.message?.content;
               if (!delta && typeof msgContent === 'string') {
                 contentAcc += msgContent;
@@ -274,11 +278,11 @@ async function callDiagramChatCompletion(params: {
           const now = Date.now();
           if (params.onStreamChars && now - lastEmitAt >= 600) {
             lastEmitAt = now;
-            params.onStreamChars(contentAcc.length);
+            params.onStreamChars(contentAcc.length + reasoningChars);
           }
         }
       }
-      if (params.onStreamChars) params.onStreamChars(contentAcc.length);
+      if (params.onStreamChars) params.onStreamChars(contentAcc.length + reasoningChars);
       if (contentAcc.trim()) return contentAcc;
       throw new Error('LLM 流式响应结束但图表源码为空');
     }
@@ -348,8 +352,8 @@ export async function batchGenerateDiagrams(
   }
 
   const concurrency = Math.max(1, Math.min(32, Math.floor(params.concurrency ?? 6)));
-  const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 120000);
-  const idleTimeoutMs = Math.max(10000, params.idleTimeoutMs ?? 45000);
+  const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 180000);
+  const idleTimeoutMs = Math.max(10000, params.idleTimeoutMs ?? 60000);
   const llmCfg = resolveLlmConfig(workspaceDir, params);
   const runId = `pic_batch_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
   const progressPath = path.join(stateDir, 'batch_progress.json');
@@ -432,11 +436,13 @@ export async function batchGenerateDiagrams(
     writeProgress(phase, undefined, true);
     try {
       llmRequestCount++;
+      const effectiveTimeoutMs =
+        task.diagramSyntax === 'html' ? Math.max(timeoutMs, 240000) : timeoutMs;
       const raw = await callDiagramChatCompletion({
         ...llmCfg,
         systemPrompt,
         userPrompt,
-        timeoutMs,
+        timeoutMs: effectiveTimeoutMs,
         idleTimeoutMs,
         onStreamChars: (chars) => {
           inFlightChars.set(task.diagramId, chars);
