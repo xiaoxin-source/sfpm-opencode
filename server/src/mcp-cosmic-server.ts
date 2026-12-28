@@ -19,6 +19,7 @@ import {
 } from './cosmic-engine.js';
 import { batchGenerateCosmic } from './cosmic-batch.js';
 import { batchGenerateDiagrams } from './diagram-batch.js';
+import { batchGenerateReqSections } from './reqdoc-batch.js';
 import {
   picPlanTasks,
   picPublishBundle,
@@ -567,6 +568,43 @@ server.tool(
   async (args) => {
     try {
       return jsonTextResult(reqSaveBlueprint(workspaceDir, args));
+    } catch (err) {
+      return errorTextResult(err);
+    }
+  },
+);
+
+server.tool(
+  'req_batch_generate',
+  '【需求规格说明书并发批量撰写引擎：支持数节至数百节大表高效撰写】在调用 req_plan_sections（及可选 req-architect 生成 req_blueprint.json）后调用：内部启动 6 路 SSE 流式并发任务池（100% 静态前缀命中 Prefix Cache、支持 Doc1/Doc2 规范校验与失败章节自动微批重跑、实时推送前端进度条已完成 X/N 节），一步完成全书正文撰写、保存与 req_validate 强校验！当生成章节数 >= 4（或批次 >= 2）时严禁循环派发几十次 req-writer，直接调用本工具。',
+  {
+    concurrency: z
+      .number()
+      .int()
+      .min(1)
+      .max(32)
+      .optional()
+      .default(6)
+      .describe('并发撰写路数，默认 6（范围 1-32）'),
+    batchSize: z
+      .number()
+      .int()
+      .min(1)
+      .max(10)
+      .optional()
+      .default(4)
+      .describe('每批同时撰写的章节数，默认 4'),
+    overwriteExisting: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe('是否覆盖已有正文的章节；默认 false 支持断点续跑，若用户要求全部重写则设为 true'),
+  },
+  async ({ concurrency, batchSize, overwriteExisting }) => {
+    try {
+      return jsonTextResult(
+        await batchGenerateReqSections(workspaceDir, { concurrency, batchSize, overwriteExisting }),
+      );
     } catch (err) {
       return errorTextResult(err);
     }

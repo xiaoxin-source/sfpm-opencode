@@ -1,9 +1,13 @@
-import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import type { DiagramItemRecord, DiagramSyntax } from './types.js';
+
+const execFileAsync = promisify(execFile);
 
 export function stripMarkdownCodeFences(raw: string): string {
   let code = String(raw || '').trim();
@@ -127,20 +131,34 @@ export function validateDiagramCode(
       if (!/[-.<>]+/.test(code)) {
         errors.push('用例图缺少角色与用例间的连线');
       }
-      const ucMatches = Array.from(code.matchAll(/^\s*usecase\s+"[^"]+"\s+as\s+([\w-]+)/gim)).map((m) => m[1]);
-      if (ucMatches.length > 12) {
-        errors.push(`单张用例图包含 ${ucMatches.length} 个用例（上限 12 个），请仅提炼核心业务用例，不要把底层校验/日志拆成独立用例`);
+      const ucAliases: string[] = [];
+      for (const rawLine of code.split(/\r?\n/)) {
+        const t = rawLine.trim();
+        if (!t || t.startsWith("'")) continue;
+        const mQuoted = t.match(/^usecase\s+"([^"]+)"(?:\s+as\s+([\w-]+))?/i);
+        if (mQuoted) {
+          ucAliases.push(mQuoted[2] || mQuoted[1]);
+          continue;
+        }
+        const mParen = t.match(/^(?:usecase\s+)?\(([^)\n]+)\)(?:\s+as\s+([\w-]+))?/i);
+        if (mParen) {
+          ucAliases.push(mParen[2] || mParen[1]);
+        }
       }
-      if (ucMatches.length > 0) {
+      if (ucAliases.length > 12) {
+        errors.push(`单张用例图包含 ${ucAliases.length} 个用例（上限 12 个），请仅提炼核心业务用例，不要把底层校验/日志拆成独立用例`);
+      }
+      if (ucAliases.length > 0) {
         const linked = new Set<string>();
         for (const line of code.split(/\r?\n/)) {
-          const m = line.trim().match(/^([\w-]+)\s*(?:-{1,2}|\.{1,2})>?\s*([\w-]+)/);
+          const t = line.trim();
+          const m = t.match(/^([\w\u4e00-\u9fa5-]+)\s*(?:<-{1,2}|<\.{1,2}|-{1,2}>?|\.{1,2}>?)\s*([\w\u4e00-\u9fa5-]+)/);
           if (m) {
             linked.add(m[1]);
             linked.add(m[2]);
           }
         }
-        const orphans = ucMatches.filter((u) => !linked.has(u));
+        const orphans = ucAliases.filter((u) => !linked.has(u));
         if (orphans.length > 0) {
           errors.push(`用例图存在未连线的孤立用例: ${orphans.join(', ')}，请补充如 A1 --> ${orphans[0]}`);
         }
@@ -299,7 +317,8 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
   const actors: Array<{ alias: string; label: string; type: string }> = [];
   const actorMap = new Map<string, { alias: string; label: string; type: string }>();
   const useCases: Array<{ alias: string; label: string }> = [];
-  const ucLinks: Array<{ from: string; to: string; dashed: boolean }> = [];
+  const ucAliasSet = new Set<string>();
+  const ucLinks: Array<{ from: string; to: string; dashed: boolean; label?: string }> = [];
   const messages: Array<{ from: string; to: string; label: string; dashed: boolean }> = [];
   const regions: Array<{ title: string; start: number }> = [];
 
@@ -308,6 +327,12 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
       const entry = { type, label, alias };
       actorMap.set(alias, entry);
       actors.push(entry);
+    }
+  };
+  const addUseCase = (label: string, alias: string) => {
+    if (!ucAliasSet.has(alias)) {
+      ucAliasSet.add(alias);
+      useCases.push({ label, alias });
     }
   };
 
@@ -335,17 +360,35 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
     }
     const ucQuoted = trimmed.match(/^usecase\s+"([^"]+)"(?:\s+as\s+([\w-]+))?/i);
     if (ucQuoted) {
-      useCases.push({ label: ucQuoted[1], alias: ucQuoted[2] || ucQuoted[1] });
+      addUseCase(ucQuoted[1], ucQuoted[2] || ucQuoted[1]);
       continue;
     }
-    const msgWithLabel = trimmed.match(/^([\w-]+)\s*((?:-{1,2}|\.{1,2})>)\s*([\w-]+)\s*:\s*(.+)$/);
+    const ucParen = trimmed.match(/^(?:usecase\s+)?\(([^)\n]+)\)(?:\s+as\s+([\w-]+))?/i);
+    if (ucParen) {
+      addUseCase(ucParen[1].trim(), ucParen[2] || ucParen[1].trim());
+      continue;
+    }
+    // Reverse arrow with label: A <-- B : msg or A <- B : msg
+    const revMsgWithLabel = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*(<-{1,2}|<\.{1,2})\s*([\w\u4e00-\u9fa5-]+)\s*:\s*(.+)$/);
+    if (revMsgWithLabel) {
+      const dashed = revMsgWithLabel[2].includes('--') || revMsgWithLabel[2].includes('..');
+      messages.push({ from: revMsgWithLabel[3], to: revMsgWithLabel[1], label: revMsgWithLabel[4].trim(), dashed });
+      ucLinks.push({ from: revMsgWithLabel[3], to: revMsgWithLabel[1], dashed, label: revMsgWithLabel[4].trim() });
+      continue;
+    }
+    const msgWithLabel = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*((?:-{1,2}|\.{1,2})>)\s*([\w\u4e00-\u9fa5-]+)\s*:\s*(.+)$/);
     if (msgWithLabel) {
       const dashed = msgWithLabel[2].includes('--') || msgWithLabel[2].includes('..');
       messages.push({ from: msgWithLabel[1], to: msgWithLabel[3], label: msgWithLabel[4].trim(), dashed });
-      ucLinks.push({ from: msgWithLabel[1], to: msgWithLabel[3], dashed });
+      ucLinks.push({ from: msgWithLabel[1], to: msgWithLabel[3], dashed, label: msgWithLabel[4].trim() });
       continue;
     }
-    const simpleLink = trimmed.match(/^([\w-]+)\s*((?:-{1,2}|\.{1,2})>?)\s*([\w-]+)$/);
+    const revSimpleLink = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*(<-{1,2}|<\.{1,2})\s*([\w\u4e00-\u9fa5-]+)$/);
+    if (revSimpleLink) {
+      ucLinks.push({ from: revSimpleLink[3], to: revSimpleLink[1], dashed: revSimpleLink[2].includes('.') });
+      continue;
+    }
+    const simpleLink = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*((?:-{1,2}|\.{1,2})>?)\s*([\w\u4e00-\u9fa5-]+)$/);
     if (simpleLink) {
       ucLinks.push({ from: simpleLink[1], to: simpleLink[3], dashed: simpleLink[2].includes('.') });
     }
@@ -443,24 +486,47 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
     })
     .join('');
 
-  const ucCoords = new Map<string, { left: number; cy: number }>();
+  const ucCoords = new Map<string, { left: number; right: number; cx: number; cy: number }>();
   const ucSvg = effUcs
     .map((uc, idx) => {
       const c = Math.floor(idx / perCol);
       const r = idx % perCol;
       const cx = 460 + c * 330;
       const cy = 92 + TITLE_H + r * 74;
-      ucCoords.set(uc.alias, { left: cx - 135, cy });
+      ucCoords.set(uc.alias, { left: cx - 135, right: cx + 135, cx, cy });
       return `<g><ellipse fill="#eff6ff" stroke="#2563eb" stroke-width="1.6" cx="${cx}" cy="${cy}" rx="135" ry="26"/>${svgText(uc.label, cx, cy + 4, 'uc-label', 15, 14)}</g>`;
     })
     .join('');
 
   const linkSvg = ucLinks
     .map((l) => {
-      const a = actorCoords.get(l.from);
-      const u = ucCoords.get(l.to);
-      if (!a || !u) return '';
-      return `<line stroke="#475569" stroke-width="1.5" x1="${a.x}" y1="${a.y}" x2="${u.left}" y2="${u.cy}"/>`;
+      const dashAttr = l.dashed ? ' stroke-dasharray="5 4"' : '';
+      const aFrom = actorCoords.get(l.from);
+      const uTo = ucCoords.get(l.to);
+      if (aFrom && uTo) {
+        return `<line stroke="#475569" stroke-width="1.5"${dashAttr} x1="${aFrom.x}" y1="${aFrom.y}" x2="${uTo.left}" y2="${uTo.cy}"/>`;
+      }
+      const uFrom = ucCoords.get(l.from);
+      const aTo = actorCoords.get(l.to);
+      if (uFrom && aTo) {
+        return `<line stroke="#475569" stroke-width="1.5"${dashAttr} x1="${aTo.x}" y1="${aTo.y}" x2="${uFrom.left}" y2="${uFrom.cy}"/>`;
+      }
+      // UseCase -> UseCase relationship (e.g. <<include>> / <<extend>>)
+      if (uFrom && uTo && l.from !== l.to) {
+        const sameCol = Math.abs(uFrom.cx - uTo.cx) < 10;
+        const x1 = sameCol ? uFrom.right : uFrom.cx < uTo.cx ? uFrom.right : uFrom.left;
+        const x2 = sameCol ? uTo.right : uFrom.cx < uTo.cx ? uTo.left : uTo.right;
+        const midX = sameCol ? x1 + 26 : (x1 + x2) / 2;
+        const midY = (uFrom.cy + uTo.cy) / 2;
+        const pathD = sameCol
+          ? `M ${x1} ${uFrom.cy} Q ${midX} ${midY} ${x2} ${uTo.cy}`
+          : `M ${x1} ${uFrom.cy} L ${x2} ${uTo.cy}`;
+        const lblSvg = l.label
+          ? `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="11" fill="#64748b" text-anchor="middle" x="${midX}" y="${midY - 4}">${escapeXml(l.label)}</text>`
+          : '';
+        return `<g><path fill="none" stroke="#64748b" stroke-width="1.4" stroke-dasharray="5 4" d="${pathD}"/>${lblSvg}</g>`;
+      }
+      return '';
     })
     .join('');
 
@@ -509,12 +575,9 @@ function readPngDimensions(buf: Buffer): { width: number; height: number } {
   return { width: 1280, height: 720 };
 }
 
-export function renderDiagramToPngBuffer(
+function buildDiagramHtmlPayload(
   diagram: Pick<DiagramItemRecord, 'diagramSyntax' | 'diagramCode'>,
-): { pngBuffer: Buffer; width: number; height: number } | null {
-  const browser = findLocalHeadlessBrowser();
-  if (!browser) return null;
-
+): { htmlContent: string; viewportW: number; viewportH: number } | null {
   let htmlContent = '';
   let viewportW = 1280;
   let viewportH = 720;
@@ -531,6 +594,25 @@ export function renderDiagramToPngBuffer(
     viewportH = Math.max(320, renderedSvg.height);
     htmlContent = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><style>html,body{margin:0;padding:0;background:#fff;overflow:hidden;}</style></head><body>${renderedSvg.svg}</body></html>`;
   }
+  return { htmlContent, viewportW, viewportH };
+}
+
+function computeDiagramPngHash(diagram: Pick<DiagramItemRecord, 'diagramSyntax' | 'diagramCode'>): string {
+  return crypto
+    .createHash('sha256')
+    .update(`v2|${diagram.diagramSyntax}|${stripMarkdownCodeFences(diagram.diagramCode)}`)
+    .digest('hex')
+    .slice(0, 24);
+}
+
+export function renderDiagramToPngBuffer(
+  diagram: Pick<DiagramItemRecord, 'diagramSyntax' | 'diagramCode'>,
+): { pngBuffer: Buffer; width: number; height: number } | null {
+  const browser = findLocalHeadlessBrowser();
+  if (!browser) return null;
+
+  const payload = buildDiagramHtmlPayload(diagram);
+  if (!payload) return null;
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-diag-shot-'));
   const htmlPath = path.join(tmpDir, 'view.html');
@@ -538,7 +620,7 @@ export function renderDiagramToPngBuffer(
   const profileDir = path.join(tmpDir, 'profile');
 
   try {
-    fs.writeFileSync(htmlPath, htmlContent, 'utf8');
+    fs.writeFileSync(htmlPath, payload.htmlContent, 'utf8');
     execFileSync(
       browser,
       [
@@ -548,7 +630,7 @@ export function renderDiagramToPngBuffer(
         '--hide-scrollbars',
         `--user-data-dir=${profileDir}`,
         '--force-device-scale-factor=2',
-        `--window-size=${viewportW},${viewportH}`,
+        `--window-size=${payload.viewportW},${payload.viewportH}`,
         `--screenshot=${pngPath}`,
         pathToFileURL(htmlPath).toString(),
       ],
@@ -569,4 +651,110 @@ export function renderDiagramToPngBuffer(
       fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     } catch {}
   }
+}
+
+export async function renderDiagramToPngBufferAsync(
+  diagram: Pick<DiagramItemRecord, 'diagramSyntax' | 'diagramCode'>,
+  cacheDir?: string,
+): Promise<{ pngBuffer: Buffer; width: number; height: number } | null> {
+  const hash = computeDiagramPngHash(diagram);
+  const cacheFile = cacheDir ? path.join(cacheDir, `${hash}.png`) : '';
+  if (cacheFile && fs.existsSync(cacheFile)) {
+    try {
+      const cachedBuf = fs.readFileSync(cacheFile);
+      if (cachedBuf.length > 32) {
+        const dim = readPngDimensions(cachedBuf);
+        return { pngBuffer: cachedBuf, width: dim.width, height: dim.height };
+      }
+    } catch {
+      // Cache miss fallback
+    }
+  }
+
+  const browser = findLocalHeadlessBrowser();
+  if (!browser) return null;
+
+  const payload = buildDiagramHtmlPayload(diagram);
+  if (!payload) return null;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-diag-shot-'));
+  const htmlPath = path.join(tmpDir, 'view.html');
+  const pngPath = path.join(tmpDir, 'shot.png');
+  const profileDir = path.join(tmpDir, 'profile');
+
+  try {
+    fs.writeFileSync(htmlPath, payload.htmlContent, 'utf8');
+    await execFileAsync(
+      browser,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-sandbox',
+        '--hide-scrollbars',
+        `--user-data-dir=${profileDir}`,
+        '--force-device-scale-factor=2',
+        `--window-size=${payload.viewportW},${payload.viewportH}`,
+        `--screenshot=${pngPath}`,
+        pathToFileURL(htmlPath).toString(),
+      ],
+      { timeout: 25000 },
+    );
+    if (fs.existsSync(pngPath)) {
+      const buf = fs.readFileSync(pngPath);
+      if (buf.length > 32) {
+        if (cacheDir) {
+          try {
+            fs.mkdirSync(cacheDir, { recursive: true });
+            fs.writeFileSync(cacheFile, buf);
+          } catch {}
+        }
+        const dim = readPngDimensions(buf);
+        return { pngBuffer: buf, width: dim.width, height: dim.height };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch {}
+  }
+}
+
+/**
+ * 异步并发批量渲染多张图表为高清 PNG（带内容指纹缓存 + 实时进度回调）：
+ * - 避免同步 execFileSync 阻塞主线程；
+ * - 未改动的图表 0ms 复用缓存；
+ * - 4 路并发渲染，大幅缩短几十至上百张图嵌入 Word 的截图耗时。
+ */
+export async function renderDiagramsToPngBatch(
+  diagrams: Array<Pick<DiagramItemRecord, 'diagramId' | 'diagramSyntax' | 'diagramCode'>>,
+  options: {
+    cacheDir?: string;
+    concurrency?: number;
+    onProgress?: (done: number, total: number) => void;
+  } = {},
+): Promise<Map<string, { pngBuffer: Buffer; width: number; height: number }>> {
+  const result = new Map<string, { pngBuffer: Buffer; width: number; height: number }>();
+  if (diagrams.length === 0) return result;
+  const concurrency = Math.max(1, Math.min(6, options.concurrency ?? 4));
+  let cursor = 0;
+  let doneCount = 0;
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, diagrams.length) }, async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= diagrams.length) break;
+        const d = diagrams[idx];
+        const shot = await renderDiagramToPngBufferAsync(d, options.cacheDir);
+        if (shot) result.set(d.diagramId, shot);
+        doneCount++;
+        if (options.onProgress) options.onProgress(doneCount, diagrams.length);
+      }
+    }),
+  );
+
+  return result;
 }

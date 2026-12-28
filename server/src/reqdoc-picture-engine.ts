@@ -6,6 +6,8 @@ import {
   AlignmentType,
   BorderStyle,
   Document,
+  Footer,
+  Header,
   HeadingLevel,
   ImageRun,
   Packer,
@@ -19,7 +21,7 @@ import {
 } from 'docx';
 import { normalizeHeaderAlias } from './cosmic-engine.js';
 import {
-  renderDiagramToPngBuffer,
+  renderDiagramsToPngBatch,
   renderDiagramToSvg,
   validateDiagramCode,
 } from './diagram-engine.js';
@@ -288,18 +290,52 @@ export function presentUserOptions(
 
 // ==================== 3. Lightweight .docx ZIP XML Reader & Sample Template ====================
 
-export function extractDocxTemplateParagraphs(docxBuffer: Buffer): {
-  title: string;
-  headings: string[];
-  introParagraphs: Array<{ text: string; isHeading: boolean }>;
-} {
+function readDocxZipTextEntries(docxBuffer: Buffer, wantedPredicate: (name: string) => boolean): Map<string, string> {
+  const out = new Map<string, string>();
   try {
-    // Locate Local File Header entries in standard ZIP (.docx)
+    // Locate End of Central Directory (0x06054b50) for 100% compatibility with Word/WPS data-descriptor ZIPs
+    let eocdOffset = -1;
+    const minSearch = Math.max(0, docxBuffer.length - 65558);
+    for (let i = docxBuffer.length - 22; i >= minSearch; i--) {
+      if (docxBuffer.readUInt32LE(i) === 0x06054b50) {
+        eocdOffset = i;
+        break;
+      }
+    }
+
+    if (eocdOffset >= 0) {
+      const cdCount = docxBuffer.readUInt16LE(eocdOffset + 10);
+      let cdOffset = docxBuffer.readUInt32LE(eocdOffset + 16);
+      for (let idx = 0; idx < cdCount && cdOffset + 46 <= docxBuffer.length; idx++) {
+        if (docxBuffer.readUInt32LE(cdOffset) !== 0x02014b50) break;
+        const compression = docxBuffer.readUInt16LE(cdOffset + 10);
+        const compressedSize = docxBuffer.readUInt32LE(cdOffset + 20);
+        const nameLen = docxBuffer.readUInt16LE(cdOffset + 28);
+        const extraLen = docxBuffer.readUInt16LE(cdOffset + 30);
+        const commentLen = docxBuffer.readUInt16LE(cdOffset + 32);
+        const localHeaderOffset = docxBuffer.readUInt32LE(cdOffset + 42);
+        const entryName = docxBuffer.toString('utf8', cdOffset + 46, cdOffset + 46 + nameLen);
+        cdOffset += 46 + nameLen + extraLen + commentLen;
+
+        if (!wantedPredicate(entryName) || compressedSize <= 0) continue;
+        if (localHeaderOffset + 30 > docxBuffer.length) continue;
+        if (docxBuffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue;
+        const lNameLen = docxBuffer.readUInt16LE(localHeaderOffset + 26);
+        const lExtraLen = docxBuffer.readUInt16LE(localHeaderOffset + 28);
+        const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+        const dataEnd = dataStart + compressedSize;
+        if (dataEnd > docxBuffer.length) continue;
+        const slice = docxBuffer.subarray(dataStart, dataEnd);
+        const raw = compression === 8 ? zlib.inflateRawSync(slice) : compression === 0 ? slice : null;
+        if (raw) out.set(entryName, raw.toString('utf8'));
+      }
+      return out;
+    }
+
+    // Fallback: sequential Local File Header scan
     let offset = 0;
-    let docXml = '';
     while (offset + 30 <= docxBuffer.length) {
-      const sig = docxBuffer.readUInt32LE(offset);
-      if (sig !== 0x04034b50) break;
+      if (docxBuffer.readUInt32LE(offset) !== 0x04034b50) break;
       const compression = docxBuffer.readUInt16LE(offset + 8);
       const compressedSize = docxBuffer.readUInt32LE(offset + 18);
       const nameLen = docxBuffer.readUInt16LE(offset + 26);
@@ -308,15 +344,154 @@ export function extractDocxTemplateParagraphs(docxBuffer: Buffer): {
       const dataStart = offset + 30 + nameLen + extraLen;
       const dataEnd = dataStart + compressedSize;
       if (dataEnd > docxBuffer.length) break;
-
-      if (entryName === 'word/document.xml' && compressedSize > 0) {
+      if (wantedPredicate(entryName) && compressedSize > 0) {
         const slice = docxBuffer.subarray(dataStart, dataEnd);
         const raw = compression === 8 ? zlib.inflateRawSync(slice) : compression === 0 ? slice : null;
-        if (raw) docXml = raw.toString('utf8');
-        break;
+        if (raw) out.set(entryName, raw.toString('utf8'));
       }
       offset = dataEnd;
     }
+  } catch {
+    // Ignore malformed zip
+  }
+  return out;
+}
+
+function decodeXmlText(xml: string): string {
+  return Array.from(xml.matchAll(/<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/g))
+    .map((m) =>
+      m[1]
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&amp;/g, '&'),
+    )
+    .join('')
+    .trim();
+}
+
+interface TemplateRunStyle {
+  font?: string;
+  size?: number;
+  color?: string;
+  bold?: boolean;
+}
+
+export interface DocxTemplateStyleProfile {
+  normal: TemplateRunStyle;
+  title: TemplateRunStyle;
+  headings: Record<number, TemplateRunStyle>;
+  pageMargin?: { top: number; right: number; bottom: number; left: number };
+  headerText?: string;
+  footerText?: string;
+}
+
+function parseRunStyleFromXml(xmlFragment: string): TemplateRunStyle {
+  const style: TemplateRunStyle = {};
+  const fontMatch =
+    xmlFragment.match(/<w:rFonts[^>]*\bw:eastAsia="([^"]+)"/i) ||
+    xmlFragment.match(/<w:rFonts[^>]*\bw:ascii="([^"]+)"/i);
+  if (fontMatch?.[1]) style.font = fontMatch[1].trim();
+  const szMatch = xmlFragment.match(/<w:sz\b[^>]*\bw:val="(\d+)"/i);
+  if (szMatch?.[1]) {
+    const n = Number(szMatch[1]);
+    if (Number.isFinite(n) && n >= 14 && n <= 96) style.size = n;
+  }
+  const colorMatch = xmlFragment.match(/<w:color\b[^>]*\bw:val="([0-9A-Fa-f]{6})"/i);
+  if (colorMatch?.[1] && colorMatch[1].toUpperCase() !== 'AUTO') {
+    style.color = colorMatch[1].toUpperCase();
+  }
+  if (/<w:b(?:\s+w:val="(?:1|true)"|\s*\/)>/i.test(xmlFragment)) {
+    style.bold = true;
+  }
+  return style;
+}
+
+export function extractDocxTemplateStyleProfile(docxBuffer: Buffer): DocxTemplateStyleProfile {
+  const profile: DocxTemplateStyleProfile = {
+    normal: {},
+    title: {},
+    headings: {},
+  };
+  const entries = readDocxZipTextEntries(
+    docxBuffer,
+    (name) =>
+      name === 'word/styles.xml' ||
+      name === 'word/document.xml' ||
+      /^word\/header\d*\.xml$/i.test(name) ||
+      /^word\/footer\d*\.xml$/i.test(name),
+  );
+
+  const stylesXml = entries.get('word/styles.xml') || '';
+  if (stylesXml) {
+    const docDefaults = stylesXml.match(/<w:docDefaults>[\s\S]*?<\/w:docDefaults>/i)?.[0] || '';
+    if (docDefaults) {
+      profile.normal = { ...parseRunStyleFromXml(docDefaults) };
+    }
+    const styleBlocks = stylesXml.match(/<w:style\b[\s\S]*?<\/w:style>/gi) || [];
+    for (const blk of styleBlocks) {
+      const idMatch = blk.match(/\bw:styleId="([^"]+)"/i);
+      const nameMatch = blk.match(/<w:name\b[^>]*\bw:val="([^"]+)"/i);
+      const styleId = (idMatch?.[1] || '').toLowerCase();
+      const styleName = (nameMatch?.[1] || '').toLowerCase();
+      const parsed = parseRunStyleFromXml(blk);
+
+      if (styleId === 'normal' || styleName === 'normal') {
+        profile.normal = { ...profile.normal, ...parsed };
+      } else if (styleId === 'title' || styleName === 'title') {
+        profile.title = { ...profile.title, ...parsed };
+      } else {
+        for (const lvl of [1, 2, 3, 4]) {
+          if (
+            styleId === `heading${lvl}` ||
+            styleId === String(lvl) ||
+            styleName === `heading ${lvl}` ||
+            styleName === `标题 ${lvl}`
+          ) {
+            profile.headings[lvl] = { ...profile.headings[lvl], ...parsed };
+          }
+        }
+      }
+    }
+  }
+
+  const docXml = entries.get('word/document.xml') || '';
+  if (docXml) {
+    const pgMar = docXml.match(/<w:pgMar\b[^>]*>/i)?.[0] || '';
+    if (pgMar) {
+      const top = Number(pgMar.match(/\bw:top="(\d+)"/i)?.[1] || 0);
+      const right = Number(pgMar.match(/\bw:right="(\d+)"/i)?.[1] || 0);
+      const bottom = Number(pgMar.match(/\bw:bottom="(\d+)"/i)?.[1] || 0);
+      const left = Number(pgMar.match(/\bw:left="(\d+)"/i)?.[1] || 0);
+      if (top > 0 && right > 0 && bottom > 0 && left > 0) {
+        profile.pageMargin = { top, right, bottom, left };
+      }
+    }
+  }
+
+  for (const [name, xml] of entries.entries()) {
+    if (/^word\/header\d*\.xml$/i.test(name) && !profile.headerText) {
+      const txt = decodeXmlText(xml);
+      if (txt && txt.length >= 2) profile.headerText = txt;
+    }
+    if (/^word\/footer\d*\.xml$/i.test(name) && !profile.footerText) {
+      const txt = decodeXmlText(xml);
+      if (txt && txt.length >= 2 && !/^\d+$/.test(txt)) profile.footerText = txt;
+    }
+  }
+
+  return profile;
+}
+
+export function extractDocxTemplateParagraphs(docxBuffer: Buffer): {
+  title: string;
+  headings: string[];
+  introParagraphs: Array<{ text: string; isHeading: boolean }>;
+} {
+  try {
+    const entries = readDocxZipTextEntries(docxBuffer, (n) => n === 'word/document.xml');
+    const docXml = entries.get('word/document.xml') || '';
 
     if (!docXml) {
       return { title: '', headings: [], introParagraphs: [] };
@@ -326,14 +501,7 @@ export function extractDocxTemplateParagraphs(docxBuffer: Buffer): {
     const pMatches = docXml.match(/<w:p\b[\s\S]*?<\/w:p>/g) || [];
     for (const pXml of pMatches) {
       const isHeading = /w:pStyle\s+w:val="(?:Heading|Title|\d+|TOC)/i.test(pXml);
-      const texts = Array.from(pXml.matchAll(/<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/g)).map((m) =>
-        m[1]
-          .replace(/&lt;/g, '<')
-          .replace(/&gt;/g, '>')
-          .replace(/&quot;/g, '"')
-          .replace(/&amp;/g, '&'),
-      );
-      const full = texts.join('').trim();
+      const full = decodeXmlText(pXml);
       if (full) {
         paragraphs.push({ text: full, isHeading });
       }
@@ -734,15 +902,27 @@ export function reqPlanSections(
         }
       }
 
-      const sourceRecords = generateEnabled
-        ? nodeRows.slice(0, 25).map((r) => {
-            const d: Record<string, string> = {};
-            for (const h of activeGenHeaders) {
-              if (r[h]) d[h] = r[h];
-            }
-            return d;
-          })
-        : [];
+      // Deduplicate sourceRecords on activeGenHeaders BEFORE slicing so repeated COSMIC sub-process rows never crowd out later requirements!
+      const sourceRecords: Array<Record<string, string>> = [];
+      if (generateEnabled) {
+        const seenSrcKeys = new Set<string>();
+        for (const r of nodeRows) {
+          const d: Record<string, string> = {};
+          const vals: string[] = [];
+          for (const h of activeGenHeaders) {
+            const v = String(r[h] ?? '').trim();
+            if (v) d[h] = v;
+            vals.push(v);
+          }
+          if (vals.every((v) => !v)) continue;
+          const k = vals.join('\u0001');
+          if (!seenSrcKeys.has(k)) {
+            seenSrcKeys.add(k);
+            sourceRecords.push(d);
+            if (sourceRecords.length >= 35) break;
+          }
+        }
+      }
 
       sections.push({
         sectionId: `sec_${String(secSeq).padStart(4, '0')}`,
@@ -1046,14 +1226,17 @@ export async function reqExportDocx(
       })
     : {};
 
-  // Load uploaded Word template metadata (use meaningful title only; never dump template sample/placeholder body paragraphs like A/B/C/D/E into output)
+  // Load uploaded Word template metadata & style profile (inherit font/size/color/margins/header/footer; never dump placeholder body paragraphs like A/B/C/D/E)
   let templateTitle = '';
   let templateLabel = '系统内置标准模板';
+  let templateStyleProfile: DocxTemplateStyleProfile | null = null;
   if (ctx.templatePath && ctx.templatePath !== 'builtin') {
     const absTpl = resolveSafePath(workspaceDir, ctx.templatePath);
     if (fs.existsSync(absTpl)) {
       templateLabel = path.basename(absTpl);
-      const extracted = extractDocxTemplateParagraphs(fs.readFileSync(absTpl));
+      const tplBuf = fs.readFileSync(absTpl);
+      const extracted = extractDocxTemplateParagraphs(tplBuf);
+      templateStyleProfile = extractDocxTemplateStyleProfile(tplBuf);
       const candidateTitle = (extracted.title || '').trim();
       // Ignore single-letter or placeholder sample headings (e.g. "A", "B", "1", "标题1")
       if (candidateTitle.length >= 4 && !/^(?:[A-Za-z]\d*|标题\s*\d*|Heading\s*\d*)$/i.test(candidateTitle)) {
@@ -1062,18 +1245,59 @@ export async function reqExportDocx(
     }
   }
 
-  // Load diagrams if includeDiagrams !== false
+  // Load diagrams if includeDiagrams !== false (async concurrent PNG batch rendering + content-hash PNG cache + live progress)
   const diagramsPath = path.join(stateDir, 'diagrams.json');
   const allDiagrams: DiagramItemRecord[] =
     params.includeDiagrams !== false && fs.existsSync(diagramsPath)
       ? ((JSON.parse(fs.readFileSync(diagramsPath, 'utf8')) as { diagrams?: DiagramItemRecord[] }).diagrams ?? [])
       : [];
 
-  const renderedMap = new Map<string, { pngBuffer: Buffer; width: number; height: number }>();
-  for (const d of allDiagrams) {
-    const shot = renderDiagramToPngBuffer(d);
-    if (shot) renderedMap.set(d.diagramId, shot);
-  }
+  const pngCacheDir = path.join(stateDir, 'diagram_png_cache');
+  const progressPath = path.join(stateDir, 'batch_progress.json');
+  const shotStartAt = Date.now();
+  const shotRunId = `docx_img_${shotStartAt.toString(36)}`;
+  const emitShotProgress = (done: number, total: number, isDone = false) => {
+    if (total < 2) return;
+    try {
+      fs.writeFileSync(
+        progressPath,
+        JSON.stringify(
+          {
+            runId: shotRunId,
+            taskKind: 'docx_export',
+            taskTitle: '高清图表截图与 Word 组装',
+            unitLabel: '张',
+            toolName: 'req_export_docx',
+            startedAtMs: shotStartAt,
+            phase: isDone ? 'completed' : 'running_primary_batches',
+            note: isDone ? '图表渲染完成，正在写入 Word 文件' : `正在渲染并缓存高清图表 (${done}/${total})`,
+            totalInputRows: total,
+            completedSequences: done,
+            streamingSequences: Math.min(total, done + 2),
+            inFlightBatches: isDone ? 0 : Math.min(4, Math.max(0, total - done)),
+            streamingChars: 0,
+            cacheHitRows: 0,
+            totalBatches: total,
+            completedBatches: done,
+            llmRequestCount: 0,
+            elapsedMs: Date.now() - shotStartAt,
+            updatedAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    } catch {}
+  };
+
+  if (allDiagrams.length >= 2) emitShotProgress(0, allDiagrams.length, false);
+  const renderedMap = await renderDiagramsToPngBatch(allDiagrams, {
+    cacheDir: pngCacheDir,
+    concurrency: 4,
+    onProgress: (done, total) => emitShotProgress(done, total, false),
+  });
+  if (allDiagrams.length >= 2) emitShotProgress(allDiagrams.length, allDiagrams.length, true);
 
   const headingMap: Record<number, (typeof HeadingLevel)[keyof typeof HeadingLevel]> = {
     1: HeadingLevel.HEADING_1,
@@ -1292,12 +1516,17 @@ export async function reqExportDocx(
       }
     }
 
-    // Match chapter diagrams by exact titlePath or leaf title
+    // Match chapter diagrams by exact titlePath, suffix match (when template omits top level), or leaf title
     const secPathKey = sec.titlePath.join('/');
     const chapterDiagrams = allDiagrams.filter((d) => {
       if (usedDiagramIds.has(d.diagramId)) return false;
       if (d.titlePath && d.titlePath.length > 0) {
-        return d.titlePath.join('/') === secPathKey;
+        const dPathKey = d.titlePath.join('/');
+        if (dPathKey === secPathKey) return true;
+        if (secPathKey.endsWith(`/${dPathKey}`) || dPathKey.endsWith(`/${secPathKey}`)) return true;
+        const dLeaf = d.titlePath[d.titlePath.length - 1];
+        if (dLeaf && dLeaf === sec.title) return true;
+        return false;
       }
       return d.title.includes(sec.title);
     });
@@ -1330,7 +1559,74 @@ export async function reqExportDocx(
   const outAbs = path.join(outputsDir, fileName);
   const outRel = `outputs/${fileName}`;
 
-  const doc = new Document({ sections: [{ children }] });
+  const tpl = templateStyleProfile;
+  const baseFont = tpl?.normal.font || '微软雅黑';
+  const baseSize = tpl?.normal.size || 21;
+  const buildHeadingRun = (lvl: number, fallbackSize: number, fallbackColor: string) => {
+    const hs = tpl?.headings[lvl];
+    return {
+      font: hs?.font || baseFont,
+      size: hs?.size || fallbackSize,
+      color: hs?.color || fallbackColor,
+      bold: hs?.bold !== false,
+    };
+  };
+
+  const doc = new Document({
+    styles: {
+      default: {
+        document: {
+          run: {
+            font: baseFont,
+            size: baseSize,
+            ...(tpl?.normal.color ? { color: tpl.normal.color } : {}),
+          },
+        },
+        title: {
+          run: {
+            font: tpl?.title.font || baseFont,
+            size: tpl?.title.size || 44,
+            color: tpl?.title.color || '0F172A',
+            bold: tpl?.title.bold !== false,
+          },
+        },
+        heading1: { run: buildHeadingRun(1, 32, '1E3A8A') },
+        heading2: { run: buildHeadingRun(2, 28, '1D4ED8') },
+        heading3: { run: buildHeadingRun(3, 24, '1E40AF') },
+        heading4: { run: buildHeadingRun(4, 22, '334155') },
+      },
+    },
+    sections: [
+      {
+        properties: tpl?.pageMargin ? { page: { margin: tpl.pageMargin } } : undefined,
+        headers: tpl?.headerText
+          ? {
+              default: new Header({
+                children: [
+                  new Paragraph({
+                    alignment: AlignmentType.RIGHT,
+                    children: [new TextRun({ text: tpl.headerText, size: 18, color: '64748B', font: baseFont })],
+                  }),
+                ],
+              }),
+            }
+          : undefined,
+        footers: tpl?.footerText
+          ? {
+              default: new Footer({
+                children: [
+                  new Paragraph({
+                    alignment: AlignmentType.CENTER,
+                    children: [new TextRun({ text: tpl.footerText, size: 18, color: '64748B', font: baseFont })],
+                  }),
+                ],
+              }),
+            }
+          : undefined,
+        children,
+      },
+    ],
+  });
   const buf = await Packer.toBuffer(doc);
   fs.writeFileSync(outAbs, buf);
 
@@ -1388,8 +1684,24 @@ export function picPlanTasks(
   for (const f of fs.readdirSync(picTasksDir)) {
     if (f.endsWith('.json')) fs.unlinkSync(path.join(picTasksDir, f));
   }
+  // Reset stale diagrams from any previous pic_plan_tasks run so cancelled/old diagrams never leak into exports!
+  fs.writeFileSync(path.join(stateDir, 'diagrams.json'), JSON.stringify({ diagrams: [] }, null, 2), 'utf8');
 
-  const titleHeaders = ['一级模块', '二级模块', '三级模块'].filter((h) => table.headers.includes(h));
+  // Prefer the exact titleHeaders from state/req_context.json if a requirement doc was already planned, so diagrams align 100% with Word chapters!
+  let reqCtxTitleHeaders: string[] = [];
+  const reqCtxPath = path.join(stateDir, 'req_context.json');
+  if (fs.existsSync(reqCtxPath)) {
+    try {
+      const reqCtx = JSON.parse(fs.readFileSync(reqCtxPath, 'utf8')) as { titleHeaders?: string[] };
+      if (Array.isArray(reqCtx.titleHeaders)) {
+        reqCtxTitleHeaders = reqCtx.titleHeaders.filter((h) => table.headers.includes(h));
+      }
+    } catch {}
+  }
+  const titleHeaders =
+    reqCtxTitleHeaders.length > 0
+      ? reqCtxTitleHeaders
+      : ['一级模块', '二级模块', '三级模块'].filter((h) => table.headers.includes(h));
   const effTitleHeaders = titleHeaders.length > 0 ? titleHeaders : table.headers.slice(0, Math.min(3, table.headers.length));
   const groupHeader =
     params.groupByHeader && table.headers.includes(params.groupByHeader)

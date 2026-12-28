@@ -654,6 +654,73 @@ function toggleDiagramCode(diagramKey: string) {
   showCodeForDiagram.value[diagramKey] = !showCodeForDiagram.value[diagramKey];
 }
 
+// Diagram bundle pagination & search (prevents DOM lag when rendering 50-500+ diagrams)
+interface DiagramViewFilterState {
+  kind: 'ALL' | 'ARCHITECTURE' | 'USE_CASE' | 'SEQUENCE';
+  keyword: string;
+  page: number;
+  pageSize: number;
+  loadingAll?: boolean;
+}
+const diagramFilterStates = ref<Record<string, DiagramViewFilterState>>({});
+
+function getDiagramFilterState(artId: string): DiagramViewFilterState {
+  if (!diagramFilterStates.value[artId]) {
+    diagramFilterStates.value[artId] = {
+      kind: 'ALL',
+      keyword: '',
+      page: 1,
+      pageSize: 6,
+    };
+  }
+  return diagramFilterStates.value[artId];
+}
+
+function getFilteredDiagramItems(art: GeneratedArtifact): DiagramArtifactEntry[] {
+  const items = art.diagramStats?.items || [];
+  const st = getDiagramFilterState(art.id);
+  const kw = st.keyword.trim().toLowerCase();
+  return items.filter((d) => {
+    if (st.kind !== 'ALL' && d.kind !== st.kind) return false;
+    if (kw && !`${d.title} ${d.diagramId} ${(d.titlePath || []).join('/')}`.toLowerCase().includes(kw)) return false;
+    return true;
+  });
+}
+
+function getPagedDiagramItems(art: GeneratedArtifact): DiagramArtifactEntry[] {
+  const filtered = getFilteredDiagramItems(art);
+  if (filtered.length <= 6) return filtered;
+  const st = getDiagramFilterState(art.id);
+  const maxPage = Math.max(1, Math.ceil(filtered.length / st.pageSize));
+  if (st.page > maxPage) st.page = maxPage;
+  const start = (st.page - 1) * st.pageSize;
+  return filtered.slice(start, start + st.pageSize);
+}
+
+function getDiagramTotalPages(art: GeneratedArtifact): number {
+  const filtered = getFilteredDiagramItems(art);
+  const st = getDiagramFilterState(art.id);
+  return Math.max(1, Math.ceil(filtered.length / st.pageSize));
+}
+
+async function loadAllDiagramsForArtifact(art: GeneratedArtifact) {
+  if (!currentConv.value || !art.diagramStats) return;
+  const st = getDiagramFilterState(art.id);
+  if (st.loadingAll) return;
+  st.loadingAll = true;
+  try {
+    const res = await studioApi.previewArtifact(currentConv.value.id, art.id);
+    const full = (res as any)?.diagramPreview;
+    if (full && Array.isArray(full.items)) {
+      art.diagramStats = full;
+    }
+  } catch (err) {
+    alert(`加载全部图表失败：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    st.loadingAll = false;
+  }
+}
+
 async function handleSend() {
   if (isStreaming.value) return;
   const text = inputText.value.trim();
@@ -1751,9 +1818,109 @@ onMounted(async () => {
                     <span v-if="art.note" style="font-size: 12px; color: #475569">{{ art.note }}</span>
                   </div>
 
+                  <!-- Diagram Filter & Pagination Bar (when > 6 diagrams to keep browser smooth) -->
+                  <div
+                    v-if="art.diagramStats.totalDiagrams > 6 || art.diagramStats.items.length > 6"
+                    class="diagram-toolbar"
+                  >
+                    <div class="diagram-toolbar-left">
+                      <button
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getDiagramFilterState(art.id).kind === 'ALL' }"
+                        @click="
+                          getDiagramFilterState(art.id).kind = 'ALL';
+                          getDiagramFilterState(art.id).page = 1;
+                        "
+                      >
+                        全部 ({{ art.diagramStats.items.length }})
+                      </button>
+                      <button
+                        v-if="art.diagramStats.architectureCount > 0"
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getDiagramFilterState(art.id).kind === 'ARCHITECTURE' }"
+                        @click="
+                          getDiagramFilterState(art.id).kind = 'ARCHITECTURE';
+                          getDiagramFilterState(art.id).page = 1;
+                        "
+                      >
+                        架构图 ({{ art.diagramStats.architectureCount }})
+                      </button>
+                      <button
+                        v-if="art.diagramStats.useCaseCount > 0"
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getDiagramFilterState(art.id).kind === 'USE_CASE' }"
+                        @click="
+                          getDiagramFilterState(art.id).kind = 'USE_CASE';
+                          getDiagramFilterState(art.id).page = 1;
+                        "
+                      >
+                        用例图 ({{ art.diagramStats.useCaseCount }})
+                      </button>
+                      <button
+                        v-if="art.diagramStats.sequenceCount > 0"
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getDiagramFilterState(art.id).kind === 'SEQUENCE' }"
+                        @click="
+                          getDiagramFilterState(art.id).kind = 'SEQUENCE';
+                          getDiagramFilterState(art.id).page = 1;
+                        "
+                      >
+                        时序图 ({{ art.diagramStats.sequenceCount }})
+                      </button>
+                      <input
+                        v-model="getDiagramFilterState(art.id).keyword"
+                        type="text"
+                        placeholder="按标题或 ID 筛选..."
+                        class="diagram-search-input"
+                        @input="getDiagramFilterState(art.id).page = 1"
+                      />
+                    </div>
+                    <div class="diagram-toolbar-right">
+                      <button
+                        v-if="art.diagramStats.totalDiagrams > art.diagramStats.items.length"
+                        type="button"
+                        class="btn btn-sm"
+                        style="border-color: #0284c7; color: #0369a1"
+                        :disabled="getDiagramFilterState(art.id).loadingAll"
+                        @click="loadAllDiagramsForArtifact(art)"
+                      >
+                        {{
+                          getDiagramFilterState(art.id).loadingAll
+                            ? '加载中...'
+                            : `📦 加载全部 ${art.diagramStats.totalDiagrams} 张`
+                        }}
+                      </button>
+                      <template v-if="getDiagramTotalPages(art) > 1">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          :disabled="getDiagramFilterState(art.id).page <= 1"
+                          @click="getDiagramFilterState(art.id).page--"
+                        >
+                          上一页
+                        </button>
+                        <span class="diagram-page-info">
+                          第 {{ getDiagramFilterState(art.id).page }} / {{ getDiagramTotalPages(art) }} 页
+                        </span>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          :disabled="getDiagramFilterState(art.id).page >= getDiagramTotalPages(art)"
+                          @click="getDiagramFilterState(art.id).page++"
+                        >
+                          下一页
+                        </button>
+                      </template>
+                    </div>
+                  </div>
+
                   <div class="inline-diagrams-list">
                     <div
-                      v-for="diag in art.diagramStats.items"
+                      v-for="diag in getPagedDiagramItems(art)"
                       :key="`${art.id}_${diag.diagramId}`"
                       class="diagram-item-box"
                     >

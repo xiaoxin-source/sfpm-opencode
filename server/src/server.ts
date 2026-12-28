@@ -16,6 +16,7 @@ import {
 import { StudioStore, emptyTokenUsage } from './store.js';
 import type {
   ChatMessageRecord,
+  GeneratedArtifact,
   PlannedDocSection,
   TokenUsageSummary,
   TraceEventItem,
@@ -571,9 +572,22 @@ export function createStudioServer(params: {
             });
             return;
           } else if (aType === 'diagram-bundle') {
+            let fullDiagramPreview = artifact.diagramStats;
+            try {
+              const manifestPath = path.join(wsDir, 'outputs', 'artifacts_manifest.json');
+              if (fs.existsSync(manifestPath)) {
+                const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+                  artifacts?: GeneratedArtifact[];
+                };
+                const matched = (manifest.artifacts || []).find((a) => a.id === artifact.id);
+                if (matched?.diagramStats?.items?.length) {
+                  fullDiagramPreview = matched.diagramStats;
+                }
+              }
+            } catch {}
             sendJson(res, 200, {
               artifact,
-              diagramPreview: artifact.diagramStats,
+              diagramPreview: fullDiagramPreview,
             });
             return;
           } else {

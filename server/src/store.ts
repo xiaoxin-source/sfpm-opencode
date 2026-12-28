@@ -153,7 +153,7 @@ export class StudioStore {
 
   saveSettings(patch: Partial<StudioSettings>): StudioSettings {
     this.settings = { ...this.settings, ...patch };
-    fs.writeFileSync(this.settingsPath, JSON.stringify(this.settings, null, 2), 'utf8');
+    this.writeJsonAtomic(this.settingsPath, this.settings);
     return this.settings;
   }
 
@@ -224,7 +224,7 @@ export class StudioStore {
       this.models[0].isDefault = true;
     }
 
-    fs.writeFileSync(this.modelsPath, JSON.stringify(this.models, null, 2), 'utf8');
+    this.writeJsonAtomic(this.modelsPath, this.models);
     return record;
   }
 
@@ -238,7 +238,7 @@ export class StudioStore {
       if (!this.models.some((m) => m.isDefault) && this.models.length > 0) {
         this.models[0].isDefault = true;
       }
-      fs.writeFileSync(this.modelsPath, JSON.stringify(this.models, null, 2), 'utf8');
+      this.writeJsonAtomic(this.modelsPath, this.models);
       return true;
     }
     return false;
@@ -289,8 +289,47 @@ export class StudioStore {
     return true;
   }
 
+  private writeJsonAtomic(filePath: string, payload: unknown): void {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+    const serialized = JSON.stringify(payload, null, 2);
+    fs.writeFileSync(tmpPath, serialized, 'utf8');
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      // Windows fallback when target is briefly locked by antivirus/indexer
+      fs.writeFileSync(filePath, serialized, 'utf8');
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {}
+    }
+  }
+
   saveConversations(): void {
-    fs.writeFileSync(this.conversationsPath, JSON.stringify(this.conversations, null, 2), 'utf8');
+    // Keep conversations.json lean: cap inline diagramStats.items at 24 per artifact (full items live in workspace artifacts_manifest.json & state/diagrams.json)
+    const compactConvs = this.conversations.map((c) => {
+      const trimArt = (a: ConversationRecord['artifacts'][number]) => {
+        if (a.artifactType === 'diagram-bundle' && a.diagramStats && a.diagramStats.items.length > 24) {
+          return {
+            ...a,
+            diagramStats: {
+              ...a.diagramStats,
+              items: a.diagramStats.items.slice(0, 24),
+            },
+          };
+        }
+        return a;
+      };
+      return {
+        ...c,
+        artifacts: (c.artifacts || []).map(trimArt),
+        messages: (c.messages || []).map((m) =>
+          m.artifacts?.length ? { ...m, artifacts: m.artifacts.map(trimArt) } : m,
+        ),
+      };
+    });
+    this.writeJsonAtomic(this.conversationsPath, compactConvs);
   }
 
   getWorkspaceDir(convId: string): string {

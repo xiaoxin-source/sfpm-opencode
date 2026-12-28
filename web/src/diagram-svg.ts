@@ -117,7 +117,8 @@ export function renderOfflineDiagramSvg(syntax: DiagramSyntax, rawCode: string):
   const actors: Array<{ alias: string; label: string; type: string }> = [];
   const actorMap = new Map<string, { alias: string; label: string; type: string }>();
   const useCases: Array<{ alias: string; label: string }> = [];
-  const ucLinks: Array<{ from: string; to: string; dashed: boolean }> = [];
+  const ucAliasSet = new Set<string>();
+  const ucLinks: Array<{ from: string; to: string; dashed: boolean; label?: string }> = [];
   const messages: Array<{ from: string; to: string; label: string; dashed: boolean }> = [];
 
   const addActor = (type: string, label: string, alias: string) => {
@@ -125,6 +126,12 @@ export function renderOfflineDiagramSvg(syntax: DiagramSyntax, rawCode: string):
       const entry = { type, label, alias };
       actorMap.set(alias, entry);
       actors.push(entry);
+    }
+  };
+  const addUseCase = (label: string, alias: string) => {
+    if (!ucAliasSet.has(alias)) {
+      ucAliasSet.add(alias);
+      useCases.push({ label, alias });
     }
   };
 
@@ -144,17 +151,34 @@ export function renderOfflineDiagramSvg(syntax: DiagramSyntax, rawCode: string):
     }
     const ucQuoted = trimmed.match(/^usecase\s+"([^"]+)"(?:\s+as\s+([\w-]+))?/i);
     if (ucQuoted) {
-      useCases.push({ label: ucQuoted[1], alias: ucQuoted[2] || ucQuoted[1] });
+      addUseCase(ucQuoted[1], ucQuoted[2] || ucQuoted[1]);
       continue;
     }
-    const msgWithLabel = trimmed.match(/^([\w-]+)\s*((?:-{1,2}|\.{1,2})>)\s*([\w-]+)\s*:\s*(.+)$/);
+    const ucParen = trimmed.match(/^(?:usecase\s+)?\(([^)\n]+)\)(?:\s+as\s+([\w-]+))?/i);
+    if (ucParen) {
+      addUseCase(ucParen[1].trim(), ucParen[2] || ucParen[1].trim());
+      continue;
+    }
+    const revMsgWithLabel = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*(<-{1,2}|<\.{1,2})\s*([\w\u4e00-\u9fa5-]+)\s*:\s*(.+)$/);
+    if (revMsgWithLabel) {
+      const dashed = revMsgWithLabel[2].includes('--') || revMsgWithLabel[2].includes('..');
+      messages.push({ from: revMsgWithLabel[3], to: revMsgWithLabel[1], label: revMsgWithLabel[4].trim(), dashed });
+      ucLinks.push({ from: revMsgWithLabel[3], to: revMsgWithLabel[1], dashed, label: revMsgWithLabel[4].trim() });
+      continue;
+    }
+    const msgWithLabel = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*((?:-{1,2}|\.{1,2})>)\s*([\w\u4e00-\u9fa5-]+)\s*:\s*(.+)$/);
     if (msgWithLabel) {
       const dashed = msgWithLabel[2].includes('--') || msgWithLabel[2].includes('..');
       messages.push({ from: msgWithLabel[1], to: msgWithLabel[3], label: msgWithLabel[4].trim(), dashed });
-      ucLinks.push({ from: msgWithLabel[1], to: msgWithLabel[3], dashed });
+      ucLinks.push({ from: msgWithLabel[1], to: msgWithLabel[3], dashed, label: msgWithLabel[4].trim() });
       continue;
     }
-    const simpleLink = trimmed.match(/^([\w-]+)\s*((?:-{1,2}|\.{1,2})>?)\s*([\w-]+)$/);
+    const revSimpleLink = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*(<-{1,2}|<\.{1,2})\s*([\w\u4e00-\u9fa5-]+)$/);
+    if (revSimpleLink) {
+      ucLinks.push({ from: revSimpleLink[3], to: revSimpleLink[1], dashed: revSimpleLink[2].includes('.') });
+      continue;
+    }
+    const simpleLink = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*((?:-{1,2}|\.{1,2})>?)\s*([\w\u4e00-\u9fa5-]+)$/);
     if (simpleLink) {
       ucLinks.push({ from: simpleLink[1], to: simpleLink[3], dashed: simpleLink[2].includes('.') });
     }
@@ -250,24 +274,46 @@ export function renderOfflineDiagramSvg(syntax: DiagramSyntax, rawCode: string):
     })
     .join('');
 
-  const ucCoords = new Map<string, { left: number; cy: number }>();
+  const ucCoords = new Map<string, { left: number; right: number; cx: number; cy: number }>();
   const ucSvg = effUcs
     .map((uc, idx) => {
       const c = Math.floor(idx / perCol);
       const r = idx % perCol;
       const cx = 450 + c * 320;
       const cy = 88 + TITLE_H + r * 72;
-      ucCoords.set(uc.alias, { left: cx - 132, cy });
+      ucCoords.set(uc.alias, { left: cx - 132, right: cx + 132, cx, cy });
       return `<g><ellipse fill="#eff6ff" stroke="#2563eb" stroke-width="1.6" cx="${cx}" cy="${cy}" rx="132" ry="25"/>${svgText(uc.label, cx, cy + 4, 'uc-label', 15, 14)}</g>`;
     })
     .join('');
 
   const linkSvg = ucLinks
     .map((l) => {
-      const a = actorCoords.get(l.from);
-      const u = ucCoords.get(l.to);
-      if (!a || !u) return '';
-      return `<line stroke="#475569" stroke-width="1.5" x1="${a.x}" y1="${a.y}" x2="${u.left}" y2="${u.cy}"/>`;
+      const dashAttr = l.dashed ? ' stroke-dasharray="5 4"' : '';
+      const aFrom = actorCoords.get(l.from);
+      const uTo = ucCoords.get(l.to);
+      if (aFrom && uTo) {
+        return `<line stroke="#475569" stroke-width="1.5"${dashAttr} x1="${aFrom.x}" y1="${aFrom.y}" x2="${uTo.left}" y2="${uTo.cy}"/>`;
+      }
+      const uFrom = ucCoords.get(l.from);
+      const aTo = actorCoords.get(l.to);
+      if (uFrom && aTo) {
+        return `<line stroke="#475569" stroke-width="1.5"${dashAttr} x1="${aTo.x}" y1="${aTo.y}" x2="${uFrom.left}" y2="${uFrom.cy}"/>`;
+      }
+      if (uFrom && uTo && l.from !== l.to) {
+        const sameCol = Math.abs(uFrom.cx - uTo.cx) < 10;
+        const x1 = sameCol ? uFrom.right : uFrom.cx < uTo.cx ? uFrom.right : uFrom.left;
+        const x2 = sameCol ? uTo.right : uFrom.cx < uTo.cx ? uTo.left : uTo.right;
+        const midX = sameCol ? x1 + 24 : (x1 + x2) / 2;
+        const midY = (uFrom.cy + uTo.cy) / 2;
+        const pathD = sameCol
+          ? `M ${x1} ${uFrom.cy} Q ${midX} ${midY} ${x2} ${uTo.cy}`
+          : `M ${x1} ${uFrom.cy} L ${x2} ${uTo.cy}`;
+        const lblSvg = l.label
+          ? `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="11" fill="#64748b" text-anchor="middle" x="${midX}" y="${midY - 4}">${escapeXml(l.label)}</text>`
+          : '';
+        return `<g><path fill="none" stroke="#64748b" stroke-width="1.4" stroke-dasharray="5 4" d="${pathD}"/>${lblSvg}</g>`;
+      }
+      return '';
     })
     .join('');
 

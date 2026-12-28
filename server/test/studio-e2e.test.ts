@@ -29,9 +29,11 @@ import {
   validateSingleSequenceItems,
 } from '../src/cosmic-batch.js';
 import { batchGenerateDiagrams } from '../src/diagram-batch.js';
-import { validateDiagramCode } from '../src/diagram-engine.js';
+import { renderDiagramToSvg, validateDiagramCode } from '../src/diagram-engine.js';
+import { batchGenerateReqSections } from '../src/reqdoc-batch.js';
 import {
   createSampleRequirementTemplateDocx,
+  extractDocxTemplateStyleProfile,
   picPlanTasks,
   picPublishBundle,
   picSaveDiagram,
@@ -1348,6 +1350,83 @@ test('5. COSMIC Concurrent Batch Engine: Pipe DSL parser, Prefix-Cache prompt in
       assert.equal(picBatchRes.status, 'PASS');
       assert.equal(picBatchRes.succeededCount, 7, '并发批量制图引擎应全部通过校验并保存 7 张图');
       assert.equal(picBatchRes.failedCount, 0);
+
+      // 5d. Verify Fix #1: re-running picPlanTasks clears stale diagrams.json
+      const picRePlan = picPlanTasks(workspaceDir, {
+        excelPath: 'latest_cosmic',
+        includeArchitecture: true,
+        includeUseCase: false,
+        includeSequence: false,
+        maxDiagrams: 1,
+      });
+      assert.equal(picRePlan.totalTasks, 1);
+      const afterResetDiagrams = JSON.parse(
+        fs.readFileSync(path.join(workspaceDir, 'state', 'diagrams.json'), 'utf8'),
+      ) as { diagrams: any[] };
+      assert.equal(afterResetDiagrams.diagrams.length, 0, '重新规划画图时必须清空旧 state/diagrams.json 防止旧图残留');
+
+      // 5e. Verify Fix #6: Parenthesized PlantUML usecases, reversed arrows & <<include>> links render in SVG
+      const parenUc = `@startuml\nleft to right direction\ntitle 括号用例测试\nactor "管理员" as A1\nusecase (查询端口白名单) as UC1\n(核验签名状态) as UC2\nUC1 <-- A1\nUC1 ..> UC2 : <<include>>\n@enduml`;
+      const parenVal = validateDiagramCode('plantuml', parenUc);
+      assert.equal(parenVal.valid, true, `括号用例与反向连线应通过校验: ${parenVal.errors.join(';')}`);
+      const parenSvg = renderDiagramToSvg('plantuml', parenUc);
+      assert.ok(parenSvg && parenSvg.svg.includes('查询端口白名单') && parenSvg.svg.includes('核验签名状态') && parenSvg.svg.includes('&lt;&lt;include&gt;&gt;'));
+
+      // 5f. Verify Fix #3, #4, #7: Concurrent req_batch_generate + deduplicated sourceRecords + template style extraction
+      const sampleTplPath = path.join(workspaceDir, 'uploads', 'custom_tpl.docx');
+      await createSampleRequirementTemplateDocx(sampleTplPath);
+      const tplStyle = extractDocxTemplateStyleProfile(fs.readFileSync(sampleTplPath));
+      assert.ok(tplStyle && typeof tplStyle === 'object');
+
+      const reqPlan = reqPlanSections(workspaceDir, {
+        excelPath: 'latest_cosmic',
+        templatePath: 'uploads/custom_tpl.docx',
+        docMode: 'doc1',
+        titleHeaders: ['一级模块', '二级模块'],
+        generateLevels: [2],
+        generateHeaders: ['功能用户需求'],
+        displayHeaders: ['功能过程'],
+      });
+      assert.ok(reqPlan.generateSectionCount >= 1);
+
+      const mockReqLlm = http.createServer(async (req, res) => {
+        const bufs: Buffer[] = [];
+        for await (const ch of req) bufs.push(ch as Buffer);
+        const body = JSON.parse(Buffer.concat(bufs).toString('utf8')) as {
+          messages?: Array<{ role: string; content: string }>;
+        };
+        const userText = body.messages?.[1]?.content || '';
+        const secIds = Array.from(userText.matchAll(/"sectionId"\s*:\s*"(sec_\d+)"/g)).map((m) => m[1]);
+        const out = secIds
+          .map(
+            (id) =>
+              `===SECTION:${id}===\n【功能描述】：本模块面向系统管理员与行业核心业务程序，负责完整支撑当前业务场景的接入核验、规则匹配、状态持久化记录及结果反馈，确保业务链路安全可控、全过程可追溯。\n===END===`,
+          )
+          .join('\n\n');
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            id: 'mock-req',
+            choices: [{ index: 0, message: { role: 'assistant', content: out }, finish_reason: 'stop' }],
+          }),
+        );
+      });
+      await new Promise<void>((resolve) => mockReqLlm.listen(0, '127.0.0.1', resolve));
+      const reqLlmPort = (mockReqLlm.address() as any).port;
+      try {
+        const reqBatchRes = await batchGenerateReqSections(workspaceDir, {
+          concurrency: 4,
+          batchSize: 3,
+          llmBaseUrl: `http://127.0.0.1:${reqLlmPort}/v1`,
+          model: 'mock-req-model',
+        });
+        assert.equal(reqBatchRes.status, 'PASS');
+        assert.equal(reqBatchRes.writtenSections, reqPlan.generateSectionCount);
+        const docxArt = await reqExportDocx(workspaceDir, { includeDiagrams: false });
+        assert.ok(docxArt.fileName.endsWith('.docx'));
+      } finally {
+        mockReqLlm.close();
+      }
     } finally {
       mockDiagramLlm.close();
     }

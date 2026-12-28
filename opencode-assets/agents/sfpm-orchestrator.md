@@ -74,7 +74,9 @@
 当用户提交了配置表单或确认参数（若用户消息中包含了精确的 `titleHeaders`、`generateLevels`、`levelGenerateHeaders`、`levelWordCounts`、`displayHeaders`、`docMode`、`templatePath`，务必原样传给 `req_plan_sections`！）：
 1. 调用 `req_plan_sections` 生成章节骨架与批次 `req_batch_XX`；
 2. 若 `generateSectionCount > 5`，先委派 `req-architect` 读取 `state/req_outline.json` 调用 `req_save_blueprint` 统一全书角色与术语；
-3. 按批次委派 `req-writer`（或 `totalBatches === 1` 时加载 `requirement-doc` 技能撰写）完成所有批次并校验通过；
+3. **撰写全书章节正文**：
+   - 当 `generateSectionCount >= 4`（或 `totalBatches >= 2`）时：**严禁循环委派几十次 `req-writer` 子智能体！** 直接调用 **1 次** `req_batch_generate`（默认 6 路 SSE 流式并发 + 静态前缀命中 Prefix Cache + 逐节强校验与失败重跑 + 前端实时进度条）一步完成全书撰写与校验！
+   - 当 `generateSectionCount <= 3`（仅 1-3 节小文档）时：可加载 `requirement-doc` 技能撰写或直接调用 `req_batch_generate`；
 4. 调用全书 `req_validate` 确认 `status === "PASS"`，再调用 `req_export_docx` 生成 `.docx` 文件！
 5. 回复用户章节统计摘要，并主动提示：“需求文档已生成！您可以直接下载或在线预览，也可以对任意章节提修改意见，或者继续让我为您**生成系统功能架构图、用例图、时序图并嵌回文档**。”
 
