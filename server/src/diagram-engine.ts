@@ -313,7 +313,7 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
 
   // Parse PlantUML
   const titleMatch = code.match(/^\s*title\s+(.+)$/im);
-  const title = titleMatch ? titleMatch[1].trim() : '';
+  const title = titleMatch ? titleMatch[1].trim().replace(/^["'“”]+|["'“”]+$/g, '') : '';
   const actors: Array<{ alias: string; label: string; type: string }> = [];
   const actorMap = new Map<string, { alias: string; label: string; type: string }>();
   const useCases: Array<{ alias: string; label: string }> = [];
@@ -409,9 +409,9 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
       participants.map((p, i) => [p.alias, 130 + i * ((width - 260) / Math.max(participants.length - 1, 1))]),
     );
     const TITLE_H = title ? 34 : 0;
-    const TOP_H = 104 + TITLE_H;
-    const ROW_H = 54;
-    const height = Math.max(280, TOP_H + messages.length * ROW_H + 80);
+    const TOP_H = 142 + TITLE_H;
+    const ROW_H = 56;
+    const height = Math.max(300, TOP_H + messages.length * ROW_H + 80);
 
     const pTop = participants
       .map((p) => {
@@ -435,7 +435,8 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
         const dashAttr = m.dashed ? ' stroke-dasharray="6 4"' : '';
         const lx = Math.min(from, to) + 18;
         const maxW = Math.max(90, Math.abs(to - from) - 32);
-        const lines = wrapLabelByWidth(`${idx + 1}. ${m.label}`, maxW, 2);
+        const cleanLabel = m.label.replace(/\\n/g, ' ').replace(/\s+/g, ' ').trim();
+        const lines = wrapLabelByWidth(`${idx + 1}. ${cleanLabel}`, maxW, 2);
         return (
           `<g>` +
           `<line stroke="#1d4ed8" stroke-width="2"${dashAttr} x1="${from}" y1="${y}" x2="${to}" y2="${y}"/>` +

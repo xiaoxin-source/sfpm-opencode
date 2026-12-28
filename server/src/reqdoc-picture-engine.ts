@@ -1673,6 +1673,7 @@ export async function reqExportDocx(
           }),
         ],
         alignment: AlignmentType.CENTER,
+        keepNext: true,
         spacing: { before: 180, after: 80 },
       }),
     );
@@ -1740,6 +1741,12 @@ export async function reqExportDocx(
 
   let totalWords = 0;
 
+  const DIAGRAM_KIND_ORDER: Record<DiagramItemRecord['kind'], number> = {
+    ARCHITECTURE: 0,
+    USE_CASE: 1,
+    SEQUENCE: 2,
+  };
+
   for (const sec of sections) {
     const lvl = Math.max(1, Math.min(5, sec.level));
     const hs = tpl?.headings[lvl];
@@ -1757,6 +1764,38 @@ export async function reqExportDocx(
         spacing: hSpacing,
       }),
     );
+
+    // Insert matched chapter diagrams immediately BELOW the heading and ABOVE the body description / functional list
+    const secPathKey = sec.titlePath.join('/');
+    const isArchTargetSection =
+      hasMatchingArchTarget &&
+      (sec.sectionId === archTarget ||
+        sec.title === archTarget ||
+        `${sec.numberLabel} ${sec.title}` === archTarget ||
+        secPathKey === archTarget);
+    const chapterDiagrams = allDiagrams
+      .filter((d) => {
+        if (usedDiagramIds.has(d.diagramId)) return false;
+        if (d.kind === 'ARCHITECTURE' && isArchTargetSection) return true;
+        if (d.titlePath && d.titlePath.length > 0) {
+          const dPathKey = d.titlePath.join('/');
+          if (dPathKey === secPathKey) return true;
+          if (secPathKey.endsWith(`/${dPathKey}`) || dPathKey.endsWith(`/${secPathKey}`)) return true;
+          const dLeaf = d.titlePath[d.titlePath.length - 1];
+          if (dLeaf && dLeaf === sec.title) return true;
+          return false;
+        }
+        return d.title.includes(sec.title);
+      })
+      .sort((a, b) => {
+        const ka = DIAGRAM_KIND_ORDER[a.kind] ?? 9;
+        const kb = DIAGRAM_KIND_ORDER[b.kind] ?? 9;
+        if (ka !== kb) return ka - kb;
+        return (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+      });
+    for (const d of chapterDiagrams) {
+      pushDiagramBlock(d);
+    }
 
     if (sec.content) {
       totalWords += sec.content.length;
@@ -1913,31 +1952,6 @@ export async function reqExportDocx(
           }),
         );
       }
-    }
-
-    // Match chapter diagrams by explicit architectureInsertTarget, exact titlePath, suffix match, or leaf title
-    const secPathKey = sec.titlePath.join('/');
-    const isArchTargetSection =
-      hasMatchingArchTarget &&
-      (sec.sectionId === archTarget ||
-        sec.title === archTarget ||
-        `${sec.numberLabel} ${sec.title}` === archTarget ||
-        secPathKey === archTarget);
-    const chapterDiagrams = allDiagrams.filter((d) => {
-      if (usedDiagramIds.has(d.diagramId)) return false;
-      if (d.kind === 'ARCHITECTURE' && isArchTargetSection) return true;
-      if (d.titlePath && d.titlePath.length > 0) {
-        const dPathKey = d.titlePath.join('/');
-        if (dPathKey === secPathKey) return true;
-        if (secPathKey.endsWith(`/${dPathKey}`) || dPathKey.endsWith(`/${secPathKey}`)) return true;
-        const dLeaf = d.titlePath[d.titlePath.length - 1];
-        if (dLeaf && dLeaf === sec.title) return true;
-        return false;
-      }
-      return d.title.includes(sec.title);
-    });
-    for (const d of chapterDiagrams) {
-      pushDiagramBlock(d);
     }
   }
 

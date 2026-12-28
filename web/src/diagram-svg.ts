@@ -113,7 +113,7 @@ export function renderOfflineDiagramSvg(syntax: DiagramSyntax, rawCode: string):
   if (syntax !== 'plantuml' && syntax !== 'plantuml-sequence') return '';
 
   const titleMatch = code.match(/^\s*title\s+(.+)$/im);
-  const title = titleMatch ? titleMatch[1].trim() : '';
+  const title = titleMatch ? titleMatch[1].trim().replace(/^["'“”]+|["'“”]+$/g, '') : '';
   const actors: Array<{ alias: string; label: string; type: string }> = [];
   const actorMap = new Map<string, { alias: string; label: string; type: string }>();
   const useCases: Array<{ alias: string; label: string }> = [];
@@ -198,9 +198,9 @@ export function renderOfflineDiagramSvg(syntax: DiagramSyntax, rawCode: string):
       participants.map((p, i) => [p.alias, 125 + i * ((width - 250) / Math.max(participants.length - 1, 1))]),
     );
     const TITLE_H = title ? 32 : 0;
-    const TOP_H = 100 + TITLE_H;
-    const ROW_H = 52;
-    const height = Math.max(260, TOP_H + messages.length * ROW_H + 70);
+    const TOP_H = 138 + TITLE_H;
+    const ROW_H = 54;
+    const height = Math.max(280, TOP_H + messages.length * ROW_H + 70);
 
     const pTop = participants
       .map((p) => {
@@ -224,7 +224,8 @@ export function renderOfflineDiagramSvg(syntax: DiagramSyntax, rawCode: string):
         const dashAttr = m.dashed ? ' stroke-dasharray="6 4"' : '';
         const lx = Math.min(from, to) + 16;
         const maxW = Math.max(85, Math.abs(to - from) - 28);
-        const lines = wrapLabelByWidth(`${idx + 1}. ${m.label}`, maxW, 2);
+        const cleanLabel = m.label.replace(/\\n/g, ' ').replace(/\s+/g, ' ').trim();
+        const lines = wrapLabelByWidth(`${idx + 1}. ${cleanLabel}`, maxW, 2);
         return (
           `<g>` +
           `<line stroke="#1d4ed8" stroke-width="2"${dashAttr} x1="${from}" y1="${y}" x2="${to}" y2="${y}"/>` +
