@@ -59,13 +59,95 @@ function parseUsageObject(obj: any): TokenUsageSummary | null {
   };
 }
 
+export class KeyedConcurrencyLimiter {
+  private readonly activeByKey = new Map<string, number>();
+  private readonly queuesByKey = new Map<
+    string,
+    Array<{ resolve: (release: () => void) => void; reject: (err: Error) => void }>
+  >();
+
+  getStats(key: string): { active: number; queued: number } {
+    return {
+      active: this.activeByKey.get(key) || 0,
+      queued: (this.queuesByKey.get(key) || []).length,
+    };
+  }
+
+  acquire(key: string, limit: number, signal?: AbortSignal): Promise<() => void> {
+    const cap = Math.max(1, Math.floor(limit));
+    const current = this.activeByKey.get(key) || 0;
+
+    const makeReleaser = () => {
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const queue = this.queuesByKey.get(key);
+        if (queue && queue.length > 0) {
+          const next = queue.shift()!;
+          if (queue.length === 0) this.queuesByKey.delete(key);
+          next.resolve(makeReleaser());
+          return;
+        }
+        const remaining = (this.activeByKey.get(key) || 1) - 1;
+        if (remaining <= 0) this.activeByKey.delete(key);
+        else this.activeByKey.set(key, remaining);
+      };
+    };
+
+    if (current < cap) {
+      this.activeByKey.set(key, current + 1);
+      return Promise.resolve(makeReleaser());
+    }
+
+    if (signal?.aborted) {
+      return Promise.reject(new Error('Client aborted while queued for model slot'));
+    }
+
+    return new Promise<() => void>((resolve, reject) => {
+      const queue = this.queuesByKey.get(key) || [];
+      const waiter = {
+        resolve: (release: () => void) => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          resolve(release);
+        },
+        reject: (err: Error) => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      };
+      const onAbort = () => {
+        const q = this.queuesByKey.get(key);
+        if (q) {
+          const idx = q.indexOf(waiter);
+          if (idx >= 0) q.splice(idx, 1);
+          if (q.length === 0) this.queuesByKey.delete(key);
+        }
+        reject(new Error('Client aborted while queued for model slot'));
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      queue.push(waiter);
+      this.queuesByKey.set(key, queue);
+    });
+  }
+}
+
+export const modelProxyConcurrencyLimiter = new KeyedConcurrencyLimiter();
+
+function resolvePerModelConcurrencyLimit(explicitLimit?: number): number {
+  const raw = explicitLimit ?? Number(process.env.SFPM_MAX_CONCURRENT_PER_MODEL || '12');
+  if (!Number.isFinite(raw) || raw <= 0) return 12;
+  return Math.max(1, Math.min(64, Math.floor(raw)));
+}
+
 export async function forwardModelProxyRequest(params: {
   rawBody: string;
   resolveModel: (requestedModelId?: string) => ModelProfile | undefined;
   res: ServerResponse;
   onUsage?: (usage: TokenUsageSummary) => void;
+  maxConcurrentPerModel?: number;
 }): Promise<void> {
-  const { rawBody, resolveModel, res, onUsage } = params;
+  const { rawBody, resolveModel, res, onUsage, maxConcurrentPerModel } = params;
 
   let body: Record<string, any>;
   try {
@@ -105,107 +187,137 @@ export async function forwardModelProxyRequest(params: {
     headers['Authorization'] = `Bearer ${profile.apiKey}`;
   }
 
-  let upstream = await fetch(upstreamUrl, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  });
+  // Per-model concurrency gate: sessions sharing the same upstream model queue fairly without overloading upstream;
+  // sessions using different models get independent buckets and never block each other!
+  const modelBucketKey = `${upstreamUrl.toLowerCase()}|${profile.modelId.trim()}`;
+  const perModelLimit = resolvePerModelConcurrencyLimit(maxConcurrentPerModel);
+  const clientAbort = new AbortController();
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      clientAbort.abort();
+    }
+  };
+  res.once('close', onClientClose);
 
-  // Fallback if provider rejects stream_options
-  if (upstream.status === 400 && injectedStreamUsage) {
-    delete body.stream_options;
-    upstream = await fetch(upstreamUrl, {
+  let releaseSlot: (() => void) | null = null;
+  try {
+    try {
+      releaseSlot = await modelProxyConcurrencyLimiter.acquire(modelBucketKey, perModelLimit, clientAbort.signal);
+    } catch {
+      if (!res.writableEnded) {
+        res.statusCode = 499;
+        res.end();
+      }
+      return;
+    }
+
+    let upstream = await fetch(upstreamUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      signal: clientAbort.signal,
     });
-  }
 
-  res.statusCode = upstream.status;
-  const ct = upstream.headers.get('content-type');
-  if (ct) res.setHeader('Content-Type', ct);
+    // Fallback if provider rejects stream_options
+    if (upstream.status === 400 && injectedStreamUsage) {
+      delete body.stream_options;
+      upstream = await fetch(upstreamUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: clientAbort.signal,
+      });
+    }
 
-  if (!upstream.body) {
-    const txt = await upstream.text();
-    res.end(txt);
-    return;
-  }
+    res.statusCode = upstream.status;
+    const ct = upstream.headers.get('content-type');
+    if (ct) res.setHeader('Content-Type', ct);
 
-  const isEventStream = (ct || '').toLowerCase().includes('text/event-stream');
-  const decoder = new TextDecoder();
-  let sseBuffer = '';
-  let fullNonStream = '';
-  let capturedUsage: TokenUsageSummary | null = null;
-  let completionTextAcc = '';
+    if (!upstream.body) {
+      const txt = await upstream.text();
+      res.end(txt);
+      return;
+    }
 
-  const reader = upstream.body.getReader();
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        res.write(Buffer.from(value));
-        const chunkStr = decoder.decode(value, { stream: true });
-        if (isEventStream) {
-          sseBuffer += chunkStr;
-          const lines = sseBuffer.split(/\r?\n/);
-          sseBuffer = lines.pop() || '';
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith('data:')) continue;
-            const payload = trimmed.slice(5).trim();
-            if (!payload || payload === '[DONE]') continue;
-            try {
-              const obj = JSON.parse(payload);
-              const u = parseUsageObject(obj);
-              if (u) capturedUsage = u;
-              const delta = obj?.choices?.[0]?.delta;
-              if (typeof delta?.content === 'string') completionTextAcc += delta.content;
-              if (typeof delta?.reasoning_content === 'string') completionTextAcc += delta.reasoning_content;
-              if (Array.isArray(delta?.tool_calls)) {
-                for (const tc of delta.tool_calls) {
-                  if (typeof tc?.function?.name === 'string') completionTextAcc += tc.function.name;
-                  if (typeof tc?.function?.arguments === 'string') completionTextAcc += tc.function.arguments;
+    const isEventStream = (ct || '').toLowerCase().includes('text/event-stream');
+    const decoder = new TextDecoder();
+    let sseBuffer = '';
+    let fullNonStream = '';
+    let capturedUsage: TokenUsageSummary | null = null;
+    let completionTextAcc = '';
+
+    const reader = upstream.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          res.write(Buffer.from(value));
+          const chunkStr = decoder.decode(value, { stream: true });
+          if (isEventStream) {
+            sseBuffer += chunkStr;
+            const lines = sseBuffer.split(/\r?\n/);
+            sseBuffer = lines.pop() || '';
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed.startsWith('data:')) continue;
+              const payload = trimmed.slice(5).trim();
+              if (!payload || payload === '[DONE]') continue;
+              try {
+                const obj = JSON.parse(payload);
+                const u = parseUsageObject(obj);
+                if (u) capturedUsage = u;
+                const delta = obj?.choices?.[0]?.delta;
+                if (typeof delta?.content === 'string') completionTextAcc += delta.content;
+                if (typeof delta?.reasoning_content === 'string') completionTextAcc += delta.reasoning_content;
+                if (Array.isArray(delta?.tool_calls)) {
+                  for (const tc of delta.tool_calls) {
+                    if (typeof tc?.function?.name === 'string') completionTextAcc += tc.function.name;
+                    if (typeof tc?.function?.arguments === 'string') completionTextAcc += tc.function.arguments;
+                  }
                 }
+              } catch {
+                // Ignore partial chunk
               }
-            } catch {
-              // Ignore partial chunk
             }
+          } else {
+            fullNonStream += chunkStr;
           }
-        } else {
-          fullNonStream += chunkStr;
         }
+      }
+    } finally {
+      if (!res.writableEnded) res.end();
+    }
+
+    if (upstream.ok && onUsage) {
+      if (!isEventStream && fullNonStream) {
+        try {
+          capturedUsage = parseUsageObject(JSON.parse(fullNonStream));
+        } catch {
+          // Ignore
+        }
+      }
+      if (capturedUsage) {
+        onUsage(capturedUsage);
+      } else {
+        const promptSource = JSON.stringify({ messages: body.messages, tools: body.tools });
+        const promptEst = estimateTokensForText(promptSource);
+        const compEst = estimateTokensForText(completionTextAcc || fullNonStream);
+        onUsage({
+          promptTokens: promptEst,
+          completionTokens: compEst,
+          totalTokens: promptEst + compEst,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          requestCount: 1,
+          estimated: true,
+        });
       }
     }
   } finally {
-    res.end();
-  }
-
-  if (upstream.ok && onUsage) {
-    if (!isEventStream && fullNonStream) {
-      try {
-        capturedUsage = parseUsageObject(JSON.parse(fullNonStream));
-      } catch {
-        // Ignore
-      }
-    }
-    if (capturedUsage) {
-      onUsage(capturedUsage);
-    } else {
-      const promptSource = JSON.stringify({ messages: body.messages, tools: body.tools });
-      const promptEst = estimateTokensForText(promptSource);
-      const compEst = estimateTokensForText(completionTextAcc || fullNonStream);
-      onUsage({
-        promptTokens: promptEst,
-        completionTokens: compEst,
-        totalTokens: promptEst + compEst,
-        cacheReadTokens: 0,
-        cacheWriteTokens: 0,
-        reasoningTokens: 0,
-        requestCount: 1,
-        estimated: true,
-      });
-    }
+    res.removeListener('close', onClientClose);
+    if (releaseSlot) releaseSlot();
   }
 }
 

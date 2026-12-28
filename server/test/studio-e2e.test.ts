@@ -22,6 +22,7 @@ import {
   validateCosmic,
 } from '../src/cosmic-engine.js';
 import {
+  CosmicRowHashCache,
   batchGenerateCosmic,
   groupRowsIntoModuleBatches,
   normalizeSynonymDataGroups,
@@ -30,6 +31,7 @@ import {
 } from '../src/cosmic-batch.js';
 import { batchGenerateDiagrams } from '../src/diagram-batch.js';
 import { renderDiagramToSvg, validateDiagramCode } from '../src/diagram-engine.js';
+import { KeyedConcurrencyLimiter } from '../src/opencode-bridge.js';
 import { batchGenerateReqSections } from '../src/reqdoc-batch.js';
 import {
   createSampleRequirementTemplateDocx,
@@ -1427,6 +1429,63 @@ test('5. COSMIC Concurrent Batch Engine: Pipe DSL parser, Prefix-Cache prompt in
       } finally {
         mockReqLlm.close();
       }
+
+      // 5g. Verify per-model concurrency limiter: same model queues at cap, different model runs immediately without waiting!
+      const limiter = new KeyedConcurrencyLimiter();
+      let modelAActive = 0;
+      let modelAMaxActive = 0;
+      let modelBStartedWhileModelAFull = false;
+
+      const modelATasks = Array.from({ length: 5 }, async () => {
+        const release = await limiter.acquire('https://api.example.com/v1|model-A', 2);
+        try {
+          modelAActive++;
+          if (modelAActive > modelAMaxActive) modelAMaxActive = modelAActive;
+          await new Promise((r) => setTimeout(r, 35));
+        } finally {
+          modelAActive--;
+          release();
+        }
+      });
+
+      const modelBTask = (async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        const releaseB = await limiter.acquire('https://api.example.com/v1|model-B', 2);
+        try {
+          if (modelAActive >= 2) modelBStartedWhileModelAFull = true;
+          await new Promise((r) => setTimeout(r, 10));
+        } finally {
+          releaseB();
+        }
+      })();
+
+      await Promise.all([...modelATasks, modelBTask]);
+      assert.equal(modelAMaxActive, 2, '同一模型并发数必须严格受限在上限 2 以内');
+      assert.equal(modelBStartedWhileModelAFull, true, '不同模型应走独立并发桶，不被满载的模型 A 阻塞');
+
+      // 5h. Verify CosmicRowHashCache read-merge-atomic-write preserves concurrent writes from multiple sessions
+      const sharedMultiCachePath = path.join(tmpRoot, 'multi_session_cache.json');
+      const cacheA = new CosmicRowHashCache(sharedMultiCachePath);
+      const cacheB = new CosmicRowHashCache(sharedMultiCachePath);
+      const sampleItem = (desc: string) => [
+        {
+          sequenceNumber: 1,
+          triggerCondition: '触发',
+          functionalProcess: desc,
+          subProcessDesc: '接收请求',
+          dataMovementType: 'E' as const,
+          dataGroup: '请求',
+          dataAttributes: 'a、b',
+        },
+      ];
+      cacheA.set('hash_session_a', sampleItem('会话A过程'));
+      cacheA.flush();
+      cacheB.set('hash_session_b', sampleItem('会话B过程'));
+      cacheB.flush();
+
+      const cacheReader = new CosmicRowHashCache(sharedMultiCachePath);
+      assert.ok(cacheReader.get('hash_session_a', 1), '会话 A 写入的缓存不应被并发的会话 B 覆盖丢失');
+      assert.ok(cacheReader.get('hash_session_b', 2), '会话 B 写入的缓存应完整保留');
     } finally {
       mockDiagramLlm.close();
     }

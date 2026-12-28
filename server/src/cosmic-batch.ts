@@ -398,10 +398,10 @@ function resolveDefaultCacheFilePath(workspaceDir: string, explicitPath?: string
   return path.join(path.resolve(workspaceDir), 'state', 'cosmic_batch_cache_v1.json');
 }
 
-class CosmicRowHashCache {
+export class CosmicRowHashCache {
   private readonly filePath: string;
   private entries: Record<string, CacheEntryRecord> = {};
-  private dirty = false;
+  private pendingWrites: Record<string, CacheEntryRecord> = {};
 
   constructor(filePath: string) {
     this.filePath = filePath;
@@ -412,16 +412,21 @@ class CosmicRowHashCache {
     return this.filePath;
   }
 
-  private load(): void {
-    if (!fs.existsSync(this.filePath)) return;
+  private readDiskEntries(): Record<string, CacheEntryRecord> {
+    if (!fs.existsSync(this.filePath)) return {};
     try {
       const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<CacheFilePayload>;
       if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === 'object') {
-        this.entries = parsed.entries;
+        return parsed.entries;
       }
     } catch {
-      this.entries = {};
+      // Ignore transient partial read
     }
+    return {};
+  }
+
+  private load(): void {
+    this.entries = this.readDiskEntries();
   }
 
   get(key: string, seq: number): SubProcessInputItem[] | null {
@@ -437,33 +442,61 @@ class CosmicRowHashCache {
     const stripped: CachedSubProcessTemplate[] = items.map(({ sequenceNumber: _seq, ...rest }) => ({
       ...rest,
     }));
-    this.entries[key] = {
+    const rec: CacheEntryRecord = {
       items: stripped,
       updatedAt: Date.now(),
     };
-    this.dirty = true;
+    this.entries[key] = rec;
+    this.pendingWrites[key] = rec;
   }
 
+  /**
+   * 读-合并-原子写盘：多会话同时跑 COSMIC 批量生成时，先读取最新磁盘缓存再合并本进程增量写入，
+   * 最后通过临时文件 + renameSync 原子替换，确保跨会话缓存互不覆盖、不损坏 JSON。
+   */
   flush(): void {
-    if (!this.dirty) return;
+    const pendingKeys = Object.keys(this.pendingWrites);
+    if (pendingKeys.length === 0) return;
+
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    const keys = Object.keys(this.entries);
+    const merged: Record<string, CacheEntryRecord> = { ...this.readDiskEntries() };
+    for (const k of pendingKeys) {
+      const localRec = this.pendingWrites[k];
+      const diskRec = merged[k];
+      if (!diskRec || localRec.updatedAt >= diskRec.updatedAt) {
+        merged[k] = localRec;
+      }
+    }
+
+    const keys = Object.keys(merged);
     if (keys.length > MAX_CACHE_ENTRIES) {
       keys
-        .sort((a, b) => (this.entries[a]?.updatedAt || 0) - (this.entries[b]?.updatedAt || 0))
+        .sort((a, b) => (merged[a]?.updatedAt || 0) - (merged[b]?.updatedAt || 0))
         .slice(0, keys.length - MAX_CACHE_ENTRIES)
         .forEach((k) => {
-          delete this.entries[k];
+          delete merged[k];
         });
     }
+
     const payload: CacheFilePayload = {
       version: 1,
-      entries: this.entries,
+      entries: merged,
     };
-    const tmpFile = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(payload), 'utf8');
-    fs.renameSync(tmpFile, this.filePath);
-    this.dirty = false;
+    const serialized = JSON.stringify(payload);
+    const tmpFile = `${this.filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpFile, serialized, 'utf8');
+    try {
+      fs.renameSync(tmpFile, this.filePath);
+    } catch {
+      // Windows brief lock fallback
+      fs.writeFileSync(this.filePath, serialized, 'utf8');
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch {}
+    }
+
+    this.entries = merged;
+    this.pendingWrites = {};
   }
 }
 

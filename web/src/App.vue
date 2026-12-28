@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import { marked } from 'marked';
 import {
   streamChatTurn,
@@ -36,7 +36,12 @@ const globalTokenUsage = ref<TokenUsageSummary>({
 });
 const currentConv = ref<ConversationDetail | null>(null);
 const selectedModelId = ref<string>('');
-const isStreaming = ref(false);
+// Track streaming/running state per conversation ID so single-tab multi-session switching never collides
+const streamingConvIds = ref<Record<string, boolean>>({});
+const activeSseConvIds = new Set<string>();
+const isStreaming = computed(() => Boolean(currentConv.value && streamingConvIds.value[currentConv.value.id]));
+let backgroundPollTimer: ReturnType<typeof setInterval> | null = null;
+let backgroundPollConvId: string | null = null;
 const isUploading = ref(false);
 const isDragging = ref(false);
 
@@ -217,10 +222,54 @@ async function loadConversations() {
   }
 }
 
+function stopBackgroundPoll() {
+  if (backgroundPollTimer) {
+    clearInterval(backgroundPollTimer);
+    backgroundPollTimer = null;
+  }
+  backgroundPollConvId = null;
+}
+
+function startBackgroundPoll(convId: string) {
+  stopBackgroundPoll();
+  backgroundPollConvId = convId;
+  backgroundPollTimer = setInterval(async () => {
+    if (currentConv.value?.id !== convId) {
+      stopBackgroundPoll();
+      return;
+    }
+    try {
+      const res = await studioApi.getConversation(convId);
+      if (currentConv.value?.id !== convId) {
+        stopBackgroundPoll();
+        return;
+      }
+      currentConv.value = res.conversation;
+      if (res.isRunning) {
+        streamingConvIds.value[convId] = true;
+      } else {
+        delete streamingConvIds.value[convId];
+        stopBackgroundPoll();
+        await loadConversations();
+      }
+      scrollToBottom(false);
+    } catch {
+      // Transient poll failure; retry next tick
+    }
+  }, 1400);
+}
+
 async function selectConversation(id: string) {
+  stopBackgroundPoll();
   const res = await studioApi.getConversation(id);
   currentConv.value = res.conversation;
-  isStreaming.value = res.isRunning;
+  if (res.isRunning) {
+    streamingConvIds.value[id] = true;
+    // Live-sync background conversation progress (text, traces, dual-layer progress bar, artifacts, tokens)
+    startBackgroundPoll(id);
+  } else {
+    delete streamingConvIds.value[id];
+  }
   pendingAttachments.value = [];
   if (res.conversation.selectedModelId && models.value.some((m) => m.id === res.conversation.selectedModelId)) {
     selectedModelId.value = res.conversation.selectedModelId;
@@ -229,6 +278,7 @@ async function selectConversation(id: string) {
 }
 
 async function handleNewConversation() {
+  stopBackgroundPoll();
   const res = await studioApi.createConversation(selectedModelId.value);
   await loadConversations();
   currentConv.value = res.conversation;
@@ -727,13 +777,29 @@ async function handleSend() {
   if (!text && pendingAttachments.value.length === 0) return;
 
   const convId = await ensureConversation();
+  if (streamingConvIds.value[convId]) return;
   const attachmentIds = pendingAttachments.value.map((a) => a.id);
 
   inputText.value = '';
   pendingAttachments.value = [];
-  isStreaming.value = true;
+  stopBackgroundPoll();
+  streamingConvIds.value[convId] = true;
+  activeSseConvIds.add(convId);
 
+  const isViewingThisConv = () => currentConv.value?.id === convId;
   let activeAssistantMsg: ChatMessageRecord | null = null;
+  const findLiveAssistantMsg = (): ChatMessageRecord | null => {
+    if (!isViewingThisConv() || !currentConv.value) return null;
+    if (activeAssistantMsg && currentConv.value.messages.includes(activeAssistantMsg)) {
+      return activeAssistantMsg;
+    }
+    const last = currentConv.value.messages[currentConv.value.messages.length - 1];
+    if (last && last.role === 'assistant') {
+      activeAssistantMsg = last;
+      return last;
+    }
+    return null;
+  };
 
   try {
     await streamChatTurn({
@@ -742,81 +808,95 @@ async function handleSend() {
       modelId: selectedModelId.value,
       attachmentIds,
       onInit: ({ userMessage, assistantMessage, conversationTitle }) => {
-        if (!currentConv.value) return;
-        currentConv.value.title = conversationTitle;
-        currentConv.value.messages.push(userMessage, assistantMessage);
-        activeAssistantMsg = currentConv.value.messages[currentConv.value.messages.length - 1];
-        expandedTraces.value[assistantMessage.id] = true;
+        if (isViewingThisConv() && currentConv.value) {
+          currentConv.value.title = conversationTitle;
+          currentConv.value.messages.push(userMessage, assistantMessage);
+          activeAssistantMsg = currentConv.value.messages[currentConv.value.messages.length - 1];
+          expandedTraces.value[assistantMessage.id] = true;
+          scrollToBottom(true);
+        }
         loadConversations();
-        scrollToBottom(true);
       },
       onDelta: ({ fullText }) => {
-        if (activeAssistantMsg) {
-          activeAssistantMsg.content = fullText;
+        const msg = findLiveAssistantMsg();
+        if (msg) {
+          msg.content = fullText;
           scrollToBottom(false);
         }
       },
       onTrace: ({ trace }: { trace: TraceEventItem }) => {
-        if (!activeAssistantMsg) return;
-        const list = activeAssistantMsg.traces || [];
+        const msg = findLiveAssistantMsg();
+        if (!msg) return;
+        const list = msg.traces || [];
         const idx = list.findIndex((t) => t.id === trace.id);
         if (idx >= 0) list[idx] = trace;
         else list.push(trace);
-        activeAssistantMsg.traces = [...list];
+        msg.traces = [...list];
         scrollToBottom(false);
       },
       onArtifact: ({ artifact }) => {
-        if (!activeAssistantMsg) return;
-        const list = activeAssistantMsg.artifacts || [];
-        if (!list.some((a) => a.id === artifact.id)) {
-          activeAssistantMsg.artifacts = [...list, artifact];
+        const msg = findLiveAssistantMsg();
+        if (msg) {
+          const list = msg.artifacts || [];
+          if (!list.some((a) => a.id === artifact.id)) {
+            msg.artifacts = [...list, artifact];
+          }
         }
-        if (currentConv.value && !currentConv.value.artifacts.some((a) => a.id === artifact.id)) {
+        if (isViewingThisConv() && currentConv.value && !currentConv.value.artifacts.some((a) => a.id === artifact.id)) {
           currentConv.value.artifacts.push(artifact);
+          scrollToBottom(true);
         }
-        scrollToBottom(true);
       },
       onOptions: ({ optionCard }) => {
-        if (activeAssistantMsg) {
-          activeAssistantMsg.optionCard = optionCard;
+        const msg = findLiveAssistantMsg();
+        if (msg) {
+          msg.optionCard = optionCard;
           scrollToBottom(true);
         }
       },
       onUsage: ({ messageTokenUsage, totalTokenUsage }) => {
-        if (activeAssistantMsg) {
-          activeAssistantMsg.tokenUsage = messageTokenUsage;
+        const msg = findLiveAssistantMsg();
+        if (msg) {
+          msg.tokenUsage = messageTokenUsage;
         }
-        if (currentConv.value) {
+        if (isViewingThisConv() && currentConv.value) {
           currentConv.value.totalTokenUsage = totalTokenUsage;
-          const summaryItem = conversations.value.find((c) => c.id === currentConv.value?.id);
-          if (summaryItem) {
-            summaryItem.totalTokenUsage = totalTokenUsage;
-          }
+        }
+        const summaryItem = conversations.value.find((c) => c.id === convId);
+        if (summaryItem) {
+          summaryItem.totalTokenUsage = totalTokenUsage;
         }
       },
       onDone: ({ assistantMessage, totalTokenUsage }) => {
-        if (activeAssistantMsg) {
-          Object.assign(activeAssistantMsg, assistantMessage);
+        const msg = findLiveAssistantMsg();
+        if (msg) {
+          Object.assign(msg, assistantMessage);
           expandedTraces.value[assistantMessage.id] = false;
         }
-        if (currentConv.value) {
+        if (isViewingThisConv() && currentConv.value) {
           currentConv.value.totalTokenUsage = totalTokenUsage;
+          scrollToBottom(true);
         }
+        if (backgroundPollConvId === convId) stopBackgroundPoll();
         loadConversations();
-        scrollToBottom(true);
       },
       onError: ({ error, assistantMessage }) => {
-        if (activeAssistantMsg) {
-          if (assistantMessage) Object.assign(activeAssistantMsg, assistantMessage);
-          activeAssistantMsg.status = 'error';
-          activeAssistantMsg.error = error;
+        const msg = findLiveAssistantMsg();
+        if (msg) {
+          if (assistantMessage) Object.assign(msg, assistantMessage);
+          msg.status = 'error';
+          msg.error = error;
         }
       },
     });
   } catch (err) {
-    alert(err instanceof Error ? err.message : String(err));
+    if (isViewingThisConv()) {
+      alert(err instanceof Error ? err.message : String(err));
+    }
   } finally {
-    isStreaming.value = false;
+    activeSseConvIds.delete(convId);
+    delete streamingConvIds.value[convId];
+    if (backgroundPollConvId === convId) stopBackgroundPoll();
     await loadConversations();
   }
 }
@@ -961,6 +1041,10 @@ onMounted(async () => {
     await handleNewConversation();
   }
 });
+
+onUnmounted(() => {
+  stopBackgroundPoll();
+});
 </script>
 
 <template>
@@ -990,7 +1074,7 @@ onMounted(async () => {
           <div class="conv-item-main">
             <div class="conv-item-title">{{ c.title }}</div>
             <div class="conv-item-meta">
-              <span v-if="c.isRunning" class="pulsing" style="color: #60a5fa">● 编排中</span>
+              <span v-if="c.isRunning || streamingConvIds[c.id]" class="pulsing" style="color: #60a5fa">● 编排中</span>
               <span v-else>{{ formatTime(c.updatedAt) }}</span>
               <span class="conv-token-badge" title="该对话累计消耗 Token">
                 🪙 {{ (c.totalTokenUsage?.totalTokens || 0).toLocaleString() }}
