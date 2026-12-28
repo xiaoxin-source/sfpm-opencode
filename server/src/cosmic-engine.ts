@@ -110,8 +110,81 @@ export interface ExcelInspectResult {
     isPartialCosmicTable: boolean;
   };
   attentionNotes: string[];
+  requiresUserConfirmation: boolean;
+  confirmationReasons: string[];
   recommendedStrategy: 'empty_blocked' | 'small_direct' | 'multi_agent_batched' | 'large_confirm_first';
   strategyReason: string;
+}
+
+export function validateUploadedExcelBuffer(
+  buf: Buffer,
+  ext: string,
+): { ok: true; sheetNames: string[]; nonEmptyRowCount: number } | { ok: false; error: string } {
+  if (!buf || buf.byteLength < 32) {
+    return { ok: false, error: '上传的 Excel 文件为空或已损坏，请检查后重新上传' };
+  }
+  try {
+    const wb = XLSX.read(buf, { type: 'buffer', cellDates: false });
+    if (!wb.SheetNames || wb.SheetNames.length === 0) {
+      return { ok: false, error: '该 Excel 文件不包含任何工作表（Sheet），请检查后重新上传' };
+    }
+    let maxNonEmptyRows = 0;
+    for (const name of wb.SheetNames) {
+      const sheet = wb.Sheets[name];
+      if (!sheet || !sheet['!ref']) continue;
+      const range = XLSX.utils.decode_range(sheet['!ref']);
+      let rowsInSheet = 0;
+      const scanEnd = Math.min(range.e.r, range.s.r + 300);
+      for (let r = range.s.r; r <= scanEnd; r++) {
+        let hasAny = false;
+        for (let c = range.s.c; c <= Math.min(range.e.c, range.s.c + 40); c++) {
+          const cell = sheet[XLSX.utils.encode_cell({ r, c })];
+          if (cell && cell.v !== undefined && cell.v !== null && String(cell.v).trim() !== '') {
+            hasAny = true;
+            break;
+          }
+        }
+        if (hasAny) {
+          rowsInSheet++;
+          if (rowsInSheet >= 2) break;
+        }
+      }
+      if (rowsInSheet > maxNonEmptyRows) maxNonEmptyRows = rowsInSheet;
+    }
+    if (maxNonEmptyRows === 0) {
+      return {
+        ok: false,
+        error: '上传的 Excel 文件为空表（所有工作表均无内容），请填入需求数据后重新上传',
+      };
+    }
+    if (maxNonEmptyRows < 2) {
+      return {
+        ok: false,
+        error: '上传的 Excel 文件仅有表头、没有有效数据行（0 行数据），请补充需求数据后重新上传',
+      };
+    }
+    return { ok: true, sheetNames: wb.SheetNames, nonEmptyRowCount: maxNonEmptyRows };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isEncrypted =
+      /password|encrypt|decrypt/i.test(msg) ||
+      (ext === '.xlsx' &&
+        buf.byteLength >= 8 &&
+        buf[0] === 0xd0 &&
+        buf[1] === 0xcf &&
+        buf[2] === 0x11 &&
+        buf[3] === 0xe0);
+    if (isEncrypted) {
+      return {
+        ok: false,
+        error: '该 Excel 文件已设置密码保护或加密，无法直接读取。请先在 Excel/WPS 中取消密码保护并「另存为 .xlsx」后重新上传',
+      };
+    }
+    return {
+      ok: false,
+      error: '无法解析上传的 Excel 文件（文件可能已损坏或并非真实 Excel 格式），请用 Excel/WPS 打开后「另存为 .xlsx」再上传',
+    };
+  }
 }
 
 interface RawParsedSheet {
@@ -421,20 +494,36 @@ export function inspectExcel(workspaceDir: string, excelPath: string, sheetName?
     );
   }
 
+  const confirmationReasons: string[] = [];
+  if (isEmptyData) confirmationReasons.push('有效数据为 0 行（空模板）');
+  if (isCompleteCosmicTable) confirmationReasons.push(`表内全部 ${rowsWithGeneratedCols} 行已有 8-14 列 COSMIC 拆分结果`);
+  else if (isPartialCosmicTable)
+    confirmationReasons.push(`半成品表（已有 ${rowsWithGeneratedCols} 行拆分结果，另有 ${rowsMissingGeneratedCols} 行为空）`);
+  if (emptyDefaultInputCols.length > 0 && !isEmptyData)
+    confirmationReasons.push(`默认输入列中存在全空列：${emptyDefaultInputCols.join('、')}`);
+  if (isNonStandardHeaders && !isEmptyData) confirmationReasons.push('检测到非标准自定义表头');
+  if (isLargeTable) confirmationReasons.push(`数据量较大（共 ${totalRows} 行 > 100 行）`);
+
+  const requiresUserConfirmation = confirmationReasons.length > 0;
+
   let recommendedStrategy: ExcelInspectResult['recommendedStrategy'];
   let strategyReason: string;
   if (isEmptyData) {
     recommendedStrategy = 'empty_blocked';
-    strategyReason = '上传的 Excel 有效数据为 0 行，无法拆分，请先提醒用户上传含有效需求行的 Excel';
+    strategyReason =
+      '【必须先停下询问用户，禁止直接开始生成】上传的 Excel 有效数据为 0 行，无法拆分，请立即调用 ui_present_options 提醒用户上传含有效需求行的 Excel';
   } else if (isLargeTable) {
     recommendedStrategy = 'large_confirm_first';
-    strategyReason = `有效数据行共 ${totalRows} 行（>100 行），建议先通过选项卡片确认启动 cosmic_batch_generate 全量并发批量生成还是先试跑前 15 行`;
+    strategyReason = `【必须先停下询问用户，禁止直接开始生成】检测到待确认项：${confirmationReasons.join('；')}。若用户尚未在消息中明确处理方式，请立即调用 ui_present_options 弹出选项卡片并结束本轮等待确认`;
+  } else if (requiresUserConfirmation) {
+    recommendedStrategy = totalRows <= 15 ? 'small_direct' : 'multi_agent_batched';
+    strategyReason = `【必须先停下询问用户，禁止直接开始生成】检测到以下特殊情况：${confirmationReasons.join('；')}。除非用户已在本轮消息中明确指定处理方式，否则请务必先调用 ui_present_options 弹出选项卡片请用户确认，确认后再执行生成或导入！`;
   } else if (totalRows <= 15) {
     recommendedStrategy = 'small_direct';
-    strategyReason = `有效数据行共 ${totalRows} 行（<=15 行），可直接单次拆解（或调用 cosmic_batch_generate）并校验导出`;
+    strategyReason = `有效数据行共 ${totalRows} 行（<=15 行，表头与 2-7 列完整），可直接单次拆解（或调用 cosmic_batch_generate）并校验导出`;
   } else {
     recommendedStrategy = 'multi_agent_batched';
-    strategyReason = `有效数据行共 ${totalRows} 行（>15 行），建议先派 cosmic-architect 建立全局蓝图，随后直接调用 cosmic_batch_generate 启动内置并发批量任务池 + 紧凑管道符协议 + 行级增量缓存一步完成全表生成与强校验`;
+    strategyReason = `有效数据行共 ${totalRows} 行（>15 行，表头与 2-7 列完整），可直接先派 cosmic-architect 建立全局蓝图，随后调用 cosmic_batch_generate 启动并发批量引擎一步完成全表生成与强校验`;
   }
 
   return {
@@ -458,6 +547,8 @@ export function inspectExcel(workspaceDir: string, excelPath: string, sheetName?
       isPartialCosmicTable,
     },
     attentionNotes,
+    requiresUserConfirmation,
+    confirmationReasons,
     recommendedStrategy,
     strategyReason,
   };

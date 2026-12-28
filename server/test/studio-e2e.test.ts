@@ -838,6 +838,8 @@ test('4. Non-standard user edge cases: empty cols 6-7 auto-fill, partial COSMIC 
     assert.equal(ins1.skippedDirtyRowsCount, 2);
     assert.ok(ins1.emptyDefaultInputCols.some((c) => c.includes('功能用户')));
     assert.ok(ins1.emptyDefaultInputCols.some((c) => c.includes('功能用户需求')));
+    assert.equal(ins1.requiresUserConfirmation, true, '第 6-7 列全空时应标记 requiresUserConfirmation=true 强制先询问用户');
+    assert.ok(ins1.strategyReason.includes('必须先停下询问用户'), 'strategyReason 应明确要求先询问用户而非直接开跑');
 
     const ext1 = extractInputRows(tmpWs, { excelPath: 'uploads/仅填2到5列含脏行.xlsx', columns: '2-7' });
     assert.equal(ext1.totalInputRows, 2);
@@ -1658,6 +1660,30 @@ test('5. COSMIC Concurrent Batch Engine: Pipe DSL parser, Prefix-Cache prompt in
         fs.existsSync(path.join(workspaceDir, 'state', 'abort.flag')),
         '点击停止生成后应在会话工作区写入 state/abort.flag 以立即中止后台批量任务',
       );
+
+      // Verify upload-time content pre-checks reject fake/corrupted .docx and corrupted .xlsx immediately with HTTP 400
+      const fakeOleDocx = Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), Buffer.alloc(128)]);
+      const badDocxRes = await fetch(`${studioBaseUrl}/api/conversations/${encodeURIComponent(conv.id)}/upload`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-File-Name': encodeURIComponent('假模板.docx'),
+        },
+        body: fakeOleDocx,
+      });
+      assert.equal(badDocxRes.status, 400, '旧版 .doc 改后缀伪装成 .docx 上传时应立即 400 拦截');
+      const badDocxJson = (await badDocxRes.json()) as any;
+      assert.ok(String(badDocxJson.error || '').includes('另存为 .docx'));
+
+      const badXlsxRes = await fetch(`${studioBaseUrl}/api/conversations/${encodeURIComponent(conv.id)}/upload`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-File-Name': encodeURIComponent('损坏表格.xlsx'),
+        },
+        body: Buffer.from('not-a-valid-excel-file-content-at-all-1234567890', 'utf8'),
+      });
+      assert.equal(badXlsxRes.status, 400, '损坏或非真实 Excel 上传时应立即 400 拦截');
     } finally {
       mockDiagramLlm.close();
     }

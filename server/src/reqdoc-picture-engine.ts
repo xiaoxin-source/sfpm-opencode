@@ -590,6 +590,48 @@ function mergeTemplateStyle(base: TemplateRunStyle | undefined, overlay: Templat
   return out;
 }
 
+export function validateUploadedDocxTemplate(docxBuffer: Buffer): { ok: true } | { ok: false; error: string } {
+  if (!docxBuffer || docxBuffer.byteLength < 64) {
+    return {
+      ok: false,
+      error: '上传的 Word 模板文件为空或内容过小，请检查文件后重新上传',
+    };
+  }
+  // OLE2 Compound Binary header (D0 CF 11 E0 A1 B1 1A E1): old .doc format or password-encrypted .docx
+  if (
+    docxBuffer.byteLength >= 8 &&
+    docxBuffer[0] === 0xd0 &&
+    docxBuffer[1] === 0xcf &&
+    docxBuffer[2] === 0x11 &&
+    docxBuffer[3] === 0xe0
+  ) {
+    return {
+      ok: false,
+      error:
+        '该文件实际为旧版 .doc 或已设置密码加密的 Word 文档（并非标准未加密 .docx）。请在 Word/WPS 中取消密码保护并「另存为 .docx」后重新上传，或使用系统内置标准模板',
+    };
+  }
+  // Standard OOXML .docx must be a ZIP archive starting with PK\x03\x04
+  if (docxBuffer.readUInt32LE(0) !== 0x04034b50) {
+    return {
+      ok: false,
+      error:
+        '上传的 .docx 文件格式无效或已损坏（不是合法的 Word 压缩包结构）。请用 Word/WPS 打开后「另存为 .docx」再上传',
+    };
+  }
+  const entries = readDocxZipTextEntries(
+    docxBuffer,
+    (name) => name === 'word/document.xml' || name === 'word/styles.xml',
+  );
+  if (!entries.has('word/document.xml')) {
+    return {
+      ok: false,
+      error: '该 .docx 文件缺少核心正文结构（word/document.xml），可能已损坏或并非有效 Word 模板，请重新上传',
+    };
+  }
+  return { ok: true };
+}
+
 export function extractDocxTemplateStyleProfile(docxBuffer: Buffer): DocxTemplateStyleProfile {
   const profile: DocxTemplateStyleProfile = {
     normal: {},

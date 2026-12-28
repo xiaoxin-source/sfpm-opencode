@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
-import { createOfficialSampleExcel, previewArtifactRows } from './cosmic-engine.js';
+import { createOfficialSampleExcel, previewArtifactRows, validateUploadedExcelBuffer } from './cosmic-engine.js';
 import {
   OpenCodeBridgeClient,
   forwardModelProxyRequest,
@@ -11,6 +11,7 @@ import {
 import {
   createSampleRequirementTemplateDocx,
   extractDocxTemplateParagraphs,
+  validateUploadedDocxTemplate,
   workspaceListAssets,
 } from './reqdoc-picture-engine.js';
 import { StudioStore, emptyTokenUsage } from './store.js';
@@ -452,6 +453,19 @@ export function createStudioServer(params: {
         }
 
         const buf = await readRawBody(req);
+        if (ext === '.docx') {
+          const check = validateUploadedDocxTemplate(buf);
+          if (!check.ok) {
+            sendJson(res, 400, { error: check.error });
+            return;
+          }
+        } else {
+          const check = validateUploadedExcelBuffer(buf, ext);
+          if (!check.ok) {
+            sendJson(res, 400, { error: check.error });
+            return;
+          }
+        }
         const { workspaceDir } = store.prepareWorkspace(convId, serverBaseUrl);
         const safeBase = path
           .basename(originalName, ext)
