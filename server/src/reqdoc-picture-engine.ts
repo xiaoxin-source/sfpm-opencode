@@ -414,9 +414,16 @@ function decodeXmlText(xml: string): string {
 
 interface TemplateRunStyle {
   font?: string;
+  asciiFont?: string;
   size?: number;
   color?: string;
   bold?: boolean;
+  italic?: boolean;
+  spacingBefore?: number;
+  spacingAfter?: number;
+  lineSpacing?: number;
+  firstLineIndent?: number;
+  alignment?: 'left' | 'center' | 'right' | 'both';
 }
 
 export interface DocxTemplateStyleProfile {
@@ -428,25 +435,159 @@ export interface DocxTemplateStyleProfile {
   footerText?: string;
 }
 
-function parseRunStyleFromXml(xmlFragment: string): TemplateRunStyle {
+interface ParsedThemeInfo {
+  majorEastAsia?: string;
+  majorLatin?: string;
+  minorEastAsia?: string;
+  minorLatin?: string;
+  colors: Record<string, string>;
+}
+
+function parseThemeXml(themeXml: string): ParsedThemeInfo {
+  const info: ParsedThemeInfo = { colors: {} };
+  if (!themeXml) return info;
+
+  const extractFontGroup = (groupTag: string) => {
+    const block = themeXml.match(new RegExp(`<a:${groupTag}\\b[\\s\\S]*?<\\/a:${groupTag}>`, 'i'))?.[0] || '';
+    if (!block) return { eastAsia: undefined, latin: undefined };
+    const latin = block.match(/<a:latin\b[^>]*\btypeface="([^"]+)"/i)?.[1]?.trim();
+    const eaExplicit = block.match(/<a:ea\b[^>]*\btypeface="([^"]+)"/i)?.[1]?.trim();
+    const hansFont = block.match(/<a:font\b[^>]*\bscript="Hans"[^>]*\btypeface="([^"]+)"/i)?.[1]?.trim();
+    const eastAsia = (eaExplicit && eaExplicit.length > 0 ? eaExplicit : hansFont) || undefined;
+    return { eastAsia, latin: latin && latin.length > 0 ? latin : undefined };
+  };
+
+  const major = extractFontGroup('majorFont');
+  const minor = extractFontGroup('minorFont');
+  info.majorEastAsia = major.eastAsia;
+  info.majorLatin = major.latin;
+  info.minorEastAsia = minor.eastAsia;
+  info.minorLatin = minor.latin;
+
+  const clrBlock = themeXml.match(/<a:clrScheme\b[\s\S]*?<\/a:clrScheme>/i)?.[0] || '';
+  if (clrBlock) {
+    for (const key of ['dk1', 'lt1', 'dk2', 'lt2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6']) {
+      const tagMatch = clrBlock.match(new RegExp(`<a:${key}\\b[\\s\\S]*?<\\/a:${key}>`, 'i'))?.[0] || '';
+      const srgb = tagMatch.match(/<a:srgbClr\b[^>]*\bval="([0-9A-Fa-f]{6})"/i)?.[1];
+      const sys = tagMatch.match(/<a:sysClr\b[^>]*\blastClr="([0-9A-Fa-f]{6})"/i)?.[1];
+      const hex = (srgb || sys || '').toUpperCase();
+      if (hex) info.colors[key] = hex;
+    }
+    if (info.colors.dk1) info.colors.text1 = info.colors.dk1;
+    if (info.colors.dk2) info.colors.text2 = info.colors.dk2;
+    if (info.colors.lt1) info.colors.background1 = info.colors.lt1;
+    if (info.colors.lt2) info.colors.background2 = info.colors.lt2;
+  }
+
+  return info;
+}
+
+function parseRunStyleFromXml(xmlFragment: string, theme?: ParsedThemeInfo): TemplateRunStyle {
   const style: TemplateRunStyle = {};
-  const fontMatch =
-    xmlFragment.match(/<w:rFonts[^>]*\bw:eastAsia="([^"]+)"/i) ||
-    xmlFragment.match(/<w:rFonts[^>]*\bw:ascii="([^"]+)"/i);
-  if (fontMatch?.[1]) style.font = fontMatch[1].trim();
+  const rFontsTag = xmlFragment.match(/<w:rFonts\b[^>]*>/i)?.[0] || '';
+  if (rFontsTag) {
+    const eastAsia = rFontsTag.match(/\bw:eastAsia="([^"]+)"/i)?.[1]?.trim();
+    const ascii =
+      rFontsTag.match(/\bw:ascii="([^"]+)"/i)?.[1]?.trim() ||
+      rFontsTag.match(/\bw:hAnsi="([^"]+)"/i)?.[1]?.trim();
+    const eaTheme = rFontsTag.match(/\bw:eastAsiaTheme="([^"]+)"/i)?.[1]?.trim().toLowerCase();
+    const ascTheme = rFontsTag.match(/\bw:asciiTheme="([^"]+)"/i)?.[1]?.trim().toLowerCase();
+
+    if (eastAsia) {
+      style.font = eastAsia;
+    } else if (eaTheme?.startsWith('major') && theme?.majorEastAsia) {
+      style.font = theme.majorEastAsia;
+    } else if (eaTheme?.startsWith('minor') && theme?.minorEastAsia) {
+      style.font = theme.minorEastAsia;
+    } else if (ascii) {
+      style.font = ascii;
+    }
+
+    if (ascii) {
+      style.asciiFont = ascii;
+    } else if (ascTheme?.startsWith('major') && theme?.majorLatin) {
+      style.asciiFont = theme.majorLatin;
+    } else if (ascTheme?.startsWith('minor') && theme?.minorLatin) {
+      style.asciiFont = theme.minorLatin;
+    }
+  }
+
   const szMatch = xmlFragment.match(/<w:sz\b[^>]*\bw:val="(\d+)"/i);
   if (szMatch?.[1]) {
     const n = Number(szMatch[1]);
-    if (Number.isFinite(n) && n >= 14 && n <= 96) style.size = n;
+    if (Number.isFinite(n) && n >= 12 && n <= 120) style.size = n;
   }
-  const colorMatch = xmlFragment.match(/<w:color\b[^>]*\bw:val="([0-9A-Fa-f]{6})"/i);
-  if (colorMatch?.[1] && colorMatch[1].toUpperCase() !== 'AUTO') {
-    style.color = colorMatch[1].toUpperCase();
+
+  const colorTag = xmlFragment.match(/<w:color\b[^>]*>/i)?.[0] || '';
+  if (colorTag) {
+    const valMatch = colorTag.match(/\bw:val="([^"]+)"/i)?.[1]?.trim();
+    const themeClr = colorTag.match(/\bw:themeColor="([^"]+)"/i)?.[1]?.trim().toLowerCase();
+    if (valMatch && /^[0-9A-Fa-f]{6}$/.test(valMatch)) {
+      style.color = valMatch.toUpperCase();
+    } else if (valMatch?.toLowerCase() === 'auto') {
+      style.color = '000000';
+    } else if (themeClr) {
+      if (themeClr === 'text1' || themeClr === 'dk1' || themeClr === 'dark1') {
+        style.color = theme?.colors.dk1 || '000000';
+      } else if (theme?.colors[themeClr]) {
+        style.color = theme.colors[themeClr];
+      }
+    }
   }
-  if (/<w:b(?:\s+w:val="(?:1|true)"|\s*\/)>/i.test(xmlFragment)) {
-    style.bold = true;
+
+  const boldTag = xmlFragment.match(/<w:b(?:\s+[^>]*)?\/?>/i)?.[0] || '';
+  if (boldTag) {
+    if (/\bw:val="(?:0|false|off)"/i.test(boldTag)) {
+      style.bold = false;
+    } else {
+      style.bold = true;
+    }
   }
+
+  const italicTag = xmlFragment.match(/<w:i(?:\s+[^>]*)?\/?>/i)?.[0] || '';
+  if (italicTag) {
+    if (/\bw:val="(?:0|false|off)"/i.test(italicTag)) {
+      style.italic = false;
+    } else {
+      style.italic = true;
+    }
+  }
+
+  const spacingTag = xmlFragment.match(/<w:spacing\b[^>]*>/i)?.[0] || '';
+  if (spacingTag) {
+    const before = Number(spacingTag.match(/\bw:before="(\d+)"/i)?.[1]);
+    const after = Number(spacingTag.match(/\bw:after="(\d+)"/i)?.[1]);
+    const line = Number(spacingTag.match(/\bw:line="(\d+)"/i)?.[1]);
+    if (Number.isFinite(before) && before >= 0 && before <= 2400) style.spacingBefore = before;
+    if (Number.isFinite(after) && after >= 0 && after <= 2400) style.spacingAfter = after;
+    if (Number.isFinite(line) && line >= 180 && line <= 1200) style.lineSpacing = line;
+  }
+
+  const indTag = xmlFragment.match(/<w:ind\b[^>]*>/i)?.[0] || '';
+  if (indTag) {
+    const firstLine = Number(indTag.match(/\bw:firstLine="(\d+)"/i)?.[1]);
+    if (Number.isFinite(firstLine) && firstLine > 0 && firstLine <= 1200) {
+      style.firstLineIndent = firstLine;
+    }
+  }
+
+  const jcVal = xmlFragment.match(/<w:jc\b[^>]*\bw:val="(left|center|right|both)"/i)?.[1]?.toLowerCase();
+  if (jcVal === 'left' || jcVal === 'center' || jcVal === 'right' || jcVal === 'both') {
+    style.alignment = jcVal;
+  }
+
   return style;
+}
+
+function mergeTemplateStyle(base: TemplateRunStyle | undefined, overlay: TemplateRunStyle | undefined): TemplateRunStyle {
+  const out: TemplateRunStyle = { ...(base || {}) };
+  if (!overlay) return out;
+  for (const [k, v] of Object.entries(overlay)) {
+    if (v !== undefined) {
+      (out as Record<string, unknown>)[k] = v;
+    }
+  }
+  return out;
 }
 
 export function extractDocxTemplateStyleProfile(docxBuffer: Buffer): DocxTemplateStyleProfile {
@@ -460,43 +601,107 @@ export function extractDocxTemplateStyleProfile(docxBuffer: Buffer): DocxTemplat
     (name) =>
       name === 'word/styles.xml' ||
       name === 'word/document.xml' ||
+      name === 'word/theme/theme1.xml' ||
       /^word\/header\d*\.xml$/i.test(name) ||
       /^word\/footer\d*\.xml$/i.test(name),
   );
 
+  const theme = parseThemeXml(entries.get('word/theme/theme1.xml') || '');
   const stylesXml = entries.get('word/styles.xml') || '';
+
+  // Map styleId (lowercased) -> resolved heading level (1..5), 'title', or 'normal'
+  const styleIdRoleMap = new Map<string, number | 'title' | 'normal'>();
+
   if (stylesXml) {
     const docDefaults = stylesXml.match(/<w:docDefaults>[\s\S]*?<\/w:docDefaults>/i)?.[0] || '';
     if (docDefaults) {
-      profile.normal = { ...parseRunStyleFromXml(docDefaults) };
+      profile.normal = mergeTemplateStyle(profile.normal, parseRunStyleFromXml(docDefaults, theme));
     }
+
+    interface RawStyleNode {
+      styleId: string;
+      styleName: string;
+      basedOn: string;
+      outlineLvl?: number;
+      ownStyle: TemplateRunStyle;
+    }
+    const rawStyles = new Map<string, RawStyleNode>();
     const styleBlocks = stylesXml.match(/<w:style\b[\s\S]*?<\/w:style>/gi) || [];
     for (const blk of styleBlocks) {
       const idMatch = blk.match(/\bw:styleId="([^"]+)"/i);
       const nameMatch = blk.match(/<w:name\b[^>]*\bw:val="([^"]+)"/i);
-      const styleId = (idMatch?.[1] || '').toLowerCase();
-      const styleName = (nameMatch?.[1] || '').toLowerCase();
-      const parsed = parseRunStyleFromXml(blk);
+      const basedOnMatch = blk.match(/<w:basedOn\b[^>]*\bw:val="([^"]+)"/i);
+      const outlineMatch = blk.match(/<w:outlineLvl\b[^>]*\bw:val="(\d+)"/i);
+      const styleId = (idMatch?.[1] || '').trim().toLowerCase();
+      if (!styleId) continue;
+      const styleName = (nameMatch?.[1] || '').trim().toLowerCase();
+      const basedOn = (basedOnMatch?.[1] || '').trim().toLowerCase();
+      const outlineVal = outlineMatch?.[1] !== undefined ? Number(outlineMatch[1]) : undefined;
+      rawStyles.set(styleId, {
+        styleId,
+        styleName,
+        basedOn,
+        outlineLvl: outlineVal !== undefined && Number.isInteger(outlineVal) && outlineVal >= 0 && outlineVal <= 8 ? outlineVal : undefined,
+        ownStyle: parseRunStyleFromXml(blk, theme),
+      });
+    }
 
-      if (styleId === 'normal' || styleName === 'normal') {
-        profile.normal = { ...profile.normal, ...parsed };
-      } else if (styleId === 'title' || styleName === 'title') {
-        profile.title = { ...profile.title, ...parsed };
+    const resolveStyleChain = (styleId: string, visited = new Set<string>()): TemplateRunStyle => {
+      const node = rawStyles.get(styleId);
+      if (!node || visited.has(styleId)) return {};
+      visited.add(styleId);
+      const parentStyle = node.basedOn ? resolveStyleChain(node.basedOn, visited) : profile.normal;
+      return mergeTemplateStyle(parentStyle, node.ownStyle);
+    };
+
+    const resolveOutlineLevel = (styleId: string, visited = new Set<string>()): number | undefined => {
+      const node = rawStyles.get(styleId);
+      if (!node || visited.has(styleId)) return undefined;
+      visited.add(styleId);
+      if (node.outlineLvl !== undefined) return node.outlineLvl;
+      return node.basedOn ? resolveOutlineLevel(node.basedOn, visited) : undefined;
+    };
+
+    // Pass 1: identify Normal & Title
+    for (const node of rawStyles.values()) {
+      if (node.styleId === 'normal' || node.styleName === 'normal' || node.styleName === '正文') {
+        styleIdRoleMap.set(node.styleId, 'normal');
+        profile.normal = mergeTemplateStyle(profile.normal, resolveStyleChain(node.styleId));
+      } else if (node.styleId === 'title' || node.styleName === 'title' || node.styleName === '标题') {
+        styleIdRoleMap.set(node.styleId, 'title');
+        profile.title = mergeTemplateStyle(profile.title, resolveStyleChain(node.styleId));
+      }
+    }
+
+    // Pass 2: identify Heading 1..5 accurately via styleName / outlineLvl / headingN id (avoid WPS numeric styleId off-by-one!)
+    for (const node of rawStyles.values()) {
+      if (styleIdRoleMap.has(node.styleId)) continue;
+      let matchedLvl: number | undefined;
+      const nameHeadingMatch = node.styleName.match(/^(?:heading|标题)\s*([1-5])$/i);
+      if (nameHeadingMatch) {
+        matchedLvl = Number(nameHeadingMatch[1]);
       } else {
-        for (const lvl of [1, 2, 3, 4]) {
-          if (
-            styleId === `heading${lvl}` ||
-            styleId === String(lvl) ||
-            styleName === `heading ${lvl}` ||
-            styleName === `标题 ${lvl}`
-          ) {
-            profile.headings[lvl] = { ...profile.headings[lvl], ...parsed };
+        const idHeadingMatch = node.styleId.match(/^heading\s*([1-5])$/i);
+        if (idHeadingMatch) {
+          matchedLvl = Number(idHeadingMatch[1]);
+        } else {
+          const ol = resolveOutlineLevel(node.styleId);
+          if (ol !== undefined && ol >= 0 && ol <= 4) {
+            matchedLvl = ol + 1;
           }
         }
+      }
+      if (matchedLvl && matchedLvl >= 1 && matchedLvl <= 5) {
+        styleIdRoleMap.set(node.styleId, matchedLvl);
+        profile.headings[matchedLvl] = mergeTemplateStyle(
+          profile.headings[matchedLvl],
+          resolveStyleChain(node.styleId),
+        );
       }
     }
   }
 
+  // Pass 3: inspect actual paragraphs in word/document.xml (e.g., A/B/C/D/E templates with direct run/paragraph formatting!)
   const docXml = entries.get('word/document.xml') || '';
   if (docXml) {
     const pgMar = docXml.match(/<w:pgMar\b[^>]*>/i)?.[0] || '';
@@ -507,6 +712,63 @@ export function extractDocxTemplateStyleProfile(docxBuffer: Buffer): DocxTemplat
       const left = Number(pgMar.match(/\bw:left="(\d+)"/i)?.[1] || 0);
       if (top > 0 && right > 0 && bottom > 0 && left > 0) {
         profile.pageMargin = { top, right, bottom, left };
+      }
+    }
+
+    const pBlocks = docXml.match(/<w:p\b[\s\S]*?<\/w:p>/gi) || [];
+    const matchedHeadingLevelsInDoc = new Set<number>();
+    const unstyledSampleParas: Array<{ text: string; style: TemplateRunStyle }> = [];
+
+    for (const pXml of pBlocks.slice(0, 60)) {
+      const text = decodeXmlText(pXml);
+      if (!text) continue;
+      const pPr = pXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/i)?.[0] || '';
+      const pStyleId = (pPr.match(/<w:pStyle\b[^>]*\bw:val="([^"]+)"/i)?.[1] || '').trim().toLowerCase();
+      const directOutline = pPr.match(/<w:outlineLvl\b[^>]*\bw:val="(\d+)"/i)?.[1];
+
+      // Combine paragraph-level pPr/rPr with the first non-empty run's rPr (direct formatting wins over style!)
+      const pPrStyle = parseRunStyleFromXml(pPr, theme);
+      const firstRunWithText =
+        (pXml.match(/<w:r\b[\s\S]*?<\/w:r>/gi) || []).find((rXml) => decodeXmlText(rXml).length > 0) || '';
+      const runRPr = firstRunWithText.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/i)?.[0] || '';
+      const directStyle = mergeTemplateStyle(pPrStyle, parseRunStyleFromXml(runRPr, theme));
+
+      let role: number | 'title' | 'normal' | undefined = pStyleId ? styleIdRoleMap.get(pStyleId) : undefined;
+      if (role === undefined && directOutline !== undefined) {
+        const ol = Number(directOutline);
+        if (ol >= 0 && ol <= 4) role = ol + 1;
+      }
+      if (role === undefined && /^heading\s*([1-5])$/i.test(pStyleId)) {
+        role = Number(pStyleId.replace(/^heading\s*/i, ''));
+      }
+
+      if (typeof role === 'number' && role >= 1 && role <= 5) {
+        if (!matchedHeadingLevelsInDoc.has(role)) {
+          matchedHeadingLevelsInDoc.add(role);
+          profile.headings[role] = mergeTemplateStyle(profile.headings[role], directStyle);
+        }
+      } else if (role === 'title') {
+        profile.title = mergeTemplateStyle(profile.title, directStyle);
+      } else {
+        if (role === 'normal' && Object.keys(directStyle).length > 0) {
+          profile.normal = mergeTemplateStyle(profile.normal, directStyle);
+        }
+        if (text.length <= 24) {
+          unstyledSampleParas.push({ text, style: directStyle });
+        }
+      }
+    }
+
+    // Fallback for visual placeholder templates (e.g. "A", "B", "C", "D", "E") that used direct font sizes without Word Heading styles
+    if (matchedHeadingLevelsInDoc.size === 0 && unstyledSampleParas.length >= 2 && unstyledSampleParas.length <= 8) {
+      const sized = unstyledSampleParas.filter((p) => p.style.size !== undefined || p.style.bold !== undefined);
+      if (sized.length >= 2) {
+        for (let i = 0; i < Math.min(4, sized.length); i++) {
+          profile.headings[i + 1] = mergeTemplateStyle(profile.headings[i + 1], sized[i].style);
+        }
+        if (sized.length >= 5) {
+          profile.headings[5] = mergeTemplateStyle(profile.headings[5], sized[4].style);
+        }
       }
     }
   }
@@ -1346,7 +1608,39 @@ export async function reqExportDocx(
     2: HeadingLevel.HEADING_2,
     3: HeadingLevel.HEADING_3,
     4: HeadingLevel.HEADING_4,
+    5: HeadingLevel.HEADING_5,
   };
+
+  const tpl = templateStyleProfile;
+  const hasCustomTemplate = Boolean(tpl);
+  const baseFont = tpl?.normal.font || '微软雅黑';
+  const baseAsciiFont = tpl?.normal.asciiFont || baseFont;
+  const baseSize = tpl?.normal.size || 21;
+  const baseColor = tpl?.normal.color || (hasCustomTemplate ? '000000' : undefined);
+  const bodyLineSpacing = tpl?.normal.lineSpacing || 340;
+  const bodySpacingAfter = tpl?.normal.spacingAfter ?? 100;
+  const bodyFirstLineIndent = tpl?.normal.firstLineIndent;
+  const accentCaptionColor = hasCustomTemplate ? tpl?.headings[1]?.color || baseColor || '000000' : '1E3A8A';
+  const tableHeaderFill = hasCustomTemplate && (!tpl?.headings[1]?.color || tpl.headings[1].color === '000000')
+    ? 'E2E8F0'
+    : '1E3A8A';
+  const tableHeaderTextColor = tableHeaderFill === 'E2E8F0' ? '000000' : 'FFFFFF';
+
+  const makeRunFont = (fontName: string, asciiName?: string) => ({
+    name: fontName,
+    eastAsia: fontName,
+    ascii: asciiName || fontName,
+    hAnsi: asciiName || fontName,
+  });
+
+  const mapAlignment = (a?: TemplateRunStyle['alignment']) =>
+    a === 'center'
+      ? AlignmentType.CENTER
+      : a === 'right'
+        ? AlignmentType.RIGHT
+        : a === 'both'
+          ? AlignmentType.JUSTIFIED
+          : AlignmentType.LEFT;
 
   const docTitle =
     params.documentTitle?.trim() ||
@@ -1357,8 +1651,8 @@ export async function reqExportDocx(
     new Paragraph({
       text: docTitle,
       heading: HeadingLevel.TITLE,
-      alignment: AlignmentType.CENTER,
-      spacing: { after: 320 },
+      alignment: tpl?.title.alignment ? mapAlignment(tpl.title.alignment) : AlignmentType.CENTER,
+      spacing: { after: tpl?.title.spacingAfter ?? 320 },
     }),
   ];
 
@@ -1369,7 +1663,15 @@ export async function reqExportDocx(
     const kindName = d.kind === 'ARCHITECTURE' ? '系统功能架构图' : d.kind === 'SEQUENCE' ? '业务时序图' : '业务用例图';
     children.push(
       new Paragraph({
-        children: [new TextRun({ text: `图：${d.title}（${kindName}）`, bold: true, color: '1E3A8A', size: 20 })],
+        children: [
+          new TextRun({
+            text: `图：${d.title}（${kindName}）`,
+            bold: true,
+            color: accentCaptionColor,
+            font: makeRunFont(baseFont, baseAsciiFont),
+            size: Math.max(18, baseSize - 1),
+          }),
+        ],
         alignment: AlignmentType.CENTER,
         spacing: { before: 180, after: 80 },
       }),
@@ -1439,13 +1741,20 @@ export async function reqExportDocx(
   let totalWords = 0;
 
   for (const sec of sections) {
-    const lvl = Math.max(1, Math.min(4, sec.level));
+    const lvl = Math.max(1, Math.min(5, sec.level));
+    const hs = tpl?.headings[lvl];
+    const hSpacing = {
+      before: hs?.spacingBefore ?? 240,
+      after: hs?.spacingAfter ?? 120,
+      ...(hs?.lineSpacing ? { line: hs.lineSpacing } : {}),
+    };
     children.push(
       new Paragraph({
         text: `${sec.numberLabel} ${sec.title}`,
         heading: headingMap[lvl],
         keepNext: true,
-        spacing: { before: 240, after: 120 },
+        ...(hs?.alignment ? { alignment: mapAlignment(hs.alignment) } : {}),
+        spacing: hSpacing,
       }),
     );
 
@@ -1455,8 +1764,16 @@ export async function reqExportDocx(
         if (!para.trim()) continue;
         children.push(
           new Paragraph({
-            children: [new TextRun({ text: para.trim(), size: 21 })],
-            spacing: { after: 100, line: 340 },
+            children: [
+              new TextRun({
+                text: para.trim(),
+                font: makeRunFont(baseFont, baseAsciiFont),
+                size: baseSize,
+                ...(baseColor ? { color: baseColor } : {}),
+              }),
+            ],
+            ...(bodyFirstLineIndent ? { indent: { firstLine: bodyFirstLineIndent } } : {}),
+            spacing: { after: bodySpacingAfter, line: bodyLineSpacing },
           }),
         );
       }
@@ -1479,7 +1796,15 @@ export async function reqExportDocx(
         if (uniqueVals.length > 0) {
           children.push(
             new Paragraph({
-              children: [new TextRun({ text: `【${colName}】：`, bold: true, size: 21, color: '0F172A' })],
+              children: [
+                new TextRun({
+                  text: `【${colName}】：`,
+                  bold: true,
+                  font: makeRunFont(baseFont, baseAsciiFont),
+                  size: baseSize,
+                  color: baseColor || '0F172A',
+                }),
+              ],
               keepNext: true,
               spacing: { before: 80, after: 60 },
             }),
@@ -1487,8 +1812,15 @@ export async function reqExportDocx(
           uniqueVals.forEach((val, idx) => {
             children.push(
               new Paragraph({
-                children: [new TextRun({ text: `${idx + 1}) ${val}`, size: 21 })],
-                spacing: { after: 50, line: 320 },
+                children: [
+                  new TextRun({
+                    text: `${idx + 1}) ${val}`,
+                    font: makeRunFont(baseFont, baseAsciiFont),
+                    size: baseSize,
+                    ...(baseColor ? { color: baseColor } : {}),
+                  }),
+                ],
+                spacing: { after: 50, line: bodyLineSpacing },
               }),
             );
           });
@@ -1521,10 +1853,18 @@ export async function reqExportDocx(
             new TableCell({
               width: { size: pctWidths[ci], type: WidthType.PERCENTAGE },
               margins: cellMargins,
-              shading: { type: ShadingType.CLEAR, fill: '1E3A8A' },
+              shading: { type: ShadingType.CLEAR, fill: tableHeaderFill },
               children: [
                 new Paragraph({
-                  children: [new TextRun({ text: col, bold: true, color: 'FFFFFF', size: 18 })],
+                  children: [
+                    new TextRun({
+                      text: col,
+                      bold: true,
+                      color: tableHeaderTextColor,
+                      font: makeRunFont(baseFont, baseAsciiFont),
+                      size: Math.max(16, baseSize - 3),
+                    }),
+                  ],
                 }),
               ],
             }),
@@ -1541,7 +1881,14 @@ export async function reqExportDocx(
                     shading: rIdx % 2 === 1 ? { type: ShadingType.CLEAR, fill: 'F8FAFC' } : undefined,
                     children: [
                       new Paragraph({
-                        children: [new TextRun({ text: String(r[col] ?? ''), size: 18 })],
+                        children: [
+                          new TextRun({
+                            text: String(r[col] ?? ''),
+                            font: makeRunFont(baseFont, baseAsciiFont),
+                            size: Math.max(16, baseSize - 3),
+                            ...(baseColor ? { color: baseColor } : {}),
+                          }),
+                        ],
                       }),
                     ],
                   }),
@@ -1618,16 +1965,32 @@ export async function reqExportDocx(
   const outAbs = path.join(outputsDir, fileName);
   const outRel = `outputs/${fileName}`;
 
-  const tpl = templateStyleProfile;
-  const baseFont = tpl?.normal.font || '微软雅黑';
-  const baseSize = tpl?.normal.size || 21;
-  const buildHeadingRun = (lvl: number, fallbackSize: number, fallbackColor: string) => {
+  const buildHeadingStyle = (lvl: number, fallbackSize: number, builtinFallbackColor: string) => {
     const hs = tpl?.headings[lvl];
+    const hFont = hs?.font || baseFont;
+    const hAscii = hs?.asciiFont || baseAsciiFont;
+    // Critical: when a custom template is uploaded, Word/WPS stores black headings as `auto` or omits `<w:color>`.
+    // Never fall back to hardcoded blue for uploaded templates — fall back to template normal color or pure black `000000`!
+    const hColor = hs?.color || (hasCustomTemplate ? baseColor || '000000' : builtinFallbackColor);
     return {
-      font: hs?.font || baseFont,
-      size: hs?.size || fallbackSize,
-      color: hs?.color || fallbackColor,
-      bold: hs?.bold !== false,
+      run: {
+        font: makeRunFont(hFont, hAscii),
+        size: hs?.size || fallbackSize,
+        color: hColor,
+        bold: hs?.bold !== undefined ? hs.bold : true,
+        ...(hs?.italic !== undefined ? { italics: hs.italic } : {}),
+      },
+      ...(hs?.spacingBefore !== undefined || hs?.spacingAfter !== undefined || hs?.lineSpacing !== undefined
+        ? {
+            paragraph: {
+              spacing: {
+                ...(hs.spacingBefore !== undefined ? { before: hs.spacingBefore } : {}),
+                ...(hs.spacingAfter !== undefined ? { after: hs.spacingAfter } : {}),
+                ...(hs.lineSpacing !== undefined ? { line: hs.lineSpacing } : {}),
+              },
+            },
+          }
+        : {}),
     };
   };
 
@@ -1636,23 +1999,24 @@ export async function reqExportDocx(
       default: {
         document: {
           run: {
-            font: baseFont,
+            font: makeRunFont(baseFont, baseAsciiFont),
             size: baseSize,
-            ...(tpl?.normal.color ? { color: tpl.normal.color } : {}),
+            ...(baseColor ? { color: baseColor } : {}),
           },
         },
         title: {
           run: {
-            font: tpl?.title.font || baseFont,
+            font: makeRunFont(tpl?.title.font || baseFont, tpl?.title.asciiFont || baseAsciiFont),
             size: tpl?.title.size || 44,
-            color: tpl?.title.color || '0F172A',
-            bold: tpl?.title.bold !== false,
+            color: tpl?.title.color || (hasCustomTemplate ? baseColor || '000000' : '0F172A'),
+            bold: tpl?.title.bold !== undefined ? tpl.title.bold : true,
           },
         },
-        heading1: { run: buildHeadingRun(1, 32, '1E3A8A') },
-        heading2: { run: buildHeadingRun(2, 28, '1D4ED8') },
-        heading3: { run: buildHeadingRun(3, 24, '1E40AF') },
-        heading4: { run: buildHeadingRun(4, 22, '334155') },
+        heading1: buildHeadingStyle(1, 32, '1E3A8A'),
+        heading2: buildHeadingStyle(2, 28, '1D4ED8'),
+        heading3: buildHeadingStyle(3, 24, '1E40AF'),
+        heading4: buildHeadingStyle(4, 22, '334155'),
+        heading5: buildHeadingStyle(5, 21, '334155'),
       },
     },
     sections: [

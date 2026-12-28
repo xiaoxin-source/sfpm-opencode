@@ -48,6 +48,7 @@ import {
   workspaceListAssets,
 } from '../src/reqdoc-picture-engine.js';
 import { createStudioServer } from '../src/server.js';
+import { buildZipBuffer } from '../src/zip-builder.js';
 import { StudioStore } from '../src/store.js';
 import { COSMIC_TEMPLATE_14_HEADERS } from '../src/types.js';
 
@@ -281,6 +282,73 @@ test('2. Requirement Doc (Doc1/Doc2), Diagram Validator, Embed-to-Word & Upstrea
 
     const docV1 = await reqExportDocx(tmpWs, { note: '初版需求文档' });
     assert.equal(docV1.artifactType, 'requirement-docx');
+
+    // Verify black A/B/C/D/E heading template (with color="auto" / omitted color + outlineLvl + direct formatting) preserves black color instead of hardcoded blue!
+    const blackTplBuf = buildZipBuffer([
+      {
+        name: 'word/styles.xml',
+        data: Buffer.from(
+          `<?xml version="1.0" encoding="UTF-8"?>
+          <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:style w:type="paragraph" w:styleId="Normal">
+              <w:name w:val="Normal"/>
+              <w:rPr><w:rFonts w:eastAsia="宋体" w:ascii="Times New Roman"/><w:sz w:val="21"/><w:color w:val="auto"/></w:rPr>
+            </w:style>
+            <w:style w:type="paragraph" w:styleId="2">
+              <w:name w:val="heading 1"/>
+              <w:basedOn w:val="Normal"/>
+              <w:pPr><w:outlineLvl w:val="0"/><w:spacing w:before="340" w:after="200"/></w:pPr>
+              <w:rPr><w:rFonts w:eastAsia="黑体"/><w:b/><w:sz w:val="36"/></w:rPr>
+            </w:style>
+            <w:style w:type="paragraph" w:styleId="3">
+              <w:name w:val="heading 2"/>
+              <w:basedOn w:val="Normal"/>
+              <w:pPr><w:outlineLvl w:val="1"/></w:pPr>
+              <w:rPr><w:rFonts w:eastAsia="黑体"/><w:b/><w:sz w:val="30"/><w:color w:val="auto"/></w:rPr>
+            </w:style>
+          </w:styles>`,
+          'utf8',
+        ),
+      },
+      {
+        name: 'word/document.xml',
+        data: Buffer.from(
+          `<?xml version="1.0" encoding="UTF-8"?>
+          <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+              <w:p><w:pPr><w:pStyle w:val="2"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>
+              <w:p><w:pPr><w:pStyle w:val="3"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>
+              <w:p><w:pPr><w:outlineLvl w:val="2"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="黑体"/><w:b/><w:sz w:val="26"/><w:color w:val="000000"/></w:rPr><w:t>C</w:t></w:r></w:p>
+            </w:body>
+          </w:document>`,
+          'utf8',
+        ),
+      },
+    ]);
+    const blackTplPath = path.join(tmpWs, 'uploads', '黑色标题模板.docx');
+    fs.writeFileSync(blackTplPath, blackTplBuf);
+    const extractedBlack = extractDocxTemplateStyleProfile(blackTplBuf);
+    assert.equal(extractedBlack.normal.font, '宋体');
+    assert.equal(extractedBlack.normal.color, '000000');
+    assert.equal(extractedBlack.headings[1]?.font, '黑体');
+    assert.equal(extractedBlack.headings[1]?.size, 36);
+    assert.equal(extractedBlack.headings[1]?.color, '000000');
+    assert.equal(extractedBlack.headings[2]?.size, 30);
+    assert.equal(extractedBlack.headings[3]?.size, 26);
+    assert.equal(extractedBlack.headings[3]?.color, '000000');
+
+    const ctxObj = JSON.parse(fs.readFileSync(path.join(tmpWs, 'state', 'req_context.json'), 'utf8'));
+    ctxObj.templatePath = 'uploads/黑色标题模板.docx';
+    fs.writeFileSync(path.join(tmpWs, 'state', 'req_context.json'), JSON.stringify(ctxObj, null, 2), 'utf8');
+    const blackDocArt = await reqExportDocx(tmpWs, { note: '黑色模板导出验证' });
+    const exportedBlackProfile = extractDocxTemplateStyleProfile(
+      fs.readFileSync(path.join(tmpWs, blackDocArt.relativePath)),
+    );
+    assert.equal(exportedBlackProfile.headings[1]?.color, '000000', '上传黑色模板后，1级标题应保持黑色而非默认蓝色');
+    assert.equal(exportedBlackProfile.headings[1]?.font, '黑体', '上传黑色模板后，1级标题字体应继承黑体');
+    assert.equal(exportedBlackProfile.headings[1]?.size, 36, '上传黑色模板后，1级标题字号应继承 36');
+    assert.equal(exportedBlackProfile.headings[2]?.color, '000000', '上传黑色模板后，2级标题应保持黑色而非默认蓝色');
+    assert.equal(exportedBlackProfile.headings[3]?.color, '000000', '上传黑色模板后，3级标题应保持黑色而非默认蓝色');
 
     // Verify inline visual Diagram config form auto-population (detects existing Requirement Doc!)
     const diagFormCard = presentUserOptions(tmpWs, {
