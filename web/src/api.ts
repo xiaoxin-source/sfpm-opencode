@@ -371,9 +371,6 @@ export const studioApi = {
       },
     ),
 
-  getExportBundleUrl: (convId: string) =>
-    `/api/conversations/${encodeURIComponent(convId)}/export-bundle`,
-
   async uploadFile(convId: string, file: File): Promise<UploadedAttachment> {
     const buf = await file.arrayBuffer();
     const res = await fetch(`/api/conversations/${encodeURIComponent(convId)}/upload`, {

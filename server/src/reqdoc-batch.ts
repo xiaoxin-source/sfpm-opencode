@@ -228,7 +228,32 @@ class ReqTimeoutError extends Error {
   }
 }
 
+class ReqUserAbortError extends Error {
+  readonly isUserAbort = true;
+  constructor(message = '用户已手动停止本次需求文档批量撰写任务') {
+    super(message);
+    this.name = 'ReqUserAbortError';
+  }
+}
+
+function isReqUserAbortErr(err: unknown): boolean {
+  return err instanceof ReqUserAbortError || (err instanceof Error && err.name === 'ReqUserAbortError');
+}
+
+function isReqAbortFlagTriggered(abortFlagPath: string, runStartedAtMs: number): boolean {
+  try {
+    if (!fs.existsSync(abortFlagPath)) return false;
+    const raw = fs.readFileSync(abortFlagPath, 'utf8').trim();
+    const ts = Number(raw);
+    if (Number.isFinite(ts) && ts > 0) return ts >= runStartedAtMs - 1500;
+    return fs.statSync(abortFlagPath).mtimeMs >= runStartedAtMs - 1500;
+  } catch {
+    return false;
+  }
+}
+
 function isReqTimeoutErr(err: unknown): boolean {
+  if (isReqUserAbortErr(err)) return false;
   if (err instanceof ReqTimeoutError) return true;
   const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
   return /abort|timeout|timed out/i.test(msg);
@@ -242,10 +267,15 @@ async function callReqChatCompletion(params: {
   userPrompt: string;
   timeoutMs: number;
   idleTimeoutMs: number;
+  isAborted?: () => boolean;
   onStreamProgress?: (stats: { sectionsSeen: number; chars: number }) => void;
 }): Promise<string> {
+  if (params.isAborted?.()) {
+    throw new ReqUserAbortError();
+  }
   const controller = new AbortController();
   let timedOutReason = '';
+  let abortedByUser = false;
   const hardTimer = setTimeout(() => {
     timedOutReason = `总耗时超过 ${Math.round(params.timeoutMs / 1000)}s`;
     controller.abort();
@@ -259,6 +289,15 @@ async function callReqChatCompletion(params: {
       controller.abort();
     }, params.idleTimeoutMs);
   };
+
+  const abortPollTimer = params.isAborted
+    ? setInterval(() => {
+        if (params.isAborted?.()) {
+          abortedByUser = true;
+          controller.abort();
+        }
+      }, 350)
+    : null;
 
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json; charset=utf-8' };
@@ -291,6 +330,7 @@ async function callReqChatCompletion(params: {
       const decoder = new TextDecoder();
       let sseBuf = '';
       let contentAcc = '';
+      let reasoningChars = 0;
       let lastEmitAt = 0;
 
       const emit = (force = false) => {
@@ -301,7 +341,7 @@ async function callReqChatCompletion(params: {
         const matches = contentAcc.match(/===\s*SECTION\s*[:：]\s*[a-zA-Z0-9_-]+\s*===/gi);
         params.onStreamProgress({
           sectionsSeen: matches ? matches.length : 0,
-          chars: contentAcc.length,
+          chars: contentAcc.length + reasoningChars,
         });
       };
 
@@ -322,6 +362,7 @@ async function callReqChatCompletion(params: {
               const obj = JSON.parse(payload);
               const delta = obj?.choices?.[0]?.delta;
               if (typeof delta?.content === 'string') contentAcc += delta.content;
+              if (typeof delta?.reasoning_content === 'string') reasoningChars += delta.reasoning_content.length;
               const msgContent = obj?.choices?.[0]?.message?.content;
               if (!delta && typeof msgContent === 'string') contentAcc += msgContent;
             } catch {
@@ -343,6 +384,9 @@ async function callReqChatCompletion(params: {
     if (typeof content === 'string' && content.trim()) return content;
     throw new Error(`LLM 返回章节正文为空: ${rawText.slice(0, 200)}`);
   } catch (err) {
+    if (abortedByUser || params.isAborted?.()) {
+      throw new ReqUserAbortError();
+    }
     if (timedOutReason || isReqTimeoutErr(err)) {
       throw new ReqTimeoutError(timedOutReason || (err instanceof Error ? err.message : String(err)));
     }
@@ -350,6 +394,7 @@ async function callReqChatCompletion(params: {
   } finally {
     clearTimeout(hardTimer);
     if (idleTimer) clearTimeout(idleTimer);
+    if (abortPollTimer) clearInterval(abortPollTimer);
   }
 }
 
@@ -416,10 +461,12 @@ export async function batchGenerateReqSections(
 
   const concurrency = Math.max(1, Math.min(32, Math.floor(params.concurrency ?? 6)));
   const batchSize = Math.max(1, Math.min(10, Math.floor(params.batchSize ?? 4)));
-  const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 120000);
-  const idleTimeoutMs = Math.max(10000, params.idleTimeoutMs ?? 45000);
+  const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 180000);
+  const idleTimeoutMs = Math.max(10000, params.idleTimeoutMs ?? 60000);
   const runId = `req_batch_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
   const progressPath = path.join(stateDir, 'batch_progress.json');
+  const abortFlagPath = path.join(stateDir, 'abort.flag');
+  const checkAborted = () => isReqAbortFlagTriggered(abortFlagPath, startedAt);
 
   const acceptedMap = new Map<string, string>();
   for (const s of generateSections) {
@@ -498,6 +545,7 @@ export async function batchGenerateReqSections(
     const failedMap = new Map<string, { sec: PlannedDocSection; errors: string[] }>();
 
     const processChunk = async (chunkSecs: PlannedDocSection[], depth = 0): Promise<void> => {
+      if (checkAborted()) return;
       const cid = ++chunkSeq;
       inFlightChunks.set(cid, { seen: 0, chars: 0 });
       writeProgress('running_primary_batches', undefined, true);
@@ -510,6 +558,7 @@ export async function batchGenerateReqSections(
           userPrompt: buildReqBatchUserPrompt(chunkSecs),
           timeoutMs,
           idleTimeoutMs,
+          isAborted: checkAborted,
           onStreamProgress: ({ sectionsSeen, chars }) => {
             inFlightChunks.set(cid, { seen: Math.min(chunkSecs.length, sectionsSeen), chars });
             writeProgress('running_primary_batches', undefined, true);
@@ -518,6 +567,9 @@ export async function batchGenerateReqSections(
         completedChars += rawOut.length;
       } catch (err) {
         inFlightChunks.delete(cid);
+        if (isReqUserAbortErr(err) || checkAborted()) {
+          return;
+        }
         if (isReqTimeoutErr(err) && chunkSecs.length >= 2 && depth < 2) {
           const mid = Math.ceil(chunkSecs.length / 2);
           writeProgress(
@@ -552,13 +604,15 @@ export async function batchGenerateReqSections(
     writeProgress('running_primary_batches');
 
     await runPool(batches, concurrency, async (batchSecs) => {
+      if (checkAborted()) return;
       await processChunk(batchSecs, 0);
+      if (checkAborted()) return;
       completedBatches++;
       writeProgress('running_primary_batches');
     });
 
     // Retry failed sections up to 2 rounds (2 sections/batch then 1 section/batch)
-    for (let retryRound = 1; retryRound <= 2 && failedMap.size > 0; retryRound++) {
+    for (let retryRound = 1; retryRound <= 2 && failedMap.size > 0 && !checkAborted(); retryRound++) {
       const pendingFails = Array.from(failedMap.values());
       if (retryRound === 1) retriedSectionCount = pendingFails.length;
       const rSize = retryRound === 1 ? 2 : 1;
@@ -571,6 +625,7 @@ export async function batchGenerateReqSections(
       writeProgress(phase, `第 ${retryRound} 轮失败章节重跑 0/${rBatches.length}`);
 
       await runPool(rBatches, concurrency, async (chunk) => {
+        if (checkAborted()) return;
         const secs = chunk.map((c) => c.sec);
         const errs = chunk.flatMap((c) => c.errors.slice(0, 2));
         const cid = ++chunkSeq;
@@ -583,6 +638,7 @@ export async function batchGenerateReqSections(
             userPrompt: buildReqBatchUserPrompt(secs, errs),
             timeoutMs,
             idleTimeoutMs,
+            isAborted: checkAborted,
             onStreamProgress: ({ sectionsSeen, chars }) => {
               inFlightChunks.set(cid, { seen: Math.min(secs.length, sectionsSeen), chars });
               writeProgress(phase, `第 ${retryRound} 轮失败章节重跑 ${rDone}/${rBatches.length}`, true);
@@ -601,6 +657,7 @@ export async function batchGenerateReqSections(
             }
           }
         } catch (err) {
+          if (isReqUserAbortErr(err) || checkAborted()) return;
           const msg = err instanceof Error ? err.message : String(err);
           for (const item of chunk) {
             failedMap.set(item.sec.sectionId, { sec: item.sec, errors: [`重试异常: ${msg}`] });
@@ -608,18 +665,25 @@ export async function batchGenerateReqSections(
         } finally {
           inFlightChunks.delete(cid);
           rDone++;
-          writeProgress(phase, `第 ${retryRound} 轮失败章节重跑 ${rDone}/${rBatches.length}`);
+          if (!checkAborted()) {
+            writeProgress(phase, `第 ${retryRound} 轮失败章节重跑 ${rDone}/${rBatches.length}`);
+          }
         }
       });
     }
 
-    // Save all accepted sections in one atomic save call
+    // Save all accepted sections in one atomic save call (even on abort so completed sections are preserved!)
     const itemsToSave = Array.from(acceptedMap.entries()).map(([sectionId, content]) => ({
       sectionId,
       content,
     }));
     if (itemsToSave.length > 0) {
       reqSaveSections(workspaceDir, { items: itemsToSave });
+    }
+
+    if (checkAborted()) {
+      writeProgress('aborted', `用户已手动停止撰写（已保存 ${acceptedMap.size} 节，下次可直接断点续写）`);
+      throw new ReqUserAbortError(`用户已手动停止本次需求文档批量撰写任务（已保存 ${acceptedMap.size} 节）`);
     }
   }
 

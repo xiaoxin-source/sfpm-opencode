@@ -181,6 +181,26 @@ function stripCodeFences(raw: string): string {
     .trim();
 }
 
+class DiagramUserAbortError extends Error {
+  readonly isUserAbort = true;
+  constructor(message = '用户已手动停止本次架构图批量生成任务') {
+    super(message);
+    this.name = 'DiagramUserAbortError';
+  }
+}
+
+function isDiagramAbortFlagTriggered(abortFlagPath: string, runStartedAtMs: number): boolean {
+  try {
+    if (!fs.existsSync(abortFlagPath)) return false;
+    const raw = fs.readFileSync(abortFlagPath, 'utf8').trim();
+    const ts = Number(raw);
+    if (Number.isFinite(ts) && ts > 0) return ts >= runStartedAtMs - 1500;
+    return fs.statSync(abortFlagPath).mtimeMs >= runStartedAtMs - 1500;
+  } catch {
+    return false;
+  }
+}
+
 async function callDiagramChatCompletion(params: {
   endpointUrl: string;
   apiKey: string;
@@ -189,10 +209,15 @@ async function callDiagramChatCompletion(params: {
   userPrompt: string;
   timeoutMs: number;
   idleTimeoutMs: number;
+  isAborted?: () => boolean;
   onStreamChars?: (chars: number) => void;
 }): Promise<string> {
+  if (params.isAborted?.()) {
+    throw new DiagramUserAbortError();
+  }
   const controller = new AbortController();
   let timedOutReason = '';
+  let abortedByUser = false;
   const hardTimer = setTimeout(() => {
     timedOutReason = `单图生成耗时超过 ${Math.round(params.timeoutMs / 1000)}s`;
     controller.abort();
@@ -206,6 +231,15 @@ async function callDiagramChatCompletion(params: {
       controller.abort();
     }, params.idleTimeoutMs);
   };
+
+  const abortPollTimer = params.isAborted
+    ? setInterval(() => {
+        if (params.isAborted?.()) {
+          abortedByUser = true;
+          controller.abort();
+        }
+      }, 350)
+    : null;
 
   try {
     const headers: Record<string, string> = {
@@ -298,6 +332,9 @@ async function callDiagramChatCompletion(params: {
     }
     throw new Error(`LLM 返回图表内容为空: ${rawText.slice(0, 200)}`);
   } catch (err) {
+    if (abortedByUser || params.isAborted?.()) {
+      throw new DiagramUserAbortError();
+    }
     if (timedOutReason) {
       throw new Error(timedOutReason);
     }
@@ -305,6 +342,7 @@ async function callDiagramChatCompletion(params: {
   } finally {
     clearTimeout(hardTimer);
     if (idleTimer) clearTimeout(idleTimer);
+    if (abortPollTimer) clearInterval(abortPollTimer);
   }
 }
 
@@ -357,6 +395,8 @@ export async function batchGenerateDiagrams(
   const llmCfg = resolveLlmConfig(workspaceDir, params);
   const runId = `pic_batch_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
   const progressPath = path.join(stateDir, 'batch_progress.json');
+  const abortFlagPath = path.join(stateDir, 'abort.flag');
+  const checkAborted = () => isDiagramAbortFlagTriggered(abortFlagPath, startedAt);
 
   const succeededIds = new Set<string>();
   const failedMap = new Map<string, { task: PlannedPicTaskEntry; spec: Record<string, unknown>; errors: string[] }>();
@@ -430,6 +470,7 @@ export async function batchGenerateDiagrams(
     phase: string,
     retryErrors?: string[],
   ): Promise<void> => {
+    if (checkAborted()) return;
     const systemPrompt = buildStaticDiagramSystemPrompt(task.diagramSyntax);
     const userPrompt = buildDiagramUserPrompt(spec, retryErrors);
     inFlightChars.set(task.diagramId, 0);
@@ -444,6 +485,7 @@ export async function batchGenerateDiagrams(
         userPrompt,
         timeoutMs: effectiveTimeoutMs,
         idleTimeoutMs,
+        isAborted: checkAborted,
         onStreamChars: (chars) => {
           inFlightChars.set(task.diagramId, chars);
           writeProgress(phase, undefined, true);
@@ -470,6 +512,7 @@ export async function batchGenerateDiagrams(
         });
       }
     } catch (err) {
+      if (err instanceof DiagramUserAbortError || checkAborted()) return;
       const msg = err instanceof Error ? err.message : String(err);
       failedMap.set(task.diagramId, {
         task,
@@ -478,7 +521,7 @@ export async function batchGenerateDiagrams(
       });
     } finally {
       inFlightChars.delete(task.diagramId);
-      writeProgress(phase);
+      if (!checkAborted()) writeProgress(phase);
     }
   };
 
@@ -486,19 +529,26 @@ export async function batchGenerateDiagrams(
 
   // Round 1: Primary concurrent pool
   await runPool(tasks, concurrency, async (task) => {
+    if (checkAborted()) return;
     const spec = loadTaskSpec(task);
     await runOneTask(task, spec, 'running_primary_batches');
   });
 
   // Round 2 & 3: Targeted retries for failed diagrams with exact validation feedback
-  for (let retryRound = 1; retryRound <= 2 && failedMap.size > 0; retryRound++) {
+  for (let retryRound = 1; retryRound <= 2 && failedMap.size > 0 && !checkAborted(); retryRound++) {
     const pending = Array.from(failedMap.values());
     if (retryRound === 1) retriedCount = pending.length;
     const phase = `retry_round_${retryRound}`;
     writeProgress(phase, `第 ${retryRound} 轮失败图表重跑（剩余 ${pending.length} 张）`);
     await runPool(pending, concurrency, async (item) => {
+      if (checkAborted()) return;
       await runOneTask(item.task, item.spec, phase, item.errors);
     });
+  }
+
+  if (checkAborted()) {
+    writeProgress('aborted', `用户已手动停止制图（已保存 ${succeededIds.size}/${tasks.length} 张）`);
+    throw new DiagramUserAbortError(`用户已手动停止本次架构图批量生成任务（已保存 ${succeededIds.size}/${tasks.length} 张）`);
   }
 
   writeProgress('completed');

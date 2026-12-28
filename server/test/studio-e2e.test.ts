@@ -1649,16 +1649,15 @@ test('5. COSMIC Concurrent Batch Engine: Pipe DSL parser, Prefix-Cache prompt in
       assert.equal(listJson.conversations[0].stages.reqDoc, true);
       assert.equal(listJson.conversations[0].stages.diagrams, true);
 
-      const zipRes = await fetch(`${studioBaseUrl}/api/conversations/${encodeURIComponent(conv.id)}/export-bundle`);
-      assert.equal(zipRes.status, 200, '一键打包交付包接口应返回 200');
-      assert.equal(zipRes.headers.get('content-type'), 'application/zip');
-      const zipBuf = Buffer.from(await zipRes.arrayBuffer());
-      assert.equal(zipBuf.readUInt32LE(0), 0x04034b50, '返回的 ZIP 必须具备合法的 PK\\x03\\x04 文件头');
-      const zipText = zipBuf.toString('utf8');
-      assert.ok(zipText.includes('交付清单_README.txt'), 'ZIP 内应包含交付清单说明');
-      assert.ok(zipText.includes('01_COSMIC功能点/'), 'ZIP 内应包含最新 COSMIC Excel');
-      assert.ok(zipText.includes('02_需求规格说明书/'), 'ZIP 内应包含最新需求规格说明书 Word');
-      assert.ok(zipText.includes('03_系统架构与UML图/'), 'ZIP 内应包含设计图与源码');
+      // Verify POST /abort writes workspace state/abort.flag so running MCP batch pools terminate promptly
+      const abortRes = await fetch(`${studioBaseUrl}/api/conversations/${encodeURIComponent(conv.id)}/abort`, {
+        method: 'POST',
+      });
+      assert.equal(abortRes.status, 200, '停止生成接口应返回 200');
+      assert.ok(
+        fs.existsSync(path.join(workspaceDir, 'state', 'abort.flag')),
+        '点击停止生成后应在会话工作区写入 state/abort.flag 以立即中止后台批量任务',
+      );
     } finally {
       mockDiagramLlm.close();
     }

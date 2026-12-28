@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { createOfficialSampleExcel, previewArtifactRows } from './cosmic-engine.js';
-import { renderDiagramToSvg, renderDiagramsToPngBatch } from './diagram-engine.js';
 import {
   OpenCodeBridgeClient,
   forwardModelProxyRequest,
@@ -18,14 +17,12 @@ import { StudioStore, emptyTokenUsage } from './store.js';
 import type {
   ChatMessageRecord,
   ConversationRecord,
-  DiagramItemRecord,
   GeneratedArtifact,
   PlannedDocSection,
   TokenUsageSummary,
   TraceEventItem,
   UploadedAttachment,
 } from './types.js';
-import { buildZipBuffer, type ZipEntryInput } from './zip-builder.js';
 
 interface ActiveTurnContext {
   convId: string;
@@ -33,6 +30,25 @@ interface ActiveTurnContext {
   modelProfileId: string;
   abortController: AbortController;
   onLiveUsage?: (messageTokenUsage: TokenUsageSummary, totalTokenUsage: TokenUsageSummary) => void;
+}
+
+function writeWorkspaceAbortFlag(wsDir: string): void {
+  try {
+    const stateDir = path.join(wsDir, 'state');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'abort.flag'), String(Date.now()), 'utf8');
+  } catch {
+    // Non-fatal
+  }
+}
+
+function clearWorkspaceAbortFlag(wsDir: string): void {
+  try {
+    const flagPath = path.join(wsDir, 'state', 'abort.flag');
+    if (fs.existsSync(flagPath)) fs.unlinkSync(flagPath);
+  } catch {
+    // Non-fatal
+  }
 }
 
 function setCors(res: ServerResponse): void {
@@ -366,146 +382,6 @@ export function createStudioServer(params: {
         return;
       }
 
-      const exportBundleMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/export-bundle$/);
-      if (method === 'GET' && exportBundleMatch) {
-        const convId = decodeURIComponent(exportBundleMatch[1]);
-        const conv = store.getConversation(convId);
-        if (!conv) {
-          sendJson(res, 404, { error: '对话不存在' });
-          return;
-        }
-        const wsDir = store.getWorkspaceDir(convId);
-        const entries: ZipEntryInput[] = [];
-        const manifestLines: string[] = [
-          `SFPM × OpenCode 项目交付包`,
-          `========================================`,
-          `项目会话: ${conv.title}`,
-          `导出时间: ${new Date().toLocaleString('zh-CN', { hour12: false })}`,
-          ``,
-          `包含交付物清单：`,
-        ];
-
-        const latestByType = (targetType: 'cosmic-excel' | 'requirement-docx' | 'diagram-bundle') => {
-          const matched = (conv.artifacts || []).filter((a) => {
-            const t =
-              a.artifactType ||
-              (a.fileName.endsWith('.docx')
-                ? 'requirement-docx'
-                : a.fileName.endsWith('.html')
-                  ? 'diagram-bundle'
-                  : 'cosmic-excel');
-            return t === targetType;
-          });
-          return matched.length > 0 ? matched[matched.length - 1] : undefined;
-        };
-
-        const latestCosmic = latestByType('cosmic-excel');
-        if (latestCosmic) {
-          const abs = path.resolve(wsDir, latestCosmic.relativePath);
-          if (abs.startsWith(wsDir) && fs.existsSync(abs)) {
-            entries.push({ name: `01_COSMIC功能点/${latestCosmic.fileName}`, data: fs.readFileSync(abs) });
-            const cfp = latestCosmic.stats?.totalCfp ?? '-';
-            const fpCount = latestCosmic.stats?.functionalProcessCount ?? '-';
-            manifestLines.push(
-              `- [COSMIC Excel v${latestCosmic.version}] 01_COSMIC功能点/${latestCosmic.fileName} (${fpCount} 个功能过程 / ${cfp} CFP)`,
-            );
-          }
-        }
-
-        const latestDocx = latestByType('requirement-docx');
-        if (latestDocx) {
-          const abs = path.resolve(wsDir, latestDocx.relativePath);
-          if (abs.startsWith(wsDir) && fs.existsSync(abs)) {
-            entries.push({ name: `02_需求规格说明书/${latestDocx.fileName}`, data: fs.readFileSync(abs) });
-            const secCount = latestDocx.docStats?.totalSections ?? '-';
-            const embCount = latestDocx.docStats?.embeddedDiagramCount ?? 0;
-            manifestLines.push(
-              `- [需求规格说明书 Word v${latestDocx.version}] 02_需求规格说明书/${latestDocx.fileName} (${secCount} 节 / 嵌图 ${embCount} 张)`,
-            );
-          }
-        }
-
-        const latestDiagramBundle = latestByType('diagram-bundle');
-        if (latestDiagramBundle) {
-          const abs = path.resolve(wsDir, latestDiagramBundle.relativePath);
-          if (abs.startsWith(wsDir) && fs.existsSync(abs)) {
-            entries.push({
-              name: `03_系统架构与UML图/${latestDiagramBundle.fileName}`,
-              data: fs.readFileSync(abs),
-            });
-            manifestLines.push(
-              `- [离线图集浏览器预览 v${latestDiagramBundle.version}] 03_系统架构与UML图/${latestDiagramBundle.fileName}`,
-            );
-          }
-        }
-
-        const diagramsJsonPath = path.join(wsDir, 'state', 'diagrams.json');
-        if (fs.existsSync(diagramsJsonPath)) {
-          try {
-            const parsed = JSON.parse(fs.readFileSync(diagramsJsonPath, 'utf8')) as {
-              diagrams?: DiagramItemRecord[];
-            };
-            const list = (parsed.diagrams || []).sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
-            if (list.length > 0) {
-              const pngCacheDir = path.join(wsDir, 'state', 'diagram_png_cache');
-              const pngMap = await renderDiagramsToPngBatch(list, { cacheDir: pngCacheDir, concurrency: 4 });
-              for (let idx = 0; idx < list.length; idx++) {
-                const dg = list[idx];
-                const safeTitle = String(dg.title || dg.diagramId)
-                  .replace(/[\\/:*?"<>|]/g, '_')
-                  .slice(0, 60);
-                const prefix = `${String(idx + 1).padStart(2, '0')}_${dg.diagramId}_${safeTitle}`;
-                const shot = pngMap.get(dg.diagramId);
-                if (shot) {
-                  entries.push({
-                    name: `03_系统架构与UML图/图片PNG/${prefix}.png`,
-                    data: shot.pngBuffer,
-                  });
-                } else if (dg.diagramSyntax !== 'html') {
-                  const svgRes = renderDiagramToSvg(dg.diagramSyntax, dg.diagramCode);
-                  if (svgRes?.svg) {
-                    entries.push({
-                      name: `03_系统架构与UML图/图片SVG/${prefix}.svg`,
-                      data: svgRes.svg,
-                    });
-                  }
-                }
-                const srcExt =
-                  dg.diagramSyntax === 'html'
-                    ? 'html'
-                    : dg.diagramSyntax === 'architecture-json'
-                      ? 'json'
-                      : 'puml';
-                entries.push({
-                  name: `03_系统架构与UML图/源码/${prefix}.${srcExt}`,
-                  data: dg.diagramCode,
-                });
-              }
-              manifestLines.push(`- [独立设计图] 共 ${list.length} 张（含高清 PNG 与原始源码）`);
-            }
-          } catch {
-            // Ignore malformed diagrams.json
-          }
-        }
-
-        if (entries.length === 0) {
-          sendJson(res, 400, { error: '当前会话尚未生成任何交付物（COSMIC 表、需求文档或设计图）' });
-          return;
-        }
-
-        entries.unshift({ name: '交付清单_README.txt', data: manifestLines.join('\n') + '\n' });
-        const zipBuf = buildZipBuffer(entries);
-        const safeConvTitle = conv.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60) || 'SFPM项目';
-        const downloadName = `${safeConvTitle}_交付包.zip`;
-
-        setCors(res);
-        res.statusCode = 200;
-        res.setHeader('Content-Type', 'application/zip');
-        res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`);
-        res.end(zipBuf);
-        return;
-      }
-
       const convMatch = pathname.match(/^\/api\/conversations\/([^/]+)$/);
       if (convMatch) {
         const convId = decodeURIComponent(convMatch[1]);
@@ -542,6 +418,7 @@ export function createStudioServer(params: {
         if (method === 'DELETE') {
           const active = activeTurns.get(convId);
           if (active) active.abortController.abort();
+          writeWorkspaceAbortFlag(store.getWorkspaceDir(convId));
           await bridge.disposeWorkspaceInstance(store.getSettings(), store.getWorkspaceDir(convId));
           const ok = store.deleteConversation(convId);
           sendJson(res, 200, { ok });
@@ -796,12 +673,14 @@ export function createStudioServer(params: {
       if (method === 'POST' && abortMatch) {
         const convId = decodeURIComponent(abortMatch[1]);
         const conv = store.getConversation(convId);
+        const wsDir = store.getWorkspaceDir(convId);
+        writeWorkspaceAbortFlag(wsDir);
         const active = activeTurns.get(convId);
         if (active) {
           active.abortController.abort();
         }
         if (conv?.opencodeSessionId) {
-          await bridge.abortSession(store.getSettings(), store.getWorkspaceDir(convId), conv.opencodeSessionId);
+          await bridge.abortSession(store.getSettings(), wsDir, conv.opencodeSessionId);
         }
         sendJson(res, 200, { ok: true });
         return;
@@ -916,6 +795,7 @@ export function createStudioServer(params: {
 
         try {
           const { workspaceDir, configChanged } = store.prepareWorkspace(convId, serverBaseUrl);
+          clearWorkspaceAbortFlag(workspaceDir);
           if (configChanged) {
             await bridge.disposeWorkspaceInstance(store.getSettings(), workspaceDir);
           }

@@ -66,7 +66,6 @@ const editingTopTitle = ref(false);
 const topTitleDraft = ref('');
 const showScrollBottomBtn = ref(false);
 const copiedMsgId = ref<string | null>(null);
-const isExportingBundle = ref(false);
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Model Modal State
@@ -238,7 +237,6 @@ const filteredConversations = computed(() => {
   });
 });
 
-const hasGeneratedArtifacts = computed(() => (currentConv.value?.artifacts?.length || 0) > 0);
 
 const quickPromptChips = computed(() => {
   const arts = currentConv.value?.artifacts || [];
@@ -437,36 +435,6 @@ async function regenerateAssistantMessage(assistantMsg: ChatMessageRecord) {
       await retryUserMessage(msgs[i]);
       return;
     }
-  }
-}
-
-async function handleExportProjectBundle() {
-  if (!currentConv.value || isExportingBundle.value) return;
-  isExportingBundle.value = true;
-  try {
-    const res = await fetch(studioApi.getExportBundleUrl(currentConv.value.id));
-    if (!res.ok) {
-      const errObj = await res.json().catch(() => ({}));
-      throw new Error((errObj as any)?.error || `打包下载失败 (HTTP ${res.status})`);
-    }
-    const blob = await res.blob();
-    const disp = res.headers.get('Content-Disposition') || '';
-    const match = disp.match(/filename\*=UTF-8''([^;]+)/i);
-    const fileName = match
-      ? decodeURIComponent(match[1])
-      : `${currentConv.value.title.replace(/[\\/:*?"<>|]/g, '_') || 'SFPM项目'}_交付包.zip`;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = fileName;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
-  } catch (err) {
-    alert(err instanceof Error ? err.message : String(err));
-  } finally {
-    isExportingBundle.value = false;
   }
 }
 
@@ -1671,16 +1639,6 @@ onUnmounted(() => {
         </div>
 
         <div class="topbar-right">
-          <button
-            v-if="hasGeneratedArtifacts"
-            class="btn"
-            style="border-color: #2563eb; color: #1d4ed8"
-            :disabled="isExportingBundle"
-            title="一键打包下载本项目最新 COSMIC 表、需求规格说明书与全部高清设计图 (.zip)"
-            @click="handleExportProjectBundle"
-          >
-            {{ isExportingBundle ? '⏳ 打包中...' : '📦 一键打包 (.zip)' }}
-          </button>
           <button class="btn" title="查看本会话已上传的文件与各阶段产出物" @click="openAssetsDrawer">
             📁 会话资产 ({{ totalSessionAssetsCount }})
           </button>
@@ -2925,16 +2883,7 @@ onUnmounted(() => {
       <div class="modal-card wide" style="max-width: 860px">
         <div class="modal-header">
           <span>📁 本会话工作区文件资产与上下游接力台账</span>
-          <div style="display: flex; align-items: center; gap: 8px">
-            <button
-              class="btn btn-primary btn-sm"
-              :disabled="!hasGeneratedArtifacts || isExportingBundle"
-              @click="handleExportProjectBundle"
-            >
-              {{ isExportingBundle ? '⏳ 正在打包高清图与文档...' : '📦 一键打包下载项目交付包 (.zip)' }}
-            </button>
-            <button class="btn btn-sm" @click="showAssetsModal = false">关闭</button>
-          </div>
+          <button class="btn btn-sm" @click="showAssetsModal = false">关闭</button>
         </div>
         <div class="modal-body">
           <div

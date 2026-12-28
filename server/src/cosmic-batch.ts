@@ -48,9 +48,9 @@ export interface BatchGenerateParams {
   model?: string;
   /** 可选指定缓存文件路径（主要用于隔离测试） */
   cacheFilePath?: string;
-  /** 单次 HTTP 请求硬超时毫秒数，默认 120000 (2 分钟) */
+  /** 单次 HTTP 请求硬超时毫秒数，默认 180000 (3 分钟) */
   requestTimeoutMs?: number;
-  /** 流式响应静默断流超时毫秒数，默认 45000 (连续 45 秒无新 token 吐出才超时中断) */
+  /** 流式响应静默断流超时毫秒数，默认 60000 (连续 60 秒无新 token 吐出才超时中断) */
   idleTimeoutMs?: number;
 }
 
@@ -794,7 +794,34 @@ class BatchTimeoutError extends Error {
   }
 }
 
+class UserAbortError extends Error {
+  readonly isUserAbort = true;
+  constructor(message = '用户已手动停止本次批量生成任务') {
+    super(message);
+    this.name = 'UserAbortError';
+  }
+}
+
+function isUserAbortErr(err: unknown): boolean {
+  return err instanceof UserAbortError || (err instanceof Error && err.name === 'UserAbortError');
+}
+
+function isAbortFlagTriggered(abortFlagPath: string, runStartedAtMs: number): boolean {
+  try {
+    if (!fs.existsSync(abortFlagPath)) return false;
+    const raw = fs.readFileSync(abortFlagPath, 'utf8').trim();
+    const ts = Number(raw);
+    if (Number.isFinite(ts) && ts > 0) {
+      return ts >= runStartedAtMs - 1500;
+    }
+    return fs.statSync(abortFlagPath).mtimeMs >= runStartedAtMs - 1500;
+  } catch {
+    return false;
+  }
+}
+
 function isTimeoutErr(err: unknown): boolean {
+  if (isUserAbortErr(err)) return false;
   if (err instanceof BatchTimeoutError) return true;
   const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
   return /abort|timeout|timed out/i.test(msg);
@@ -815,14 +842,19 @@ async function callBatchChatCompletion(params: {
   userPrompt: string;
   timeoutMs: number;
   idleTimeoutMs: number;
+  isAborted?: () => boolean;
   onStreamProgress?: (stats: { sequencesSeen: number; chars: number }) => void;
 }): Promise<string> {
   const maxTransientAttempts = 2;
   let lastErr: unknown;
 
   for (let attempt = 1; attempt <= maxTransientAttempts; attempt++) {
+    if (params.isAborted?.()) {
+      throw new UserAbortError();
+    }
     const controller = new AbortController();
     let timedOutReason = '';
+    let abortedByUser = false;
     const hardTimer = setTimeout(() => {
       timedOutReason = `总耗时超过 ${Math.round(params.timeoutMs / 1000)}s`;
       controller.abort();
@@ -836,6 +868,15 @@ async function callBatchChatCompletion(params: {
         controller.abort();
       }, params.idleTimeoutMs);
     };
+
+    const abortPollTimer = params.isAborted
+      ? setInterval(() => {
+          if (params.isAborted?.()) {
+            abortedByUser = true;
+            controller.abort();
+          }
+        }, 350)
+      : null;
 
     try {
       const headers: Record<string, string> = {
@@ -877,6 +918,7 @@ async function callBatchChatCompletion(params: {
         const decoder = new TextDecoder();
         let sseBuf = '';
         let contentAcc = '';
+        let reasoningChars = 0;
         let lineScanPos = 0;
         const seenSeqSet = new Set<string>();
         let lastProgressEmitAt = 0;
@@ -897,7 +939,7 @@ async function callBatchChatCompletion(params: {
             lastProgressEmitAt = now;
             params.onStreamProgress({
               sequencesSeen: seenSeqSet.size,
-              chars: contentAcc.length,
+              chars: contentAcc.length + reasoningChars,
             });
           }
         };
@@ -920,6 +962,9 @@ async function callBatchChatCompletion(params: {
                 const delta = obj?.choices?.[0]?.delta;
                 if (typeof delta?.content === 'string') {
                   contentAcc += delta.content;
+                }
+                if (typeof delta?.reasoning_content === 'string') {
+                  reasoningChars += delta.reasoning_content.length;
                 }
                 const msgContent = obj?.choices?.[0]?.message?.content;
                 if (!delta && typeof msgContent === 'string') {
@@ -953,6 +998,9 @@ async function callBatchChatCompletion(params: {
       }
       throw new Error(`LLM 返回内容为空: ${rawText.slice(0, 240)}`);
     } catch (err) {
+      if (abortedByUser || params.isAborted?.()) {
+        throw new UserAbortError();
+      }
       if (timedOutReason || isTimeoutErr(err)) {
         // Timeout must NOT be retried 3x on the same oversized batch; fail fast so caller halves the batch!
         throw new BatchTimeoutError(timedOutReason || (err instanceof Error ? err.message : String(err)));
@@ -965,6 +1013,7 @@ async function callBatchChatCompletion(params: {
     } finally {
       clearTimeout(hardTimer);
       if (idleTimer) clearTimeout(idleTimer);
+      if (abortPollTimer) clearInterval(abortPollTimer);
     }
   }
 
@@ -1014,9 +1063,11 @@ export async function batchGenerateCosmic(
   const fillEmptySourceColumns = Boolean(params.fillEmptySourceColumns);
   const customInstruction = (params.customInstruction || '').trim();
   const bypassCache = Boolean(params.bypassCache);
-  const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 120000);
-  const idleTimeoutMs = Math.max(10000, params.idleTimeoutMs ?? 45000);
+  const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 180000);
+  const idleTimeoutMs = Math.max(10000, params.idleTimeoutMs ?? 60000);
   const runId = `batch_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+  const abortFlagPath = path.join(workspaceDir, 'state', 'abort.flag');
+  const checkAborted = () => isAbortFlagTriggered(abortFlagPath, startedAt);
 
   const blueprint = loadBlueprintIfExists(workspaceDir);
   const bpFingerprint = computeBlueprintFingerprint(blueprint, customInstruction);
@@ -1156,6 +1207,7 @@ export async function batchGenerateCosmic(
 
     // Helper: process one batch; if it hits a timeout and has > 2 rows, auto-halve instead of blind retrying!
     const processPrimaryChunk = async (chunkRows: CosmicSourceRow[], depth = 0): Promise<void> => {
+      if (checkAborted()) return;
       const userPrompt = buildBatchUserPrompt(chunkRows);
       let rawOutput = '';
       const cid = ++chunkSeqId;
@@ -1169,6 +1221,7 @@ export async function batchGenerateCosmic(
           userPrompt,
           timeoutMs,
           idleTimeoutMs,
+          isAborted: checkAborted,
           onStreamProgress: ({ sequencesSeen, chars }) => {
             inFlightChunks.set(cid, { rowsSeen: Math.min(chunkRows.length, sequencesSeen), chars });
             writeProgress('running_primary_batches', totalBatches, completedBatches, undefined, true);
@@ -1177,6 +1230,9 @@ export async function batchGenerateCosmic(
         completedChars += rawOutput.length;
       } catch (err) {
         inFlightChunks.delete(cid);
+        if (isUserAbortErr(err) || checkAborted()) {
+          return;
+        }
         if (isTimeoutErr(err) && chunkRows.length >= 4 && depth < 2) {
           const mid = Math.ceil(chunkRows.length / 2);
           writeProgress(
@@ -1215,7 +1271,9 @@ export async function batchGenerateCosmic(
 
     // Step 2: Primary high-concurrency Worker Pool
     await runConcurrentPool(batches, concurrency, async (batchRows) => {
+      if (checkAborted()) return;
       await processPrimaryChunk(batchRows, 0);
+      if (checkAborted()) return;
       completedBatches++;
       if (completedBatches % 4 === 0) {
         rowCache.flush();
@@ -1223,8 +1281,14 @@ export async function batchGenerateCosmic(
       writeProgress('running_primary_batches', totalBatches, completedBatches);
     });
 
+    if (checkAborted()) {
+      rowCache.flush();
+      writeProgress('aborted', totalBatches, completedBatches, '用户已手动停止本次 COSMIC 批量生成（已完成行已自动写入缓存）');
+      throw new UserAbortError('用户已手动停止本次 COSMIC 批量生成任务（已完成行已写入增量缓存，下次可直接断点续跑）');
+    }
+
     // Step 3: Targeted micro-batch retries for failed rows (up to 2 rounds, 3 rows then 1 row)
-    for (let retryRound = 1; retryRound <= 2 && failedMap.size > 0; retryRound++) {
+    for (let retryRound = 1; retryRound <= 2 && failedMap.size > 0 && !checkAborted(); retryRound++) {
       const pendingFailures = Array.from(failedMap.values());
       if (retryRound === 1) {
         retriedRowCount = pendingFailures.length;
@@ -1244,6 +1308,7 @@ export async function batchGenerateCosmic(
       );
 
       await runConcurrentPool(retryBatches, concurrency, async (chunk) => {
+        if (checkAborted()) return;
         const chunkRows = chunk.map((c) => c.row);
         const feedback = chunk.flatMap((c) => c.errors.slice(0, 3));
         const userPrompt = buildBatchUserPrompt(chunkRows, feedback);
@@ -1257,6 +1322,7 @@ export async function batchGenerateCosmic(
             userPrompt,
             timeoutMs,
             idleTimeoutMs,
+            isAborted: checkAborted,
             onStreamProgress: ({ sequencesSeen, chars }) => {
               inFlightChunks.set(cid, { rowsSeen: Math.min(chunkRows.length, sequencesSeen), chars });
               writeProgress(
@@ -1281,6 +1347,9 @@ export async function batchGenerateCosmic(
             }
           }
         } catch (err) {
+          if (isUserAbortErr(err) || checkAborted()) {
+            return;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           for (const item of chunk) {
             failedMap.set(item.row.sequenceNumber, { row: item.row, errors: [`重试请求失败: ${msg}`] });
@@ -1289,17 +1358,24 @@ export async function batchGenerateCosmic(
           inFlightChunks.delete(cid);
           retryCompleted++;
           rowCache.flush();
-          writeProgress(
-            `retry_round_${retryRound}`,
-            totalBatches,
-            completedBatches,
-            `第 ${retryRound} 轮失败行重跑 ${retryCompleted}/${retryBatches.length}`,
-          );
+          if (!checkAborted()) {
+            writeProgress(
+              `retry_round_${retryRound}`,
+              totalBatches,
+              completedBatches,
+              `第 ${retryRound} 轮失败行重跑 ${retryCompleted}/${retryBatches.length}`,
+            );
+          }
         }
       });
     }
 
     rowCache.flush();
+
+    if (checkAborted()) {
+      writeProgress('aborted', totalBatches, completedBatches, '用户已手动停止本次 COSMIC 批量生成（已完成行已自动写入缓存）');
+      throw new UserAbortError('用户已手动停止本次 COSMIC 批量生成任务（已完成行已写入增量缓存，下次可直接断点续跑）');
+    }
 
     if (failedMap.size > 0) {
       const sampleErrs = Array.from(failedMap.values())
