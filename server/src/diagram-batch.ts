@@ -437,7 +437,7 @@ export async function batchGenerateDiagrams(
     try {
       llmRequestCount++;
       const effectiveTimeoutMs =
-        task.diagramSyntax === 'html' ? Math.max(timeoutMs, 240000) : timeoutMs;
+        task.diagramSyntax === 'html' ? Math.max(timeoutMs, 300000) : timeoutMs;
       const raw = await callDiagramChatCompletion({
         ...llmCfg,
         systemPrompt,
