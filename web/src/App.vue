@@ -94,6 +94,51 @@ const showRuntimeModal = ref(false);
 const showTokenModal = ref(false);
 const showAssetsModal = ref(false);
 const workspaceAssets = ref<WorkspaceAssetsSummary | null>(null);
+const assetsDiagExpanded = ref(false);
+const assetsDiagKindFilter = ref<'ALL' | 'ARCHITECTURE' | 'USE_CASE' | 'SEQUENCE'>('ALL');
+const assetsDiagSearch = ref('');
+const assetsDiagPage = ref(1);
+const ASSETS_DIAG_PAGE_SIZE = 12;
+
+const assetsDiagSorted = computed(() => {
+  const list = workspaceAssets.value?.activeDiagrams || [];
+  const order: Record<string, number> = { ARCHITECTURE: 0, USE_CASE: 1, SEQUENCE: 2 };
+  return [...list].sort((a, b) => {
+    const ka = order[a.kind] ?? 9;
+    const kb = order[b.kind] ?? 9;
+    if (ka !== kb) return ka - kb;
+    return a.diagramId.localeCompare(b.diagramId, 'zh-CN', { numeric: true });
+  });
+});
+
+const assetsDiagCounts = computed(() => {
+  const list = assetsDiagSorted.value;
+  return {
+    total: list.length,
+    arch: list.filter((d) => d.kind === 'ARCHITECTURE').length,
+    uc: list.filter((d) => d.kind === 'USE_CASE').length,
+    seq: list.filter((d) => d.kind === 'SEQUENCE').length,
+  };
+});
+
+const assetsDiagFiltered = computed(() => {
+  const kw = assetsDiagSearch.value.trim().toLowerCase();
+  return assetsDiagSorted.value.filter((d) => {
+    if (assetsDiagKindFilter.value !== 'ALL' && d.kind !== assetsDiagKindFilter.value) return false;
+    if (kw && !`${d.diagramId} ${d.title}`.toLowerCase().includes(kw)) return false;
+    return true;
+  });
+});
+
+const assetsDiagTotalPages = computed(() =>
+  Math.max(1, Math.ceil(assetsDiagFiltered.value.length / ASSETS_DIAG_PAGE_SIZE)),
+);
+
+const assetsDiagPaged = computed(() => {
+  const p = Math.min(assetsDiagPage.value, assetsDiagTotalPages.value);
+  const start = (p - 1) * ASSETS_DIAG_PAGE_SIZE;
+  return assetsDiagFiltered.value.slice(start, start + ASSETS_DIAG_PAGE_SIZE);
+});
 
 // Multi-Type Preview Modal (Excel / Docx / Single Fullscreen Diagram)
 const showPreviewModal = ref(false);
@@ -570,8 +615,12 @@ async function ensureConversation(): Promise<string> {
 async function openAssetsDrawer() {
   const convId = await ensureConversation();
   showAssetsModal.value = true;
+  assetsDiagKindFilter.value = 'ALL';
+  assetsDiagSearch.value = '';
+  assetsDiagPage.value = 1;
   const res = await studioApi.getWorkspaceAssets(convId);
   workspaceAssets.value = res.assets;
+  assetsDiagExpanded.value = (res.assets.activeDiagrams?.length || 0) <= 12;
 }
 
 function triggerFileSelect(accept = '.xlsx,.xls,.docx', autoPromptHint = '') {
@@ -2984,17 +3033,115 @@ onUnmounted(() => {
           </div>
 
           <div class="asset-group" style="margin-bottom: 0">
-            <div class="asset-group-title">
-              4. 当前工作区架构图与 UML 设计图（{{ workspaceAssets?.activeDiagrams.length || 0 }} 张）
+            <div class="asset-group-title" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+              <span>4. 当前工作区架构图与 UML 设计图（{{ assetsDiagCounts.total }} 张）</span>
+              <button
+                v-if="assetsDiagCounts.total > 0"
+                type="button"
+                class="btn btn-sm"
+                @click="assetsDiagExpanded = !assetsDiagExpanded"
+              >
+                {{ assetsDiagExpanded ? '收起明细列表' : `展开明细列表与检索（${assetsDiagCounts.total} 张）` }}
+              </button>
             </div>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap">
-              <span v-for="dg in workspaceAssets?.activeDiagrams || []" :key="dg.diagramId" class="msg-token-pill">
-                🎨 [{{ dg.diagramId }}] {{ dg.title }} (v{{ dg.revisionNo }})
+
+            <div v-if="assetsDiagCounts.total > 0" style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px">
+              <span v-if="assetsDiagCounts.arch > 0" class="msg-token-pill">
+                功能架构图：<strong>{{ assetsDiagCounts.arch }}</strong> 张
               </span>
-              <span v-if="!workspaceAssets?.activeDiagrams.length" style="color: #64748b; font-size: 12.5px">
-                尚未生成设计图
+              <span v-if="assetsDiagCounts.uc > 0" class="msg-token-pill">
+                业务用例图：<strong>{{ assetsDiagCounts.uc }}</strong> 张
+              </span>
+              <span v-if="assetsDiagCounts.seq > 0" class="msg-token-pill">
+                业务时序图：<strong>{{ assetsDiagCounts.seq }}</strong> 张
               </span>
             </div>
+
+            <template v-if="assetsDiagCounts.total > 0 && assetsDiagExpanded">
+              <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px">
+                <button
+                  type="button"
+                  class="reqform-chip"
+                  :class="{ active: assetsDiagKindFilter === 'ALL' }"
+                  @click="assetsDiagKindFilter = 'ALL'; assetsDiagPage = 1"
+                >
+                  全部 ({{ assetsDiagCounts.total }})
+                </button>
+                <button
+                  v-if="assetsDiagCounts.arch > 0"
+                  type="button"
+                  class="reqform-chip"
+                  :class="{ active: assetsDiagKindFilter === 'ARCHITECTURE' }"
+                  @click="assetsDiagKindFilter = 'ARCHITECTURE'; assetsDiagPage = 1"
+                >
+                  架构图 ({{ assetsDiagCounts.arch }})
+                </button>
+                <button
+                  v-if="assetsDiagCounts.uc > 0"
+                  type="button"
+                  class="reqform-chip"
+                  :class="{ active: assetsDiagKindFilter === 'USE_CASE' }"
+                  @click="assetsDiagKindFilter = 'USE_CASE'; assetsDiagPage = 1"
+                >
+                  用例图 ({{ assetsDiagCounts.uc }})
+                </button>
+                <button
+                  v-if="assetsDiagCounts.seq > 0"
+                  type="button"
+                  class="reqform-chip"
+                  :class="{ active: assetsDiagKindFilter === 'SEQUENCE' }"
+                  @click="assetsDiagKindFilter = 'SEQUENCE'; assetsDiagPage = 1"
+                >
+                  时序图 ({{ assetsDiagCounts.seq }})
+                </button>
+                <input
+                  v-model="assetsDiagSearch"
+                  type="text"
+                  class="reqform-select"
+                  style="width: 210px; padding: 4px 8px; font-size: 12px"
+                  placeholder="按图表 ID 或名称搜索..."
+                  @input="assetsDiagPage = 1"
+                />
+              </div>
+
+              <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                <span v-for="dg in assetsDiagPaged" :key="dg.diagramId" class="msg-token-pill">
+                  🎨 [{{ dg.diagramId }}] {{ dg.title }} (v{{ dg.revisionNo }})
+                </span>
+                <span v-if="assetsDiagPaged.length === 0" style="color: #64748b; font-size: 12.5px">
+                  无匹配的设计图
+                </span>
+              </div>
+
+              <div
+                v-if="assetsDiagTotalPages > 1"
+                style="display: flex; align-items: center; justify-content: space-between; margin-top: 10px; font-size: 12px; color: #475569"
+              >
+                <span>共 {{ assetsDiagFiltered.length }} 张 · 第 {{ Math.min(assetsDiagPage, assetsDiagTotalPages) }} / {{ assetsDiagTotalPages }} 页（每页 {{ ASSETS_DIAG_PAGE_SIZE }} 张）</span>
+                <div style="display: flex; gap: 6px">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="assetsDiagPage <= 1"
+                    @click="assetsDiagPage = Math.max(1, assetsDiagPage - 1)"
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="assetsDiagPage >= assetsDiagTotalPages"
+                    @click="assetsDiagPage = Math.min(assetsDiagTotalPages, assetsDiagPage + 1)"
+                  >
+                    下一页
+                  </button>
+                </div>
+              </div>
+            </template>
+
+            <span v-if="assetsDiagCounts.total === 0" style="color: #64748b; font-size: 12.5px">
+              尚未生成设计图
+            </span>
           </div>
         </div>
       </div>
