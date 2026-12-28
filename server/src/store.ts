@@ -247,11 +247,34 @@ export class StudioStore {
   }
 
   listConversations(): ConversationRecord[] {
-    return [...this.conversations].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return [...this.conversations].sort((a, b) => {
+      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+      if (pinDiff !== 0) return pinDiff;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
   }
 
   getConversation(id: string): ConversationRecord | undefined {
     return this.conversations.find((c) => c.id === id);
+  }
+
+  updateConversation(
+    id: string,
+    patch: { title?: string; pinned?: boolean },
+  ): ConversationRecord | undefined {
+    const conv = this.conversations.find((c) => c.id === id);
+    if (!conv) return undefined;
+    if (typeof patch.title === 'string') {
+      const cleaned = patch.title.trim().slice(0, 120);
+      if (cleaned) {
+        conv.title = cleaned;
+      }
+    }
+    if (typeof patch.pinned === 'boolean') {
+      conv.pinned = patch.pinned;
+    }
+    this.saveConversations();
+    return conv;
   }
 
   createConversation(params: { title?: string; selectedModelId?: string } = {}): ConversationRecord {

@@ -189,14 +189,22 @@ export interface ChatMessageRecord {
   error?: string;
 }
 
+export interface ConversationStages {
+  cosmic: boolean;
+  reqDoc: boolean;
+  diagrams: boolean;
+}
+
 export interface ConversationSummary {
   id: string;
   title: string;
+  pinned?: boolean;
   createdAt: string;
   updatedAt: string;
   selectedModelId?: string;
   messageCount: number;
   artifactCount: number;
+  stages?: ConversationStages;
   totalTokenUsage: TokenUsageSummary;
   isRunning: boolean;
 }
@@ -204,6 +212,7 @@ export interface ConversationSummary {
 export interface ConversationDetail {
   id: string;
   title: string;
+  pinned?: boolean;
   createdAt: string;
   updatedAt: string;
   opencodeSessionId?: string;
@@ -337,6 +346,18 @@ export const studioApi = {
     requestJson<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+
+  updateConversation: (id: string, patch: { title?: string; pinned?: boolean }) =>
+    requestJson<{ conversation: ConversationDetail; stages: ConversationStages }>(
+      `/api/conversations/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  getExportBundleUrl: (convId: string) =>
+    `/api/conversations/${encodeURIComponent(convId)}/export-bundle`,
 
   async uploadFile(convId: string, file: File): Promise<UploadedAttachment> {
     const buf = await file.arrayBuffer();

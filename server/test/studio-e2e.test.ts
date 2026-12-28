@@ -1542,6 +1542,55 @@ test('5. COSMIC Concurrent Batch Engine: Pipe DSL parser, Prefix-Cache prompt in
       } finally {
         fs.rmSync(seedTestRoot, { recursive: true, force: true });
       }
+
+      // 5j. Verify PATCH rename/pin sorting, stage progress badges, and one-click ZIP project delivery bundle export
+      const savedDg = picSaveDiagram(workspaceDir, {
+        diagramId: 'uc_zip_01',
+        kind: 'USE_CASE',
+        title: '端口白名单用例图',
+        diagramSyntax: 'plantuml',
+        diagramCode: parenUc,
+      });
+      assert.equal(savedDg.status, 'PASS');
+      await picPublishBundle(workspaceDir, { embedIntoRequirementDoc: false, note: '打包测试图集' });
+
+      const wsArts = studio.store.readWorkspaceArtifacts(conv.id);
+      conv.artifacts = wsArts;
+      studio.store.saveConversations();
+
+      const newerConv = studio.store.createConversation({ title: '较新的普通会话' });
+      newerConv.updatedAt = new Date(Date.now() + 60_000).toISOString();
+      studio.store.saveConversations();
+
+      const patchRes = await fetch(`${studioBaseUrl}/api/conversations/${encodeURIComponent(conv.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '东软行业网关_二期交付', pinned: true }),
+      });
+      assert.equal(patchRes.status, 200);
+      const patchJson = (await patchRes.json()) as any;
+      assert.equal(patchJson.conversation.title, '东软行业网关_二期交付');
+      assert.equal(patchJson.conversation.pinned, true);
+
+      const listRes = await fetch(`${studioBaseUrl}/api/conversations`);
+      const listJson = (await listRes.json()) as any;
+      assert.equal(listJson.conversations[0].id, conv.id, '置顶会话应排在更新的普通会话之前');
+      assert.equal(listJson.conversations[0].title, '东软行业网关_二期交付');
+      assert.equal(listJson.conversations[0].pinned, true);
+      assert.equal(listJson.conversations[0].stages.cosmic, true);
+      assert.equal(listJson.conversations[0].stages.reqDoc, true);
+      assert.equal(listJson.conversations[0].stages.diagrams, true);
+
+      const zipRes = await fetch(`${studioBaseUrl}/api/conversations/${encodeURIComponent(conv.id)}/export-bundle`);
+      assert.equal(zipRes.status, 200, '一键打包交付包接口应返回 200');
+      assert.equal(zipRes.headers.get('content-type'), 'application/zip');
+      const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+      assert.equal(zipBuf.readUInt32LE(0), 0x04034b50, '返回的 ZIP 必须具备合法的 PK\\x03\\x04 文件头');
+      const zipText = zipBuf.toString('utf8');
+      assert.ok(zipText.includes('交付清单_README.txt'), 'ZIP 内应包含交付清单说明');
+      assert.ok(zipText.includes('01_COSMIC功能点/'), 'ZIP 内应包含最新 COSMIC Excel');
+      assert.ok(zipText.includes('02_需求规格说明书/'), 'ZIP 内应包含最新需求规格说明书 Word');
+      assert.ok(zipText.includes('03_系统架构与UML图/'), 'ZIP 内应包含设计图与源码');
     } finally {
       mockDiagramLlm.close();
     }

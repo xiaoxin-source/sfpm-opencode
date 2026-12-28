@@ -289,6 +289,7 @@ export interface ChatMessageRecord {
 export interface ConversationRecord {
   id: string;
   title: string;
+  pinned?: boolean;
   createdAt: string;
   updatedAt: string;
   opencodeSessionId?: string;

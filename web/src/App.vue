@@ -55,6 +55,20 @@ const fileInputAccept = ref('.xlsx,.xls,.docx');
 const pendingAutoHintAfterUpload = ref('');
 const textareaEl = ref<HTMLTextAreaElement | null>(null);
 
+// Sidebar collapse, search, inline rename, scroll-to-bottom, copy, and ZIP export states
+const sidebarCollapsed = ref(
+  typeof window !== 'undefined' && window.localStorage.getItem('sfpm_sidebar_collapsed') === '1',
+);
+const convSearchQuery = ref('');
+const renamingConvId = ref<string | null>(null);
+const renameDraft = ref('');
+const editingTopTitle = ref(false);
+const topTitleDraft = ref('');
+const showScrollBottomBtn = ref(false);
+const copiedMsgId = ref<string | null>(null);
+const isExportingBundle = ref(false);
+let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+
 // Model Modal State
 const showModelModal = ref(false);
 const opencodeUrlInput = ref('http://127.0.0.1:4096');
@@ -166,6 +180,251 @@ const totalSessionAssetsCount = computed(() => {
   return (currentConv.value.uploads?.length || 0) + (currentConv.value.artifacts?.length || 0);
 });
 
+const filteredConversations = computed(() => {
+  const kw = convSearchQuery.value.trim().toLowerCase();
+  if (!kw) return conversations.value;
+  return conversations.value.filter((c) => {
+    const stageText = [
+      c.stages?.cosmic ? 'cosmic 功能点 excel' : '',
+      c.stages?.reqDoc ? '需求文档 word docx' : '',
+      c.stages?.diagrams ? '架构图 用例图 时序图 uml' : '',
+    ].join(' ');
+    return `${c.title} ${stageText}`.toLowerCase().includes(kw);
+  });
+});
+
+const hasGeneratedArtifacts = computed(() => (currentConv.value?.artifacts?.length || 0) > 0);
+
+const quickPromptChips = computed(() => {
+  const arts = currentConv.value?.artifacts || [];
+  const hasCosmic = arts.some(
+    (a) => a.artifactType === 'cosmic-excel' || (!a.artifactType && a.fileName.endsWith('.xlsx')),
+  );
+  const hasReqDoc = arts.some(
+    (a) => a.artifactType === 'requirement-docx' || a.fileName.endsWith('.docx'),
+  );
+  const hasDiagrams = arts.some(
+    (a) => a.artifactType === 'diagram-bundle' || a.fileName.endsWith('.html'),
+  );
+
+  const chips: Array<{ label: string; prompt: string }> = [
+    {
+      label: '📊 COSMIC 生成',
+      prompt: '请帮我把这个 Excel 进行 COSMIC 生成（默认按第 2~7 列生成）',
+    },
+    {
+      label: '📘 生成需求文档',
+      prompt: '我想生成需求规格说明书，请检查当前会话文件并向我确认生成字段与模板配置',
+    },
+    {
+      label: '🎨 生成架构图 / UML',
+      prompt: '请帮我生成系统功能架构图、业务用例图和时序图，先向我确认画图范围',
+    },
+  ];
+  if (hasCosmic) {
+    chips.push({
+      label: '🔍 查重并合并功能过程',
+      prompt: '请帮我审查当前 COSMIC 结果表，找出高度重复的功能过程与同义数据组，给出精简合并建议并导出新版',
+    });
+  }
+  if (hasDiagrams && hasReqDoc) {
+    chips.push({
+      label: '📎 全部图嵌入最新 Word',
+      prompt: '请将当前工作区全部确认好的架构图和 UML 图高清嵌入最新需求规格说明书，导出含图终版 Word',
+    });
+  } else if (hasCosmic || hasReqDoc) {
+    chips.push({
+      label: '✏️ 局部修改并重导',
+      prompt: '请对刚才生成结果的指定模块做局部修改（我将补充具体行号/章节）并重新导出新版文件：',
+    });
+  }
+  return chips;
+});
+
+function toggleSidebar() {
+  sidebarCollapsed.value = !sidebarCollapsed.value;
+  try {
+    window.localStorage.setItem('sfpm_sidebar_collapsed', sidebarCollapsed.value ? '1' : '0');
+  } catch {
+    // Ignore storage error
+  }
+}
+
+function handleChatScroll() {
+  const el = chatScrollEl.value;
+  if (!el) return;
+  showScrollBottomBtn.value = el.scrollHeight - el.scrollTop - el.clientHeight > 280;
+}
+
+function startSidebarRename(c: ConversationSummary, ev?: Event) {
+  ev?.stopPropagation();
+  renamingConvId.value = c.id;
+  renameDraft.value = c.title;
+  nextTick(() => {
+    const el = document.querySelector<HTMLInputElement>('.conv-rename-input');
+    el?.focus();
+    el?.select();
+  });
+}
+
+function cancelSidebarRename() {
+  renamingConvId.value = null;
+  renameDraft.value = '';
+}
+
+async function commitSidebarRename(convId: string) {
+  if (renamingConvId.value !== convId) return;
+  const nextTitle = renameDraft.value.trim();
+  const existing = conversations.value.find((c) => c.id === convId);
+  renamingConvId.value = null;
+  if (!nextTitle || (existing && nextTitle === existing.title)) return;
+  try {
+    await studioApi.updateConversation(convId, { title: nextTitle });
+    if (existing) existing.title = nextTitle;
+    if (currentConv.value?.id === convId) {
+      currentConv.value.title = nextTitle;
+    }
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err));
+  }
+}
+
+function startTopTitleRename() {
+  if (!currentConv.value) return;
+  editingTopTitle.value = true;
+  topTitleDraft.value = currentConv.value.title;
+  nextTick(() => {
+    const el = document.querySelector<HTMLInputElement>('.topbar-rename-input');
+    el?.focus();
+    el?.select();
+  });
+}
+
+function cancelTopTitleRename() {
+  editingTopTitle.value = false;
+  topTitleDraft.value = '';
+}
+
+async function commitTopTitleRename() {
+  if (!editingTopTitle.value || !currentConv.value) return;
+  const convId = currentConv.value.id;
+  const nextTitle = topTitleDraft.value.trim();
+  editingTopTitle.value = false;
+  if (!nextTitle || nextTitle === currentConv.value.title) return;
+  try {
+    await studioApi.updateConversation(convId, { title: nextTitle });
+    currentConv.value.title = nextTitle;
+    const item = conversations.value.find((c) => c.id === convId);
+    if (item) item.title = nextTitle;
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function togglePinConversation(c: ConversationSummary, ev: Event) {
+  ev.stopPropagation();
+  try {
+    const nextPinned = !c.pinned;
+    await studioApi.updateConversation(c.id, { pinned: nextPinned });
+    if (currentConv.value?.id === c.id) {
+      currentConv.value.pinned = nextPinned;
+    }
+    await loadConversations();
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function copyMessageText(msgId: string, text: string) {
+  const content = String(text || '');
+  if (!content) return;
+  let copied = false;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(content);
+      copied = true;
+    }
+  } catch {
+    copied = false;
+  }
+  if (!copied) {
+    const ta = document.createElement('textarea');
+    ta.value = content;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      copied = true;
+    } catch {
+      copied = false;
+    } finally {
+      document.body.removeChild(ta);
+    }
+  }
+  if (copied) {
+    copiedMsgId.value = msgId;
+    if (copyResetTimer) clearTimeout(copyResetTimer);
+    copyResetTimer = setTimeout(() => {
+      if (copiedMsgId.value === msgId) copiedMsgId.value = null;
+    }, 1800);
+  }
+}
+
+async function retryUserMessage(userMsg: ChatMessageRecord) {
+  if (isStreaming.value || !currentConv.value) return;
+  const text = (userMsg.content || '').trim();
+  const reattachIds = (userMsg.attachments || [])
+    .map((a) => a.id)
+    .filter((id) => currentConv.value?.uploads.some((u) => u.id === id));
+  if (!text && reattachIds.length === 0) return;
+  await sendPromptTurn(text, reattachIds);
+}
+
+async function regenerateAssistantMessage(assistantMsg: ChatMessageRecord) {
+  if (isStreaming.value || !currentConv.value) return;
+  const msgs = currentConv.value.messages || [];
+  const idx = msgs.findIndex((m) => m.id === assistantMsg.id);
+  if (idx <= 0) return;
+  for (let i = idx - 1; i >= 0; i--) {
+    if (msgs[i].role === 'user') {
+      await retryUserMessage(msgs[i]);
+      return;
+    }
+  }
+}
+
+async function handleExportProjectBundle() {
+  if (!currentConv.value || isExportingBundle.value) return;
+  isExportingBundle.value = true;
+  try {
+    const res = await fetch(studioApi.getExportBundleUrl(currentConv.value.id));
+    if (!res.ok) {
+      const errObj = await res.json().catch(() => ({}));
+      throw new Error((errObj as any)?.error || `打包下载失败 (HTTP ${res.status})`);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename\*=UTF-8''([^;]+)/i);
+    const fileName = match
+      ? decodeURIComponent(match[1])
+      : `${currentConv.value.title.replace(/[\\/:*?"<>|]/g, '_') || 'SFPM项目'}_交付包.zip`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err));
+  } finally {
+    isExportingBundle.value = false;
+  }
+}
+
 function renderMarkdown(md: string): string {
   if (!md) return '';
   return marked.parse(md, { async: false }) as string;
@@ -191,6 +450,7 @@ async function scrollToBottom(force = false) {
   const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 220;
   if (force || nearBottom) {
     el.scrollTop = el.scrollHeight;
+    showScrollBottomBtn.value = false;
   }
 }
 
@@ -776,12 +1036,19 @@ async function handleSend() {
   const text = inputText.value.trim();
   if (!text && pendingAttachments.value.length === 0) return;
 
-  const convId = await ensureConversation();
-  if (streamingConvIds.value[convId]) return;
   const attachmentIds = pendingAttachments.value.map((a) => a.id);
-
   inputText.value = '';
   pendingAttachments.value = [];
+  await sendPromptTurn(text, attachmentIds);
+}
+
+async function sendPromptTurn(text: string, attachmentIds: string[] = []) {
+  if (isStreaming.value) return;
+  if (!text && attachmentIds.length === 0) return;
+
+  const convId = await ensureConversation();
+  if (streamingConvIds.value[convId]) return;
+
   stopBackgroundPoll();
   streamingConvIds.value[convId] = true;
   activeSseConvIds.add(convId);
@@ -1050,7 +1317,7 @@ onUnmounted(() => {
 <template>
   <div class="studio-layout">
     <!-- Left Sidebar -->
-    <aside class="sidebar">
+    <aside class="sidebar" :class="{ collapsed: sidebarCollapsed }">
       <div class="sidebar-brand">
         <div class="brand-title">
           <span>SFPM × OpenCode</span>
@@ -1063,16 +1330,53 @@ onUnmounted(() => {
         <span>＋ 新建智能交付会话</span>
       </button>
 
+      <div class="sidebar-search-wrap">
+        <input
+          v-model="convSearchQuery"
+          type="text"
+          class="sidebar-search-input"
+          placeholder="🔍 搜索会话名称或阶段..."
+        />
+        <button
+          v-if="convSearchQuery"
+          class="sidebar-search-clear"
+          title="清空搜索"
+          @click="convSearchQuery = ''"
+        >
+          ✕
+        </button>
+      </div>
+
       <div class="conv-list">
         <div
-          v-for="c in conversations"
+          v-for="c in filteredConversations"
           :key="c.id"
           class="conv-item"
-          :class="{ active: currentConv?.id === c.id }"
+          :class="{ active: currentConv?.id === c.id, pinned: c.pinned }"
           @click="selectConversation(c.id)"
         >
           <div class="conv-item-main">
-            <div class="conv-item-title">{{ c.title }}</div>
+            <input
+              v-if="renamingConvId === c.id"
+              v-model="renameDraft"
+              type="text"
+              class="conv-rename-input"
+              maxlength="120"
+              @click.stop
+              @keydown.enter.prevent="commitSidebarRename(c.id)"
+              @keydown.esc.prevent="cancelSidebarRename"
+              @blur="commitSidebarRename(c.id)"
+            />
+            <div
+              v-else
+              class="conv-item-title-row"
+              title="双击可重命名会话"
+              @dblclick.stop="startSidebarRename(c, $event)"
+            >
+              <span v-if="c.pinned" class="conv-pin-tag" title="已置顶">📌</span>
+              <div class="conv-item-title">{{ c.title }}</div>
+            </div>
+
             <div class="conv-item-meta">
               <span v-if="c.isRunning || streamingConvIds[c.id]" class="pulsing" style="color: #60a5fa">● 编排中</span>
               <span v-else>{{ formatTime(c.updatedAt) }}</span>
@@ -1081,10 +1385,45 @@ onUnmounted(() => {
               </span>
               <span v-if="c.artifactCount > 0">📦{{ c.artifactCount }}</span>
             </div>
+
+            <div
+              v-if="c.stages && (c.stages.cosmic || c.stages.reqDoc || c.stages.diagrams)"
+              class="conv-stages-row"
+            >
+              <span v-if="c.stages.cosmic" class="stage-pill stage-cosmic">COSMIC</span>
+              <span v-if="c.stages.reqDoc" class="stage-pill stage-req">需求文档</span>
+              <span v-if="c.stages.diagrams" class="stage-pill stage-diag">架构图</span>
+            </div>
           </div>
-          <button class="conv-del-btn" title="删除对话" @click="handleDeleteConversation(c.id, $event)">
-            ✕
-          </button>
+
+          <div class="conv-item-actions" @click.stop>
+            <button
+              class="conv-act-btn"
+              :class="{ 'pin-active': c.pinned }"
+              :title="c.pinned ? '取消置顶' : '置顶会话'"
+              @click="togglePinConversation(c, $event)"
+            >
+              📌
+            </button>
+            <button
+              class="conv-act-btn"
+              title="重命名会话"
+              @click="startSidebarRename(c, $event)"
+            >
+              ✎
+            </button>
+            <button
+              class="conv-act-btn danger"
+              title="删除对话"
+              @click="handleDeleteConversation(c.id, $event)"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+
+        <div v-if="filteredConversations.length === 0" class="sidebar-empty-hint">
+          {{ convSearchQuery ? '没有匹配的会话' : '暂无会话' }}
         </div>
       </div>
 
@@ -1120,7 +1459,43 @@ onUnmounted(() => {
     <main class="main-area">
       <header class="topbar">
         <div class="topbar-left">
-          <div class="conv-heading">{{ currentConv?.title || '新 SFPM 智能交付会话' }}</div>
+          <button
+            class="btn sidebar-toggle-btn"
+            :title="sidebarCollapsed ? '展开左侧会话栏' : '收起左侧会话栏'"
+            @click="toggleSidebar"
+          >
+            {{ sidebarCollapsed ? '☰' : '◧' }}
+          </button>
+
+          <div class="conv-heading-wrap">
+            <input
+              v-if="editingTopTitle"
+              v-model="topTitleDraft"
+              type="text"
+              class="topbar-rename-input"
+              maxlength="120"
+              @keydown.enter.prevent="commitTopTitleRename"
+              @keydown.esc.prevent="cancelTopTitleRename"
+              @blur="commitTopTitleRename"
+            />
+            <template v-else>
+              <div
+                class="conv-heading editable"
+                title="点击或双击重命名当前会话"
+                @dblclick="startTopTitleRename"
+              >
+                {{ currentConv?.title || '新 SFPM 智能交付会话' }}
+              </div>
+              <button
+                v-if="currentConv"
+                class="topbar-edit-btn"
+                title="重命名当前会话"
+                @click="startTopTitleRename"
+              >
+                ✎
+              </button>
+            </template>
+          </div>
           <div
             v-if="currentConv"
             class="token-chip"
@@ -1143,6 +1518,16 @@ onUnmounted(() => {
         </div>
 
         <div class="topbar-right">
+          <button
+            v-if="hasGeneratedArtifacts"
+            class="btn"
+            style="border-color: #2563eb; color: #1d4ed8"
+            :disabled="isExportingBundle"
+            title="一键打包下载本项目最新 COSMIC 表、需求规格说明书与全部高清设计图 (.zip)"
+            @click="handleExportProjectBundle"
+          >
+            {{ isExportingBundle ? '⏳ 打包中...' : '📦 一键打包 (.zip)' }}
+          </button>
           <button class="btn" title="查看本会话已上传的文件与各阶段产出物" @click="openAssetsDrawer">
             📁 会话资产 ({{ totalSessionAssetsCount }})
           </button>
@@ -1156,7 +1541,7 @@ onUnmounted(() => {
       </header>
 
       <!-- Messages Scroll -->
-      <div ref="chatScrollEl" class="chat-scroll">
+      <div ref="chatScrollEl" class="chat-scroll" @scroll="handleChatScroll">
         <div class="chat-container">
           <!-- Empty Welcome State -->
           <div v-if="!currentConv?.messages?.length" class="welcome-card">
@@ -2122,10 +2507,56 @@ onUnmounted(() => {
                   LLM 调用: {{ msg.tokenUsage?.requestCount || 0 }} 次{{ msg.tokenUsage?.estimated ? ' (估算)' : '' }}
                 </span>
               </div>
+
+              <!-- Quick Message Actions: Copy / Retry / Regenerate -->
+              <div
+                v-if="msg.role === 'user' || (msg.role === 'assistant' && msg.status !== 'streaming')"
+                class="msg-actions-row"
+              >
+                <button
+                  v-if="msg.content"
+                  type="button"
+                  class="msg-act-chip"
+                  @click="copyMessageText(msg.id, msg.content)"
+                >
+                  {{ copiedMsgId === msg.id ? '✓ 已复制' : '📋 复制' }}
+                </button>
+                <button
+                  v-if="msg.role === 'user'"
+                  type="button"
+                  class="msg-act-chip"
+                  :disabled="isStreaming"
+                  title="重新发送这条消息"
+                  @click="retryUserMessage(msg)"
+                >
+                  ↻ 重试本轮
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="msg-act-chip"
+                  :disabled="isStreaming"
+                  title="使用当前选中的模型重新生成本轮回复"
+                  @click="regenerateAssistantMessage(msg)"
+                >
+                  ↻ 重新生成
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </div>
+
+      <!-- Floating Scroll-to-Bottom Button -->
+      <button
+        v-if="showScrollBottomBtn"
+        type="button"
+        class="scroll-bottom-btn"
+        @click="scrollToBottom(true)"
+      >
+        <span v-if="isStreaming" class="pulsing">●</span>
+        <span>↓ 回到底部</span>
+      </button>
 
       <!-- Bottom Chat Composer -->
       <div class="composer-wrap">
@@ -2136,6 +2567,18 @@ onUnmounted(() => {
           @dragleave.prevent="isDragging = false"
           @drop.prevent="handleDrop"
         >
+          <div class="quick-strip">
+            <span class="quick-strip-label">快捷指令：</span>
+            <span
+              v-for="chip in quickPromptChips"
+              :key="chip.label"
+              class="prompt-chip"
+              @click="applyQuickPrompt(chip.prompt)"
+            >
+              {{ chip.label }}
+            </span>
+          </div>
+
           <div v-if="pendingAttachments.length > 0" class="pending-files">
             <div v-for="att in pendingAttachments" :key="att.id" class="pending-pill">
               <span>
@@ -2171,24 +2614,7 @@ onUnmounted(() => {
               >
                 {{ isUploading ? '上传中...' : '📎 上传 Excel / Word模板' }}
               </button>
-              <span
-                class="prompt-chip"
-                @click="applyQuickPrompt('请帮我把这个 Excel 进行 COSMIC 生成（默认拿第 2~7 列生成）')"
-              >
-                COSMIC 生成
-              </span>
-              <span
-                class="prompt-chip"
-                @click="applyQuickPrompt('我想生成需求规格说明书，请检查当前会话文件并向我确认生成字段与模板配置')"
-              >
-                生成需求规格说明书
-              </span>
-              <span
-                class="prompt-chip"
-                @click="applyQuickPrompt('请帮我生成系统功能架构图、业务用例图和时序图，先向我确认画图范围')"
-              >
-                生成架构图 / UML
-              </span>
+              <span style="font-size: 11.5px; color: #94a3b8">Enter 发送 · Shift+Enter 换行 · 支持拖拽上传</span>
             </div>
 
             <div>
@@ -2214,7 +2640,16 @@ onUnmounted(() => {
       <div class="modal-card wide" style="max-width: 860px">
         <div class="modal-header">
           <span>📁 本会话工作区文件资产与上下游接力台账</span>
-          <button class="btn btn-sm" @click="showAssetsModal = false">关闭</button>
+          <div style="display: flex; align-items: center; gap: 8px">
+            <button
+              class="btn btn-primary btn-sm"
+              :disabled="!hasGeneratedArtifacts || isExportingBundle"
+              @click="handleExportProjectBundle"
+            >
+              {{ isExportingBundle ? '⏳ 正在打包高清图与文档...' : '📦 一键打包下载项目交付包 (.zip)' }}
+            </button>
+            <button class="btn btn-sm" @click="showAssetsModal = false">关闭</button>
+          </div>
         </div>
         <div class="modal-body">
           <div
