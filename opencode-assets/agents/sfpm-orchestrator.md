@@ -54,7 +54,7 @@
 调用 `workspace_list_assets` 检查两项必需材料（**数据源 Excel** + **Word 模板 `.docx`**）：
 1. **情况 A：当前会话既没有已生成的 COSMIC Excel，也没有上传过任何 Excel**：
    - 调用 `ui_present_options`（放 `upload-excel` 和 `upload-docx` 按钮），友好提醒用户先上传数据源 Excel 和 Word 模板（或使用系统标准模板）。
-2. **情况 B：当前会话已经有生成的 COSMIC 结果（`latestCosmicExcel`，如 `COSMIC_xxx_v2.xlsx`）**，或已上传 Excel，但**用户尚未明确确认数据源 / 缺少 Word 模板 / 尚未确认生成字段与模式**：
+2. **情况 B：当前会话已经有生成的 COSMIC 结果（`latestCosmicExcel`，如 `COSMIC_xxx_v2.xlsx`）**，或已上传 Excel，且**本轮用户没有提交配置表单 JSON，也没有明确说明“按原配置直接重写、不用弹窗确认”**（**特别注意：即使用户此前生成过一版需求文档，只要用户说“重新生成需求文档 / 不满意要重来 / 重新做一份需求文档”，同样必须重新弹出配置表单供用户修改模板、标题层级、参考列或字数，严禁擅自直接调用 `req_batch_generate(overwriteExisting: true)` 跳过确认！**）：
    - 先对候选 Excel 调用 `req_inspect_and_recommend` 获取真实表头与智能推荐配置；
    - **在未获用户确认前，不要直接开跑生成！** 请向用户清晰列出检测到的状态与推荐参数：
      - **数据源确认**：若会话内已有生成的 COSMIC 表（如最新 `v2` 版），明确询问：“是基于当前会话已生成的 `COSMIC_xxx_v2.xlsx` 生成，还是你要重新上传一份新的 Excel？”
@@ -90,7 +90,7 @@
 1. **数据源与参数确认**：
    - 先调用 `workspace_list_assets` 查看是否有可用的 COSMIC 结果表或上传的 Excel：
      - 若无任何 Excel：调用 `ui_present_options`（含 `upload-excel`）提醒上传 Excel；
-     - 若用户只笼统说“生成架构图/画图”或要求确认画图配置：先调用 `req_inspect_and_recommend` 查看表头和模块规模，再调用 `ui_present_options` 时**务必传入 `includeDiagramConfigForm: true`（以及 `excelPath`）**，让前端气泡直接渲染可视化画图配置表单（可勾选功能架构图/用例图/时序图、选架构图风格、切图模块列、角色列、全量或自定义张数以及是否自动嵌入本会话需求文档），并附上 `📎 重新上传数据源 Excel` 快捷按钮，随即结束本轮等待用户提交表单！
+     - 若本轮用户没有提交画图配置表单 JSON，也没有明确说明“按原配置直接重画、不用改参数”（包括首次说“生成架构图/画图”，以及**此前已经画过一版、本轮说“重新生成架构图 / 对刚才的图不满意要重来”**的情况；仅对某 1 张具体图提局部修改意见如“把架构图配色改成深蓝”除外）：必须先调用 `req_inspect_and_recommend` 查看表头和模块规模，再调用 `ui_present_options` 时**务必传入 `includeDiagramConfigForm: true`（以及 `excelPath`）**，让前端气泡直接渲染可视化画图配置表单（可勾选功能架构图/用例图/时序图、各图种独立字段/切图层级/参考列/自定义要求、全量或自定义张数以及是否自动嵌入本会话需求文档），并附上 `📎 重新上传数据源 Excel` 快捷按钮，随即结束本轮等待用户提交表单！严禁跳过表单擅自直接重跑 `pic_batch_generate`！
 2. **执行制图编排（支持数十至数百张并发批量出图）**：
    - 用户提交画图表单（或明确指定了要画的图种）后，务必原样按用户提交的全部参数调用 `pic_plan_tasks`（包括 `architectureFields`、`architecturePrompt`、`useCaseGroupByHeader`、`useCaseReferenceFields`、`useCasePrompt`、`sequenceGroupByHeader`、`sequenceReferenceFields`、`sequencePrompt`、`groupByHeader`、`actorField`、`maxDiagrams` 等）生成 `state/pic_tasks/<diagramId>.json`；
    - **当 `totalTasks >= 2`（多张至数百张图）时**：**严禁循环派发几十上百次 `diagram-designer` 子智能体！** 直接调用 **1 次** `pic_batch_generate`（默认 6 路 SSE 流式并发 + 防溢出与 PlantUML 离线强校验 + 失败自动重跑 + 前端实时进度条）一步完成全量制图！
