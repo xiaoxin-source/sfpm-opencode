@@ -415,6 +415,19 @@ async function copyMessageText(msgId: string, text: string) {
   }
 }
 
+function cleanDisplayFileName(raw?: string): string {
+  if (!raw) return '';
+  const base = String(raw).split(/[\\/]/).pop() || String(raw);
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0) {
+    return base.replace(/_(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{7,9}$/i, '');
+  }
+  const stem = base.slice(0, dotIdx);
+  const ext = base.slice(dotIdx);
+  const cleanStem = stem.replace(/_(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{7,9}$/i, '');
+  return `${cleanStem || stem}${ext}`;
+}
+
 async function retryUserMessage(userMsg: ChatMessageRecord) {
   if (isStreaming.value || !currentConv.value) return;
   const text = (userMsg.content || '').trim();
@@ -422,7 +435,7 @@ async function retryUserMessage(userMsg: ChatMessageRecord) {
     .map((a) => a.id)
     .filter((id) => currentConv.value?.uploads.some((u) => u.id === id));
   if (!text && reattachIds.length === 0) return;
-  await sendPromptTurn(text, reattachIds);
+  await sendPromptTurn(text, reattachIds, userMsg.hiddenContext);
 }
 
 async function regenerateAssistantMessage(assistantMsg: ChatMessageRecord) {
@@ -884,18 +897,25 @@ async function submitReqDocConfigForm(card: InteractiveOptionCard) {
     )
     .join('；');
 
-  const promptText =
-    `已确认需求规格说明书参数，请直接调用 req_plan_sections 并立即开始生成（无需再次确认）：\n` +
-    `- 数据源：${spec.excelFileName}（${spec.excelPath}）\n` +
-    `- Word 模板：${templatePath === 'builtin' ? '系统内置标准模板 (builtin)' : templatePath}\n` +
+  const displayExcelName = cleanDisplayFileName(spec.excelFileName || spec.excelPath);
+  const displayTemplateName =
+    templatePath === 'builtin' ? '系统内置标准模板' : cleanDisplayFileName(templatePath);
+
+  const visibleText =
+    `已确认需求规格说明书生成配置：\n` +
+    `- 数据源：${displayExcelName}\n` +
+    `- Word 模板：${displayTemplateName}\n` +
     `- 文档模式：${draft.docMode.toUpperCase()}\n` +
     `- 标题与生成开关：${levelSummary}\n` +
     `- 末级展示字段：${draft.displayHeaders.join('、') || '无'}\n` +
-    `- 嵌入已有图表：${includeDiagrams ? `是（嵌入本会话已有 ${spec.activeDiagramCount} 张架构图/UML）` : '否（仅导出纯需求规格说明书 Word）'}\n` +
+    `- 嵌入已有图表：${includeDiagrams ? `是（嵌入本会话已有 ${spec.activeDiagramCount} 张架构图/UML）` : '否（仅导出纯需求规格说明书 Word）'}`;
+
+  const hiddenContext =
+    `用户已在前端表单确认需求规格说明书参数，请直接按以下精确参数调用 req_plan_sections 并立即开始生成（无需再次确认）：\n` +
     `\`\`\`json\n${JSON.stringify(configPayload)}\n\`\`\``;
 
   submittedCardIds.value[card.id] = true;
-  await sendPromptTurn(promptText, []);
+  await sendPromptTurn(visibleText, [], hiddenContext);
 }
 
 interface DiagramFormDraft {
@@ -1051,7 +1071,7 @@ async function submitDiagramConfigForm(card: InteractiveOptionCard) {
   };
 
   const detailLines: string[] = [
-    `- 数据源：${spec.excelFileName}（${spec.excelPath}）`,
+    `- 数据源：${cleanDisplayFileName(spec.excelFileName || spec.excelPath)}`,
     `- 生成图种：${chosenKinds.join('、')}`,
   ];
   if (draft.includeArchitecture) {
@@ -1082,13 +1102,13 @@ async function submitDiagramConfigForm(card: InteractiveOptionCard) {
     }`,
   );
 
-  const promptText =
-    `已确认架构图与 UML 制图参数，请直接按以下配置调用 pic_plan_tasks 并立即开始生成（无需再次确认）：\n` +
-    detailLines.join('\n') +
-    `\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
+  const visibleText = `已确认架构图与 UML 制图配置：\n${detailLines.join('\n')}`;
+  const hiddenContext =
+    `用户已在前端表单确认架构图与 UML 制图参数，请直接按以下精确配置调用 pic_plan_tasks 并立即开始生成（无需再次确认）：\n` +
+    `\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
 
   submittedCardIds.value[card.id] = true;
-  await sendPromptTurn(promptText, []);
+  await sendPromptTurn(visibleText, [], hiddenContext);
 }
 
 async function handleOptionItemClick(opt: InteractiveOptionItem) {
@@ -1253,7 +1273,7 @@ async function handleSend() {
   await sendPromptTurn(text, attachmentIds);
 }
 
-async function sendPromptTurn(text: string, attachmentIds: string[] = []) {
+async function sendPromptTurn(text: string, attachmentIds: string[] = [], hiddenContext?: string) {
   if (isStreaming.value || isUploading.value) return;
   if (!text && attachmentIds.length === 0) return;
   if (models.value.length === 0) {
@@ -1288,6 +1308,7 @@ async function sendPromptTurn(text: string, attachmentIds: string[] = []) {
     await streamChatTurn({
       convId,
       text: text || '请处理我上传的文件',
+      hiddenContext,
       modelId: selectedModelId.value,
       attachmentIds,
       onInit: ({ userMessage, assistantMessage, conversationTitle }) => {
@@ -1991,7 +2012,7 @@ onUnmounted(() => {
                       <strong v-if="msg.optionCard.reqDocForm.hasUploadedTemplate && !getReqFormDraft(msg.optionCard).useBuiltinTemplate">
                         {{
                           msg.optionCard.reqDocForm.selectedTemplatePath
-                            ? msg.optionCard.reqDocForm.selectedTemplatePath.split('/').pop()
+                            ? cleanDisplayFileName(msg.optionCard.reqDocForm.selectedTemplatePath)
                             : '已上传模板'
                         }}
                       </strong>
@@ -3068,14 +3089,14 @@ onUnmounted(() => {
                 :key="f.relativePath"
                 class="msg-token-pill"
               >
-                📊 {{ f.fileName }} ({{ formatBytes(f.sizeBytes) }})
+                📊 {{ cleanDisplayFileName(f.fileName) }} ({{ formatBytes(f.sizeBytes) }})
               </span>
               <span
                 v-for="f in workspaceAssets?.uploadedWordTemplates || []"
                 :key="f.relativePath"
                 class="msg-token-pill"
               >
-                📝 {{ f.fileName }} ({{ formatBytes(f.sizeBytes) }})
+                📝 {{ cleanDisplayFileName(f.fileName) }} ({{ formatBytes(f.sizeBytes) }})
               </span>
               <span
                 v-if="!workspaceAssets?.uploadedExcels.length && !workspaceAssets?.uploadedWordTemplates.length"

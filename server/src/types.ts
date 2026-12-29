@@ -291,6 +291,8 @@ export interface ChatMessageRecord {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  /** 可选内部结构化指令（如表单 JSON 参数），仅传给后台智能体，不在前端用户气泡中展示 */
+  hiddenContext?: string;
   createdAt: string;
   modelProfileId?: string;
   modelDisplayName?: string;

@@ -716,6 +716,7 @@ export function createStudioServer(params: {
 
         const body = JSON.parse((await readRawBody(req)).toString('utf8')) as {
           text: string;
+          hiddenContext?: string;
           modelId?: string;
           attachmentIds?: string[];
         };
@@ -752,11 +753,13 @@ export function createStudioServer(params: {
           }
         }
 
+        const hiddenContext = (body.hiddenContext || '').trim();
         const now = new Date().toISOString();
         const userMsg: ChatMessageRecord = {
           id: `msg_u_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
           role: 'user',
           content: userText,
+          ...(hiddenContext ? { hiddenContext } : {}),
           createdAt: now,
           attachments: attachedFiles.length > 0 ? attachedFiles : undefined,
         };
@@ -852,16 +855,19 @@ export function createStudioServer(params: {
           }
 
           let composedPrompt = userText;
+          if (hiddenContext) {
+            composedPrompt = `${composedPrompt}\n\n[系统内部参数（仅供工具调用使用，严禁在回复用户的正文中输出任何内部路径、随机后缀或原始 JSON）]\n${hiddenContext}`;
+          }
           if (attachedFiles.length > 0) {
             const fileLines = attachedFiles
               .map((f) => {
                 const tag = f.fileKind === 'docx-template' ? '[Word 需求模板 .docx]' : '[Excel 数据表]';
-                return `- ${tag} 原文件名: ${f.originalName} | 工作区路径: "${f.relativePath}" (${(
+                return `- ${tag} 原文件名（给用户展示用）: ${f.originalName} | 内部读取路径（仅供工具调用，严禁在给用户的回复中暴露）: "${f.relativePath}" (${(
                   f.sizeBytes / 1024
                 ).toFixed(1)} KB)`;
               })
               .join('\n');
-            composedPrompt = `[系统提示：用户在本轮对话上传了以下文件到当前会话工作区]\n${fileLines}\n\n[用户指令]\n${userText}`;
+            composedPrompt = `[系统提示：用户在本轮对话上传了以下文件到当前会话工作区，向用户提及文件时只写原文件名，不要暴露内部路径]\n${fileLines}\n\n[用户指令]\n${composedPrompt}`;
           }
 
           const EXPORT_TOOLS = new Set([

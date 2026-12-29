@@ -194,6 +194,7 @@ export interface ChatMessageRecord {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  hiddenContext?: string;
   createdAt: string;
   modelProfileId?: string;
   modelDisplayName?: string;
@@ -440,6 +441,7 @@ export const studioApi = {
 export async function streamChatTurn(params: {
   convId: string;
   text: string;
+  hiddenContext?: string;
   modelId?: string;
   attachmentIds?: string[];
   onInit: (payload: {
@@ -466,6 +468,7 @@ export async function streamChatTurn(params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       text: params.text,
+      ...(params.hiddenContext ? { hiddenContext: params.hiddenContext } : {}),
       modelId: params.modelId,
       attachmentIds: params.attachmentIds,
     }),

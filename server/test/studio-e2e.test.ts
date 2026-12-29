@@ -462,7 +462,7 @@ test('3. Real OpenCode 1.19.6 Full Relay E2E: COSMIC -> Ask Options/Template -> 
 
     if (lastUserContent.includes('进行 COSMIC 生成')) {
       // Turn 1: COSMIC generation
-      const pathMatch = allUserText.match(/工作区路径:\s*"(uploads\/[^"]+\.xlsx)"/);
+      const pathMatch = allUserText.match(/"(uploads\/[^"]+\.xlsx)"/);
       const uploadedRelPath = pathMatch ? pathMatch[1] : 'uploads/test.xlsx';
       if (!calledInTurn.some((n) => n.includes('excel_extract_rows'))) {
         nextToolCall = {
@@ -534,7 +534,7 @@ test('3. Real OpenCode 1.19.6 Full Relay E2E: COSMIC -> Ask Options/Template -> 
       }
     } else if (lastUserContent.includes('按推荐字段立即生成需求文档')) {
       // Turn 3: Template attached & config confirmed -> Generate Requirement Doc .docx!
-      const tplMatch = allUserText.match(/工作区路径:\s*"(uploads\/[^"]+\.docx)"/);
+      const tplMatch = allUserText.match(/"(uploads\/[^"]+\.docx)"/);
       const tplPath = tplMatch ? tplMatch[1] : 'builtin';
       if (!calledInTurn.some((n) => n.includes('req_plan_sections'))) {
         nextToolCall = {

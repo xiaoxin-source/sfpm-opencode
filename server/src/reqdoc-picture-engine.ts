@@ -181,6 +181,15 @@ export function workspaceListAssets(workspaceDir: string) {
 
 // ==================== 2. Non-Blocking Interactive Option Card ====================
 
+function formatCleanDisplayFileName(filePathOrName: string | undefined): string {
+  if (!filePathOrName) return '';
+  const base = path.basename(filePathOrName);
+  const ext = path.extname(base);
+  const stem = base.slice(0, base.length - ext.length);
+  const cleanStem = stem.replace(/_(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{7,9}$/i, '');
+  return `${cleanStem || stem}${ext}`;
+}
+
 export function presentUserOptions(
   workspaceDir: string,
   params: {
@@ -204,7 +213,7 @@ export function presentUserOptions(
         rec.recommendedConfig.titleHeaders.length > 0 ? [rec.recommendedConfig.titleHeaders.length] : [1];
       reqDocForm = {
         excelPath: rec.sourceExcelPath,
-        excelFileName: path.basename(rec.sourceExcelPath),
+        excelFileName: formatCleanDisplayFileName(rec.sourceExcelPath),
         isFromSessionCosmic: rec.isFromSessionCosmic,
         sourceCosmicVersion: rec.sourceCosmicVersion,
         totalRows: rec.totalRows,
@@ -272,7 +281,7 @@ export function presentUserOptions(
 
       diagramForm = {
         excelPath: rec.sourceExcelPath,
-        excelFileName: path.basename(rec.sourceExcelPath),
+        excelFileName: formatCleanDisplayFileName(rec.sourceExcelPath),
         isFromSessionCosmic: rec.isFromSessionCosmic,
         sourceCosmicVersion: rec.sourceCosmicVersion,
         totalRows: rec.totalRows,
@@ -1600,7 +1609,7 @@ export async function reqExportDocx(
   if (ctx.templatePath && ctx.templatePath !== 'builtin') {
     const absTpl = resolveSafePath(workspaceDir, ctx.templatePath);
     if (fs.existsSync(absTpl)) {
-      templateLabel = path.basename(absTpl);
+      templateLabel = formatCleanDisplayFileName(absTpl);
       const tplBuf = fs.readFileSync(absTpl);
       const extracted = extractDocxTemplateParagraphs(tplBuf);
       templateStyleProfile = extractDocxTemplateStyleProfile(tplBuf);
@@ -2154,7 +2163,7 @@ export async function reqExportDocx(
       embeddedDiagramCount,
       totalWords,
       templateUsed: templateLabel,
-      sourceExcelName: path.basename(ctx.sourceExcelPath || ''),
+      sourceExcelName: formatCleanDisplayFileName(ctx.sourceExcelPath || ''),
       validationPassed: val.status === 'PASS',
     },
   };
@@ -2671,7 +2680,7 @@ export async function picPublishBundle(
       architectureCount: diagrams.filter((d) => d.kind === 'ARCHITECTURE').length,
       useCaseCount: diagrams.filter((d) => d.kind === 'USE_CASE').length,
       sequenceCount: diagrams.filter((d) => d.kind === 'SEQUENCE').length,
-      sourceExcelName: path.basename(planMeta.sourceExcelPath || ''),
+      sourceExcelName: formatCleanDisplayFileName(planMeta.sourceExcelPath || ''),
       items: diagrams.map((d) => ({
         diagramId: d.diagramId,
         kind: d.kind,
