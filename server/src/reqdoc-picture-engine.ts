@@ -1550,6 +1550,24 @@ export function reqQuerySections(
   };
 }
 
+function formatLocalYmd(d = new Date()): string {
+  return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function extractCleanSourceBaseName(filePath: string | undefined, fallback: string): string {
+  const raw = filePath ? path.basename(filePath, path.extname(filePath)) : fallback;
+  const cleaned = raw
+    .replace(/^(?:COSMIC_|需求规格说明书_)/, '')
+    .replace(/_v\d+$/i, '')
+    .replace(/_含图版$/, '')
+    .replace(/_\d{8}$/, '')
+    .replace(/_含图版$/, '')
+    .replace(/_(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{7,9}$/i, '')
+    .replace(/[^a-zA-Z0-9\u4e00-\u9fa5_()（）\-\s]/g, '_')
+    .trim();
+  return cleaned || fallback;
+}
+
 export async function reqExportDocx(
   workspaceDir: string,
   params: {
@@ -1690,7 +1708,7 @@ export async function reqExportDocx(
   const docTitle =
     params.documentTitle?.trim() ||
     templateTitle ||
-    `${path.basename(ctx.sourceExcelPath || '软件系统', path.extname(ctx.sourceExcelPath || ''))}需求规格说明书`;
+    `${extractCleanSourceBaseName(ctx.sourceExcelPath, '软件系统')}需求规格说明书`;
 
   const children: Array<Paragraph | Table> = [
     new Paragraph({
@@ -2015,12 +2033,13 @@ export async function reqExportDocx(
 
   const existingReqDocs = readArtifactsManifest(workspaceDir).filter((a) => a.artifactType === 'requirement-docx');
   const version = existingReqDocs.length + 1;
-  const baseName = path
-    .basename(ctx.sourceExcelPath || '需求规格说明书', path.extname(ctx.sourceExcelPath || ''))
-    .replace(/^COSMIC_/, '')
-    .replace(/_v\d+$/i, '');
+  const ymd = formatLocalYmd();
+  const baseName = extractCleanSourceBaseName(ctx.sourceExcelPath, '需求规格说明书');
   const suffix = embeddedDiagramCount > 0 ? '_含图版' : '';
-  const fileName = `需求规格说明书_${baseName}${suffix}_v${version}.docx`;
+  let fileName = `${baseName}${suffix}_${ymd}.docx`;
+  if (fs.existsSync(path.join(outputsDir, fileName))) {
+    fileName = `${baseName}${suffix}_${ymd}_v${version}.docx`;
+  }
   const outAbs = path.join(outputsDir, fileName);
   const outRel = `outputs/${fileName}`;
 
@@ -2598,7 +2617,12 @@ export async function picPublishBundle(
 
   const existingBundles = readArtifactsManifest(workspaceDir).filter((a) => a.artifactType === 'diagram-bundle');
   const version = existingBundles.length + 1;
-  const fileName = `架构与UML设计图集_v${version}.html`;
+  const ymd = formatLocalYmd();
+  const baseName = extractCleanSourceBaseName(planMeta.sourceExcelPath, '架构与UML设计图集');
+  let fileName = `${baseName}_${ymd}.html`;
+  if (fs.existsSync(path.join(outputsDir, fileName))) {
+    fileName = `${baseName}_${ymd}_v${version}.html`;
+  }
   const outAbs = path.join(outputsDir, fileName);
   const outRel = `outputs/${fileName}`;
 

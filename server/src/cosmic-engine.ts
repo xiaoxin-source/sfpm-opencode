@@ -2029,11 +2029,25 @@ export async function exportCosmicExcel(
     : [];
   const version = existingArtifacts.length + 1;
 
+  const formatYmd = (d = new Date()) =>
+    `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const ymd = formatYmd();
+
   const rawBaseName = sourceMeta?.excelPath
     ? path.basename(sourceMeta.excelPath, path.extname(sourceMeta.excelPath))
     : '功能点拆分结果';
-  const cleanBase = rawBaseName.replace(/^COSMIC_/, '').replace(/[^a-zA-Z0-9\u4e00-\u9fa5_()（）\-\s]/g, '_');
-  const fileName = `COSMIC_${cleanBase}_v${version}.xlsx`;
+  const cleanBase = rawBaseName
+    .replace(/^COSMIC_/, '')
+    .replace(/_v\d+$/i, '')
+    .replace(/_\d{8}$/, '')
+    .replace(/_(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{7,9}$/i, '')
+    .replace(/[^a-zA-Z0-9\u4e00-\u9fa5_()（）\-\s]/g, '_')
+    .trim() || '功能点拆分结果';
+
+  let fileName = `${cleanBase}_${ymd}.xlsx`;
+  if (fs.existsSync(path.join(outputsDir, fileName))) {
+    fileName = `${cleanBase}_${ymd}_v${version}.xlsx`;
+  }
   const outAbsPath = path.join(outputsDir, fileName);
   const outRelPath = `outputs/${fileName}`;
 
