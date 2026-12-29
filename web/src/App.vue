@@ -253,7 +253,7 @@ const quickPromptChips = computed(() => {
   const chips: Array<{ label: string; prompt: string }> = [
     {
       label: '📊 COSMIC 生成',
-      prompt: '请帮我把这个 Excel 进行 COSMIC 生成（默认按第 2~7 列生成）',
+      prompt: '请帮我把这个 Excel 进行 COSMIC 生成（默认按第 2-7 列生成）',
     },
     {
       label: '📘 生成需求文档',
@@ -532,9 +532,13 @@ function startBackgroundPoll(convId: string) {
   }, 1400);
 }
 
+let selectConversationSeq = 0;
+
 async function selectConversation(id: string) {
+  const reqSeq = ++selectConversationSeq;
   stopBackgroundPoll();
   const res = await studioApi.getConversation(id);
+  if (reqSeq !== selectConversationSeq) return;
   currentConv.value = res.conversation;
   if (res.isRunning) {
     streamingConvIds.value[id] = true;
@@ -618,6 +622,7 @@ async function uploadFiles(files: File[], customHint = '') {
   try {
     const convId = await ensureConversation();
     const uploadedDocxList: UploadedAttachment[] = [];
+    const uploadedExcelList: UploadedAttachment[] = [];
     for (const f of files) {
       const att = await studioApi.uploadFile(convId, f);
       if (currentConv.value && !currentConv.value.uploads.some((u) => u.id === att.id)) {
@@ -626,23 +631,22 @@ async function uploadFiles(files: File[], customHint = '') {
       if (att.fileKind === 'docx-template' || att.originalName.toLowerCase().endsWith('.docx')) {
         uploadedDocxList.push(att);
       } else {
+        uploadedExcelList.push(att);
         pendingAttachments.value.push(att);
       }
     }
 
-    // If the user uploaded a Word template (.docx) while an inline ReqDoc config form is already open,
-    // bind it directly into the latest ReqDoc form card in-place instead of sending a chat message that could trigger premature generation!
+    // Only bind a Word template (.docx) in-place into the latest ReqDoc form when NO new Excel was uploaded alongside it
     const latestReqFormCard = [...(currentConv.value?.messages || [])]
       .reverse()
       .find((m) => m.optionCard?.reqDocForm)?.optionCard;
 
-    if (uploadedDocxList.length > 0 && latestReqFormCard?.reqDocForm) {
+    if (uploadedDocxList.length > 0 && uploadedExcelList.length === 0 && latestReqFormCard?.reqDocForm) {
       const latestDocx = uploadedDocxList[uploadedDocxList.length - 1];
       latestReqFormCard.reqDocForm.hasUploadedTemplate = true;
       latestReqFormCard.reqDocForm.selectedTemplatePath = latestDocx.relativePath;
       const draft = getReqFormDraft(latestReqFormCard);
       draft.useBuiltinTemplate = false;
-      // Do NOT auto-fill a send prompt or push into pendingAttachments when only a template was uploaded for the active form
       if (pendingAttachments.value.length === 0) {
         return;
       }
@@ -742,6 +746,18 @@ interface ReqFormDraft {
 }
 
 const reqFormDrafts = ref<Record<string, ReqFormDraft>>({});
+const submittedCardIds = ref<Record<string, boolean>>({});
+
+function isStaleConfigCard(cardId: string, kind: 'reqDocForm' | 'diagramForm'): boolean {
+  const msgs = currentConv.value?.messages || [];
+  let latestCardId = '';
+  for (const m of msgs) {
+    if (m.optionCard && m.optionCard[kind]) {
+      latestCardId = m.optionCard.id;
+    }
+  }
+  return Boolean(latestCardId && latestCardId !== cardId);
+}
 
 function getReqFormDraft(card: InteractiveOptionCard): ReqFormDraft {
   const spec = card.reqDocForm!;
@@ -802,11 +818,23 @@ function toggleChipInList(list: string[], value: string) {
 }
 
 async function submitReqDocConfigForm(card: InteractiveOptionCard) {
-  if (isStreaming.value || !card.reqDocForm) return;
+  if (isStreaming.value || isUploading.value || !card.reqDocForm) return;
   const spec = card.reqDocForm;
   const draft = getReqFormDraft(card);
 
   const titleHeaders = draft.levels.map((l) => l.header).filter(Boolean);
+  if (titleHeaders.length === 0) {
+    alert('请至少选择一个标题列');
+    return;
+  }
+  const seenHeaders = new Set<string>();
+  for (const h of titleHeaders) {
+    if (seenHeaders.has(h)) {
+      alert(`标题层级中重复选择了「${h}」，请为不同级别选择不同的列名后再提交。`);
+      return;
+    }
+    seenHeaders.add(h);
+  }
   let generateLevels = draft.levels
     .map((l, idx) => (l.enabled ? idx + 1 : -1))
     .filter((n) => n > 0);
@@ -856,7 +884,7 @@ async function submitReqDocConfigForm(card: InteractiveOptionCard) {
     )
     .join('；');
 
-  inputText.value =
+  const promptText =
     `已确认需求规格说明书参数，请直接调用 req_plan_sections 并立即开始生成（无需再次确认）：\n` +
     `- 数据源：${spec.excelFileName}（${spec.excelPath}）\n` +
     `- Word 模板：${templatePath === 'builtin' ? '系统内置标准模板 (builtin)' : templatePath}\n` +
@@ -866,7 +894,8 @@ async function submitReqDocConfigForm(card: InteractiveOptionCard) {
     `- 嵌入已有图表：${includeDiagrams ? `是（嵌入本会话已有 ${spec.activeDiagramCount} 张架构图/UML）` : '否（仅导出纯需求规格说明书 Word）'}\n` +
     `\`\`\`json\n${JSON.stringify(configPayload)}\n\`\`\``;
 
-  await handleSend();
+  submittedCardIds.value[card.id] = true;
+  await sendPromptTurn(promptText, []);
 }
 
 interface DiagramFormDraft {
@@ -953,12 +982,23 @@ function toggleDiagramDraftField(list: string[], field: string, minOne = false) 
 }
 
 async function submitDiagramConfigForm(card: InteractiveOptionCard) {
-  if (isStreaming.value || !card.diagramForm) return;
+  if (isStreaming.value || isUploading.value || !card.diagramForm) return;
   const spec = card.diagramForm;
   const draft = getDiagramFormDraft(card);
 
   if (!draft.includeArchitecture && !draft.includeUseCase && !draft.includeSequence) {
-    draft.includeArchitecture = true;
+    alert('请至少勾选一种要生成的图表类型（系统功能架构图 / 业务用例图 / 业务时序图）');
+    return;
+  }
+
+  if (
+    spec.hasRequirementDoc &&
+    draft.embedIntoRequirementDoc &&
+    draft.architectureInsertMode === 'TARGET' &&
+    !draft.architectureInsertTarget.trim()
+  ) {
+    alert('请选择或输入功能架构图要插入的目标章节标题');
+    return;
   }
 
   const chosenKinds = [
@@ -1041,19 +1081,23 @@ async function submitDiagramConfigForm(card: InteractiveOptionCard) {
     }`,
   );
 
-  inputText.value =
+  const promptText =
     `已确认架构图与 UML 制图参数，请直接按以下配置调用 pic_plan_tasks 并立即开始生成（无需再次确认）：\n` +
     detailLines.join('\n') +
     `\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
 
-  await handleSend();
+  submittedCardIds.value[card.id] = true;
+  await sendPromptTurn(promptText, []);
 }
 
 async function handleOptionItemClick(opt: InteractiveOptionItem) {
-  if (isStreaming.value) return;
+  if (isStreaming.value || isUploading.value) return;
   const action = opt.action || 'send-reply';
   if (action === 'upload-excel') {
-    triggerFileSelect('.xlsx,.xls', opt.replyText || '我已补充上传数据源 Excel，请继续分析并确认配置');
+    triggerFileSelect(
+      '.xlsx,.xls',
+      opt.replyText || '我已重新上传数据源 Excel，请先探查该表表头并重新展示配置表单供我确认（先不要直接生成）',
+    );
     return;
   }
   if (action === 'upload-docx') {
@@ -1064,8 +1108,7 @@ async function handleOptionItemClick(opt: InteractiveOptionItem) {
     await handleAttachSampleDocx(opt.replyText || '我已载入系统内置标准 Word 模板，请先展示需求文档配置表单供我确认参数（先不要直接生成）');
     return;
   }
-  inputText.value = opt.replyText || opt.label;
-  await handleSend();
+  await sendPromptTurn(opt.replyText || opt.label, []);
 }
 
 function removePendingAttachment(id: string) {
@@ -1102,10 +1145,11 @@ function getActiveRunningTrace(msg: ChatMessageRecord): TraceEventItem | null {
 }
 
 function applyQuickPrompt(prompt: string, autoSend = false) {
-  inputText.value = prompt;
   if (autoSend) {
-    handleSend();
+    if (isStreaming.value || isUploading.value) return;
+    sendPromptTurn(prompt, []);
   } else {
+    inputText.value = prompt;
     textareaEl.value?.focus();
   }
 }
@@ -1198,7 +1242,7 @@ async function loadAllDiagramsForArtifact(art: GeneratedArtifact) {
 }
 
 async function handleSend() {
-  if (isStreaming.value) return;
+  if (isStreaming.value || isUploading.value) return;
   const text = inputText.value.trim();
   if (!text && pendingAttachments.value.length === 0) return;
 
@@ -1209,8 +1253,13 @@ async function handleSend() {
 }
 
 async function sendPromptTurn(text: string, attachmentIds: string[] = []) {
-  if (isStreaming.value) return;
+  if (isStreaming.value || isUploading.value) return;
   if (!text && attachmentIds.length === 0) return;
+  if (models.value.length === 0) {
+    alert('当前尚未配置可用的大模型，请先完成模型配置。');
+    openModelModal();
+    return;
+  }
 
   const convId = await ensureConversation();
   if (streamingConvIds.value[convId]) return;
@@ -1922,6 +1971,12 @@ onUnmounted(() => {
 
                 <!-- Inline Visual Requirement Doc Config Form (matches SFPM table-header config UX) -->
                 <div v-if="msg.optionCard.reqDocForm" class="reqform-box">
+                  <div
+                    v-if="isStaleConfigCard(msg.optionCard.id, 'reqDocForm')"
+                    style="font-size: 12px; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 7px; padding: 6px 10px; margin-bottom: 10px"
+                  >
+                    提示：这是较早的历史配置表单，对话下方已有更新的配置卡片，建议优先在最新表单中操作。
+                  </div>
                   <div class="reqform-meta-bar">
                     <span class="reqform-badge">
                       📊 数据源：<strong>{{ msg.optionCard.reqDocForm.excelFileName }}</strong>
@@ -2113,16 +2168,26 @@ onUnmounted(() => {
                     <button
                       type="button"
                       class="btn btn-primary"
-                      :disabled="isStreaming"
+                      :disabled="isStreaming || isUploading"
                       @click="submitReqDocConfigForm(msg.optionCard)"
                     >
-                      🚀 按以上配置立即生成需求文档
+                      {{
+                        submittedCardIds[msg.optionCard.id]
+                          ? '✓ 已提交此配置（调整后可再次生成）'
+                          : '🚀 按以上配置立即生成需求文档'
+                      }}
                     </button>
                   </div>
                 </div>
 
                 <!-- Inline Visual Architecture & UML Diagram Config Form -->
                 <div v-if="msg.optionCard.diagramForm" class="reqform-box">
+                  <div
+                    v-if="isStaleConfigCard(msg.optionCard.id, 'diagramForm')"
+                    style="font-size: 12px; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 7px; padding: 6px 10px; margin-bottom: 10px"
+                  >
+                    提示：这是较早的历史画图配置表单，对话下方已有更新的配置卡片，建议优先在最新表单中操作。
+                  </div>
                   <div class="reqform-meta-bar">
                     <span class="reqform-badge">
                       📊 数据源：<strong>{{ msg.optionCard.diagramForm.excelFileName }}</strong>
@@ -2457,10 +2522,14 @@ onUnmounted(() => {
                       type="button"
                       class="btn btn-primary"
                       style="background: #0284c7; border-color: #0284c7"
-                      :disabled="isStreaming"
+                      :disabled="isStreaming || isUploading"
                       @click="submitDiagramConfigForm(msg.optionCard)"
                     >
-                      🎨 按以上配置立即生成架构图/UML
+                      {{
+                        submittedCardIds[msg.optionCard.id]
+                          ? '✓ 已提交此配置（调整后可再次生成）'
+                          : '🎨 按以上配置立即生成架构图/UML'
+                      }}
                     </button>
                   </div>
                 </div>
@@ -2975,10 +3044,10 @@ onUnmounted(() => {
               <button
                 v-else
                 class="btn btn-primary"
-                :disabled="!inputText.trim() && pendingAttachments.length === 0"
+                :disabled="isUploading || (!inputText.trim() && pendingAttachments.length === 0)"
                 @click="handleSend"
               >
-                发送 ↵
+                {{ isUploading ? '上传中...' : '发送 ↵' }}
               </button>
             </div>
           </div>
