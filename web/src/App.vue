@@ -925,25 +925,26 @@ const diagramFormDrafts = ref<Record<string, DiagramFormDraft>>({});
 function getDiagramFormDraft(card: InteractiveOptionCard): DiagramFormDraft {
   const spec = card.diagramForm!;
   if (!diagramFormDrafts.value[card.id]) {
-    const defaultGroup = spec.groupByHeader || spec.allHeaders[0] || '二级模块';
+    const allHeaders = Array.isArray(spec.allHeaders) ? spec.allHeaders : [];
+    const defaultGroup = spec.groupByHeader || allHeaders[0] || '二级模块';
     const defaultArchFields =
       Array.isArray(spec.architectureFields) && spec.architectureFields.length > 0
         ? [...spec.architectureFields]
-        : ['一级模块', '二级模块', '三级模块'].filter((h) => spec.allHeaders.includes(h));
+        : ['一级模块', '二级模块', '三级模块'].filter((h) => allHeaders.includes(h));
     const defaultUcRef =
       Array.isArray(spec.useCaseReferenceFields) && spec.useCaseReferenceFields.length > 0
         ? [...spec.useCaseReferenceFields]
-        : ['功能用户', '功能用户需求', '功能过程'].filter((h) => spec.allHeaders.includes(h));
+        : ['功能用户', '功能用户需求', '功能过程'].filter((h) => allHeaders.includes(h));
     const defaultSeqRef =
       Array.isArray(spec.sequenceReferenceFields) && spec.sequenceReferenceFields.length > 0
         ? [...spec.sequenceReferenceFields]
-        : ['功能用户', '功能过程', '子过程描述', '数据移动类型', '数据组'].filter((h) => spec.allHeaders.includes(h));
+        : ['功能用户', '功能过程', '子过程描述', '数据移动类型', '数据组'].filter((h) => allHeaders.includes(h));
 
     diagramFormDrafts.value[card.id] = {
       includeArchitecture: spec.includeArchitecture !== false,
       architectureSyntax: spec.architectureSyntax || 'html',
       architectureFields:
-        defaultArchFields.length > 0 ? defaultArchFields : spec.allHeaders.slice(0, Math.min(3, spec.allHeaders.length)),
+        defaultArchFields.length > 0 ? defaultArchFields : allHeaders.slice(0, Math.min(3, allHeaders.length)),
       architecturePrompt: spec.architecturePrompt || '',
       includeUseCase: Boolean(spec.includeUseCase),
       useCaseGroupByHeader: spec.useCaseGroupByHeader || defaultGroup,
@@ -2489,31 +2490,6 @@ onUnmounted(() => {
                           placeholder="输入目标章节标题，如：总体架构设计"
                         />
                       </div>
-                    </div>
-                  </div>
-
-                  <!-- Optional Embed Existing Diagrams Toggle (only shown when session already has diagrams, default OFF) -->
-                  <div
-                    v-if="(msg.optionCard.reqDocForm.activeDiagramCount || 0) > 0"
-                    class="reqform-toggle-card"
-                    :class="{ enabled: getReqFormDraft(msg.optionCard).includeDiagrams }"
-                  >
-                    <div
-                      class="reqform-toggle-row"
-                      @click="getReqFormDraft(msg.optionCard).includeDiagrams = !getReqFormDraft(msg.optionCard).includeDiagrams"
-                    >
-                      <span class="reqform-toggle-title">
-                        同时嵌入本会话已有的 {{ msg.optionCard.reqDocForm.activeDiagramCount }} 张架构图/UML（默认关，导出纯需求文档）
-                      </span>
-                      <span
-                        class="reqform-switch"
-                        :class="{ on: getReqFormDraft(msg.optionCard).includeDiagrams }"
-                      >
-                        <span class="reqform-switch-label">
-                          {{ getReqFormDraft(msg.optionCard).includeDiagrams ? '开' : '关' }}
-                        </span>
-                        <span class="reqform-switch-dot"></span>
-                      </span>
                     </div>
                   </div>
 
