@@ -21,6 +21,10 @@ import {
 } from 'docx';
 import { normalizeHeaderAlias } from './cosmic-engine.js';
 import {
+  buildDocxFromNativeTemplate,
+  ensureDocxHeadingOutlineLevels,
+} from './docx-template-cloner.js';
+import {
   renderDiagramsToPngBatch,
   renderDiagramToSvg,
   validateDiagramCode,
@@ -226,6 +230,9 @@ export function presentUserOptions(
         generateHeaders: rec.recommendedConfig.generateHeaders,
         displayHeaders: rec.recommendedConfig.displayHeaders,
         targetWordCount: rec.recommendedConfig.targetWordCount,
+        startHeadingLevel: 1,
+        autoNumberHeadings: !rec.templateStatus.hasUploadedTemplate,
+        includeDocumentTitle: !rec.templateStatus.hasUploadedTemplate,
         activeDiagramCount: assets.activeDiagrams.length,
         includeDiagrams: false,
       };
@@ -1124,6 +1131,12 @@ export function reqPlanSections(
     levelGenerateHeaders?: Record<string, string[]>;
     /** 可选按标题级别指定各自的目标字数（如 { "2": 180, "3": 250 }） */
     levelWordCounts?: Record<string, number>;
+    /** 起始 Word 标题级别（1=从1级标题起步，2=从2级标题起步适配并入现有大文档，3=从3级标题起步） */
+    startHeadingLevel?: number;
+    /** 是否在 Word 标题前自动拼接 1 / 1.1 / 1.1.1 数字编号（使用自定义模板时默认 false，内置模板默认 true） */
+    autoNumberHeadings?: boolean;
+    /** 是否在 Word 顶部插入居中主标题段落（使用自定义模板时默认 false，内置模板默认 true） */
+    includeDocumentTitle?: boolean;
     batchSize?: number;
   },
 ) {
@@ -1373,6 +1386,13 @@ export function reqPlanSections(
     displayHeaders,
     validationFields,
     targetWordCount,
+    ...(params.startHeadingLevel !== undefined
+      ? { startHeadingLevel: Math.max(1, Math.min(3, Math.floor(params.startHeadingLevel))) }
+      : {}),
+    ...(params.autoNumberHeadings !== undefined ? { autoNumberHeadings: Boolean(params.autoNumberHeadings) } : {}),
+    ...(params.includeDocumentTitle !== undefined
+      ? { includeDocumentTitle: Boolean(params.includeDocumentTitle) }
+      : {}),
     totalSections: sections.length,
     generateSectionCount: genSections.length,
     totalBatches: batches.length,
@@ -1584,6 +1604,9 @@ export async function reqExportDocx(
     includeDiagrams?: boolean;
     architectureInsertMode?: 'TOP' | 'CHAPTER';
     architectureInsertTarget?: string;
+    startHeadingLevel?: number;
+    autoNumberHeadings?: boolean;
+    includeDocumentTitle?: boolean;
     note?: string;
   } = {},
 ): Promise<GeneratedArtifact> {
@@ -1599,6 +1622,9 @@ export async function reqExportDocx(
         sourceCosmicVersion?: number;
         templatePath?: string;
         docMode?: RequirementDocMode;
+        startHeadingLevel?: number;
+        autoNumberHeadings?: boolean;
+        includeDocumentTitle?: boolean;
       })
     : {};
 
@@ -1606,11 +1632,13 @@ export async function reqExportDocx(
   let templateTitle = '';
   let templateLabel = '系统内置标准模板';
   let templateStyleProfile: DocxTemplateStyleProfile | null = null;
+  let uploadedTemplateBuffer: Buffer | null = null;
   if (ctx.templatePath && ctx.templatePath !== 'builtin') {
     const absTpl = resolveSafePath(workspaceDir, ctx.templatePath);
     if (fs.existsSync(absTpl)) {
       templateLabel = formatCleanDisplayFileName(absTpl);
       const tplBuf = fs.readFileSync(absTpl);
+      uploadedTemplateBuffer = tplBuf;
       const extracted = extractDocxTemplateParagraphs(tplBuf);
       templateStyleProfile = extractDocxTemplateStyleProfile(tplBuf);
       const candidateTitle = (extracted.title || '').trim();
@@ -1719,325 +1747,445 @@ export async function reqExportDocx(
     templateTitle ||
     `${extractCleanSourceBaseName(ctx.sourceExcelPath, '软件系统')}需求规格说明书`;
 
-  const children: Array<Paragraph | Table> = [
-    new Paragraph({
-      text: docTitle,
-      heading: HeadingLevel.TITLE,
-      alignment: tpl?.title.alignment ? mapAlignment(tpl.title.alignment) : AlignmentType.CENTER,
-      spacing: { after: tpl?.title.spacingAfter ?? 320 },
-    }),
-  ];
+  const hasUploadedTplFile = Boolean(uploadedTemplateBuffer);
+  const effectiveStartLevel = Math.max(
+    1,
+    Math.min(3, Math.floor(params.startHeadingLevel ?? ctx.startHeadingLevel ?? 1)),
+  );
+  const effectiveAutoNumber =
+    params.autoNumberHeadings !== undefined
+      ? Boolean(params.autoNumberHeadings)
+      : ctx.autoNumberHeadings !== undefined
+        ? Boolean(ctx.autoNumberHeadings)
+        : !hasUploadedTplFile;
+  const effectiveIncludeTitle =
+    params.includeDocumentTitle !== undefined
+      ? Boolean(params.includeDocumentTitle)
+      : ctx.includeDocumentTitle !== undefined
+        ? Boolean(ctx.includeDocumentTitle)
+        : !hasUploadedTplFile;
 
-  let embeddedDiagramCount = 0;
-  const usedDiagramIds = new Set<string>();
-
-  const pushDiagramBlock = (d: DiagramItemRecord) => {
-    const kindName = d.kind === 'ARCHITECTURE' ? '系统功能架构图' : d.kind === 'SEQUENCE' ? '业务时序图' : '业务用例图';
-    children.push(
-      new Paragraph({
-        children: [
-          new TextRun({
-            text: `图：${d.title}（${kindName}）`,
-            bold: true,
-            color: accentCaptionColor,
-            font: makeRunFont(baseFont, baseAsciiFont),
-            size: Math.max(18, baseSize - 1),
-          }),
-        ],
-        alignment: AlignmentType.CENTER,
-        keepNext: true,
-        spacing: { before: 180, after: 80 },
-      }),
-    );
-    const shot = renderedMap.get(d.diagramId);
-    if (shot) {
-      const maxW = 550;
-      const maxH = 680;
-      const ratio = shot.height / Math.max(1, shot.width);
-      let drawW = maxW;
-      let drawH = Math.round(drawW * ratio);
-      if (drawH > maxH) {
-        drawH = maxH;
-        drawW = Math.round(drawH / Math.max(0.01, ratio));
-      }
-      children.push(
-        new Paragraph({
-          alignment: AlignmentType.CENTER,
-          spacing: { after: 200 },
-          children: [
-            new ImageRun({
-              type: 'png',
-              data: shot.pngBuffer,
-              transformation: { width: Math.max(160, drawW), height: Math.max(100, drawH) },
-            }),
-          ],
-        }),
-      );
-      embeddedDiagramCount++;
-    } else {
-      children.push(
-        new Paragraph({
-          children: [new TextRun({ text: d.diagramCode, font: 'Consolas', size: 16, color: '334155' })],
-          spacing: { after: 160 },
-        }),
-      );
-    }
-    usedDiagramIds.add(d.diagramId);
-  };
-
-  // Top architecture diagrams (unless user explicitly targeted a specific Word chapter)
   const archMode = params.architectureInsertMode || 'TOP';
   const archTarget = (params.architectureInsertTarget || '').trim();
-  const hasMatchingArchTarget =
-    Boolean(archTarget) &&
-    sections.some(
-      (s) =>
-        s.sectionId === archTarget ||
-        s.title === archTarget ||
-        `${s.numberLabel} ${s.title}` === archTarget ||
-        s.titlePath.join('/') === archTarget,
-    );
-  if (archMode === 'TOP' && !hasMatchingArchTarget) {
-    const archDiags = allDiagrams.filter((d) => d.kind === 'ARCHITECTURE');
-    if (archDiags.length > 0) {
-      children.push(
-        new Paragraph({
-          text: '总体功能架构设计',
-          heading: HeadingLevel.HEADING_1,
-          spacing: { before: 260, after: 120 },
-        }),
-      );
-      for (const d of archDiags) pushDiagramBlock(d);
+
+  let embeddedDiagramCount = 0;
+  let totalWords = 0;
+  let finalDocxBuffer: Buffer | null = null;
+
+  // Preferred path when user uploaded a custom .docx template:
+  // Clone the native .docx package directly (zero-loss preservation of styles.xml outlineLvl, theme fonts, margins, headers/footers & numbering)
+  if (uploadedTemplateBuffer) {
+    try {
+      const cloned = buildDocxFromNativeTemplate({
+        templateBuffer: uploadedTemplateBuffer,
+        sections,
+        allDiagrams,
+        renderedMap,
+        documentTitle: docTitle,
+        includeDocumentTitle: effectiveIncludeTitle,
+        startHeadingLevel: effectiveStartLevel,
+        autoNumberHeadings: effectiveAutoNumber,
+        architectureInsertMode: archMode,
+        architectureInsertTarget: archTarget,
+        fallbackHeadingStyles: tpl?.headings,
+      });
+      if (cloned) {
+        finalDocxBuffer = cloned.buffer;
+        embeddedDiagramCount = cloned.embeddedDiagramCount;
+        totalWords = cloned.totalWords;
+      }
+    } catch {
+      finalDocxBuffer = null;
     }
   }
 
-  let totalWords = 0;
-
-  const DIAGRAM_KIND_ORDER: Record<DiagramItemRecord['kind'], number> = {
-    ARCHITECTURE: 0,
-    USE_CASE: 1,
-    SEQUENCE: 2,
-  };
-
-  for (const sec of sections) {
-    const lvl = Math.max(1, Math.min(5, sec.level));
-    const hs = tpl?.headings[lvl];
-    const hSpacing = {
-      before: hs?.spacingBefore ?? 240,
-      after: hs?.spacingAfter ?? 120,
-      ...(hs?.lineSpacing ? { line: hs.lineSpacing } : {}),
-    };
-    children.push(
-      new Paragraph({
-        text: `${sec.numberLabel} ${sec.title}`,
-        heading: headingMap[lvl],
-        keepNext: true,
-        ...(hs?.alignment ? { alignment: mapAlignment(hs.alignment) } : {}),
-        spacing: hSpacing,
-      }),
-    );
-
-    // Insert matched chapter diagrams immediately BELOW the heading and ABOVE the body description / functional list
-    const secPathKey = sec.titlePath.join('/');
-    const isArchTargetSection =
-      hasMatchingArchTarget &&
-      (sec.sectionId === archTarget ||
-        sec.title === archTarget ||
-        `${sec.numberLabel} ${sec.title}` === archTarget ||
-        secPathKey === archTarget);
-    const chapterDiagrams = allDiagrams
-      .filter((d) => {
-        if (usedDiagramIds.has(d.diagramId)) return false;
-        if (d.kind === 'ARCHITECTURE' && isArchTargetSection) return true;
-        if (d.titlePath && d.titlePath.length > 0) {
-          const dPathKey = d.titlePath.join('/');
-          if (dPathKey === secPathKey) return true;
-          if (secPathKey.endsWith(`/${dPathKey}`) || dPathKey.endsWith(`/${secPathKey}`)) return true;
-          const dLeaf = d.titlePath[d.titlePath.length - 1];
-          if (dLeaf && dLeaf === sec.title) return true;
-          return false;
-        }
-        return d.title.includes(sec.title);
-      })
-      .sort((a, b) => {
-        const ka = DIAGRAM_KIND_ORDER[a.kind] ?? 9;
-        const kb = DIAGRAM_KIND_ORDER[b.kind] ?? 9;
-        if (ka !== kb) return ka - kb;
-        return (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
-      });
-    for (const d of chapterDiagrams) {
-      pushDiagramBlock(d);
+  if (!finalDocxBuffer) {
+    const children: Array<Paragraph | Table> = [];
+    if (effectiveIncludeTitle) {
+      children.push(
+        new Paragraph({
+          text: docTitle,
+          heading: HeadingLevel.TITLE,
+          alignment: tpl?.title.alignment ? mapAlignment(tpl.title.alignment) : AlignmentType.CENTER,
+          spacing: { after: tpl?.title.spacingAfter ?? 280 },
+        }),
+      );
     }
 
-    if (sec.content) {
-      totalWords += sec.content.length;
-      for (const para of sec.content.replace(/\r\n/g, '\n').split('\n')) {
-        if (!para.trim()) continue;
+    const usedDiagramIds = new Set<string>();
+    const startOffset = effectiveStartLevel - 1;
+
+    const pushDiagramBlock = (d: DiagramItemRecord) => {
+      const label = d.kind === 'ARCHITECTURE' ? '【功能架构图】' : d.kind === 'SEQUENCE' ? '【时序图】' : '【用例图】';
+      children.push(
+        new Paragraph({
+          children: [
+            new TextRun({
+              text: label,
+              bold: true,
+              color: accentCaptionColor,
+              font: makeRunFont(baseFont, baseAsciiFont),
+              size: baseSize,
+            }),
+          ],
+          keepNext: true,
+          spacing: { before: 120, after: 60 },
+        }),
+      );
+      const shot = renderedMap.get(d.diagramId);
+      if (shot) {
+        const maxW = 540;
+        const maxH = 660;
+        const ratio = shot.height / Math.max(1, shot.width);
+        let drawW = maxW;
+        let drawH = Math.round(drawW * ratio);
+        if (drawH > maxH) {
+          drawH = maxH;
+          drawW = Math.round(drawH / Math.max(0.01, ratio));
+        }
         children.push(
           new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 160 },
             children: [
-              new TextRun({
-                text: para.trim(),
-                font: makeRunFont(baseFont, baseAsciiFont),
-                size: baseSize,
-                ...(baseColor ? { color: baseColor } : {}),
+              new ImageRun({
+                type: 'png',
+                data: shot.pngBuffer,
+                transformation: { width: Math.max(160, drawW), height: Math.max(100, drawH) },
               }),
             ],
-            ...(bodyFirstLineIndent ? { indent: { firstLine: bodyFirstLineIndent } } : {}),
-            spacing: { after: bodySpacingAfter, line: bodyLineSpacing },
+          }),
+        );
+        embeddedDiagramCount++;
+      } else {
+        children.push(
+          new Paragraph({
+            children: [new TextRun({ text: d.diagramCode, font: 'Consolas', size: 16, color: '334155' })],
+            spacing: { after: 160 },
           }),
         );
       }
+      usedDiagramIds.add(d.diagramId);
+    };
+
+    const hasMatchingArchTarget =
+      Boolean(archTarget) &&
+      sections.some(
+        (s) =>
+          s.sectionId === archTarget ||
+          s.title === archTarget ||
+          `${s.numberLabel} ${s.title}` === archTarget ||
+          s.titlePath.join('/') === archTarget,
+      );
+    // Clean top architecture diagram without injecting an unwanted Heading 1
+    if (archMode === 'TOP' && !hasMatchingArchTarget) {
+      const archDiags = allDiagrams.filter((d) => d.kind === 'ARCHITECTURE');
+      for (const d of archDiags) pushDiagramBlock(d);
     }
 
-    if (sec.displayRows && sec.displayRows.length > 0) {
-      const cols = Object.keys(sec.displayRows[0]);
-      if (cols.length === 1) {
-        // Single selected display column (e.g. "功能过程") -> deduplicated crisp numbered list (1) 2) 3))!
-        const colName = cols[0];
-        const uniqueVals: string[] = [];
-        const seenVal = new Set<string>();
-        for (const r of sec.displayRows) {
-          const val = String(r[colName] ?? '').trim();
-          if (val && !seenVal.has(val)) {
-            seenVal.add(val);
-            uniqueVals.push(val);
-          }
-        }
-        if (uniqueVals.length > 0) {
+    const DIAGRAM_KIND_ORDER: Record<DiagramItemRecord['kind'], number> = {
+      ARCHITECTURE: 0,
+      USE_CASE: 1,
+      SEQUENCE: 2,
+    };
+
+    for (const sec of sections) {
+      const lvl = Math.max(1, Math.min(5, sec.level + startOffset));
+      const hs = tpl?.headings[lvl];
+      const hSpacing = {
+        before: hs?.spacingBefore ?? 220,
+        after: hs?.spacingAfter ?? 100,
+        line: hs?.lineSpacing ? Math.min(hs.lineSpacing, 320) : 280,
+      };
+      const headingText = effectiveAutoNumber ? `${sec.numberLabel} ${sec.title}` : sec.title;
+      children.push(
+        new Paragraph({
+          text: headingText,
+          heading: headingMap[lvl],
+          keepNext: true,
+          ...(hs?.alignment ? { alignment: mapAlignment(hs.alignment) } : {}),
+          spacing: hSpacing,
+        }),
+      );
+
+      // 1) 【功能描述】 body prose right below heading
+      if (sec.content) {
+        totalWords += sec.content.length;
+        for (const para of sec.content.replace(/\r\n/g, '\n').split('\n')) {
+          if (!para.trim()) continue;
           children.push(
             new Paragraph({
               children: [
                 new TextRun({
-                  text: `【${colName}】：`,
-                  bold: true,
+                  text: para.trim(),
                   font: makeRunFont(baseFont, baseAsciiFont),
                   size: baseSize,
-                  color: baseColor || '0F172A',
+                  ...(baseColor ? { color: baseColor } : {}),
                 }),
               ],
-              keepNext: true,
-              spacing: { before: 80, after: 60 },
+              ...(bodyFirstLineIndent ? { indent: { firstLine: bodyFirstLineIndent } } : {}),
+              spacing: { after: Math.min(bodySpacingAfter, 100), line: Math.min(bodyLineSpacing, 300) },
             }),
           );
-          uniqueVals.forEach((val, idx) => {
+        }
+      }
+
+      // 2) Matched chapter diagrams right below 【功能描述】 and above 【功能过程】
+      const secPathKey = sec.titlePath.join('/');
+      const isArchTargetSection =
+        hasMatchingArchTarget &&
+        (sec.sectionId === archTarget ||
+          sec.title === archTarget ||
+          `${sec.numberLabel} ${sec.title}` === archTarget ||
+          secPathKey === archTarget);
+      const chapterDiagrams = allDiagrams
+        .filter((d) => {
+          if (usedDiagramIds.has(d.diagramId)) return false;
+          if (d.kind === 'ARCHITECTURE' && isArchTargetSection) return true;
+          if (d.titlePath && d.titlePath.length > 0) {
+            const dPathKey = d.titlePath.join('/');
+            if (dPathKey === secPathKey) return true;
+            if (secPathKey.endsWith(`/${dPathKey}`) || dPathKey.endsWith(`/${secPathKey}`)) return true;
+            const dLeaf = d.titlePath[d.titlePath.length - 1];
+            if (dLeaf && dLeaf === sec.title) return true;
+            return false;
+          }
+          return d.title.includes(sec.title);
+        })
+        .sort((a, b) => {
+          const ka = DIAGRAM_KIND_ORDER[a.kind] ?? 9;
+          const kb = DIAGRAM_KIND_ORDER[b.kind] ?? 9;
+          if (ka !== kb) return ka - kb;
+          return (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+        });
+      for (const d of chapterDiagrams) {
+        pushDiagramBlock(d);
+      }
+
+      // 3) 【功能过程】 list or multi-column table
+      if (sec.displayRows && sec.displayRows.length > 0) {
+        const cols = Object.keys(sec.displayRows[0]);
+        if (cols.length === 1) {
+          const colName = cols[0];
+          const uniqueVals: string[] = [];
+          const seenVal = new Set<string>();
+          for (const r of sec.displayRows) {
+            const val = String(r[colName] ?? '').trim();
+            if (val && !seenVal.has(val)) {
+              seenVal.add(val);
+              uniqueVals.push(val);
+            }
+          }
+          if (uniqueVals.length > 0) {
             children.push(
               new Paragraph({
                 children: [
                   new TextRun({
-                    text: `${idx + 1}) ${val}`,
+                    text: `【${colName}】：`,
+                    bold: true,
                     font: makeRunFont(baseFont, baseAsciiFont),
                     size: baseSize,
-                    ...(baseColor ? { color: baseColor } : {}),
+                    color: baseColor || '0F172A',
                   }),
                 ],
-                spacing: { after: 50, line: bodyLineSpacing },
+                keepNext: true,
+                spacing: { before: 80, after: 40 },
               }),
             );
-          });
-        }
-      } else if (cols.length > 1) {
-        // Multi-column Word table: deduplicate identical rows, prevent row splitting across pages, repeat header on page breaks
-        const seenRowKeys = new Set<string>();
-        const dedupRows: Array<Record<string, string>> = [];
-        for (const r of sec.displayRows) {
-          const k = cols.map((c) => String(r[c] ?? '').trim()).join('\u0001');
-          if (!seenRowKeys.has(k)) {
-            seenRowKeys.add(k);
-            dedupRows.push(r);
-          }
-        }
-
-        const weightForCol = (col: string): number => {
-          if (col === '数据移动类型' || col === 'COSMIC功能点数') return 8;
-          if (col === '数据组' || col === '功能用户') return 14;
-          if (col === '触发条件' || col === '功能过程') return 16;
-          return 22;
-        };
-        const rawWeights = cols.map(weightForCol);
-        const totalWeight = rawWeights.reduce((a, b) => a + b, 0) || 1;
-        const pctWidths = rawWeights.map((w) => Math.max(7, Math.round((w / totalWeight) * 100)));
-
-        const cellMargins = { top: 70, bottom: 70, left: 100, right: 100 };
-        const headerCells = cols.map(
-          (col, ci) =>
-            new TableCell({
-              width: { size: pctWidths[ci], type: WidthType.PERCENTAGE },
-              margins: cellMargins,
-              shading: { type: ShadingType.CLEAR, fill: tableHeaderFill },
-              children: [
+            uniqueVals.forEach((val, idx) => {
+              children.push(
                 new Paragraph({
                   children: [
                     new TextRun({
-                      text: col,
-                      bold: true,
-                      color: tableHeaderTextColor,
+                      text: `${idx + 1}) ${val}`,
                       font: makeRunFont(baseFont, baseAsciiFont),
-                      size: Math.max(16, baseSize - 3),
+                      size: baseSize,
+                      ...(baseColor ? { color: baseColor } : {}),
                     }),
                   ],
+                  spacing: { after: 40, line: Math.min(bodyLineSpacing, 300) },
                 }),
-              ],
-            }),
-        );
-        const bodyRows = dedupRows.map(
-          (r, rIdx) =>
-            new TableRow({
-              cantSplit: true,
-              children: cols.map(
-                (col, ci) =>
-                  new TableCell({
-                    width: { size: pctWidths[ci], type: WidthType.PERCENTAGE },
-                    margins: cellMargins,
-                    shading: rIdx % 2 === 1 ? { type: ShadingType.CLEAR, fill: 'F8FAFC' } : undefined,
+              );
+            });
+          }
+        } else if (cols.length > 1) {
+          const seenRowKeys = new Set<string>();
+          const dedupRows: Array<Record<string, string>> = [];
+          for (const r of sec.displayRows) {
+            const k = cols.map((c) => String(r[c] ?? '').trim()).join('\u0001');
+            if (!seenRowKeys.has(k)) {
+              seenRowKeys.add(k);
+              dedupRows.push(r);
+            }
+          }
+
+          const weightForCol = (col: string): number => {
+            if (col === '数据移动类型' || col === 'COSMIC功能点数') return 8;
+            if (col === '数据组' || col === '功能用户') return 14;
+            if (col === '触发条件' || col === '功能过程') return 16;
+            return 22;
+          };
+          const rawWeights = cols.map(weightForCol);
+          const totalWeight = rawWeights.reduce((a, b) => a + b, 0) || 1;
+          const pctWidths = rawWeights.map((w) => Math.max(7, Math.round((w / totalWeight) * 100)));
+
+          const cellMargins = { top: 70, bottom: 70, left: 100, right: 100 };
+          const headerCells = cols.map(
+            (col, ci) =>
+              new TableCell({
+                width: { size: pctWidths[ci], type: WidthType.PERCENTAGE },
+                margins: cellMargins,
+                shading: { type: ShadingType.CLEAR, fill: tableHeaderFill },
+                children: [
+                  new Paragraph({
                     children: [
-                      new Paragraph({
-                        children: [
-                          new TextRun({
-                            text: String(r[col] ?? ''),
-                            font: makeRunFont(baseFont, baseAsciiFont),
-                            size: Math.max(16, baseSize - 3),
-                            ...(baseColor ? { color: baseColor } : {}),
-                          }),
-                        ],
+                      new TextRun({
+                        text: col,
+                        bold: true,
+                        color: tableHeaderTextColor,
+                        font: makeRunFont(baseFont, baseAsciiFont),
+                        size: Math.max(16, baseSize - 3),
                       }),
                     ],
                   }),
-              ),
+                ],
+              }),
+          );
+          const bodyRows = dedupRows.map(
+            (r, rIdx) =>
+              new TableRow({
+                cantSplit: true,
+                children: cols.map(
+                  (col, ci) =>
+                    new TableCell({
+                      width: { size: pctWidths[ci], type: WidthType.PERCENTAGE },
+                      margins: cellMargins,
+                      shading: rIdx % 2 === 1 ? { type: ShadingType.CLEAR, fill: 'F8FAFC' } : undefined,
+                      children: [
+                        new Paragraph({
+                          children: [
+                            new TextRun({
+                              text: String(r[col] ?? ''),
+                              font: makeRunFont(baseFont, baseAsciiFont),
+                              size: Math.max(16, baseSize - 3),
+                              ...(baseColor ? { color: baseColor } : {}),
+                            }),
+                          ],
+                        }),
+                      ],
+                    }),
+                ),
+              }),
+          );
+          children.push(
+            new Table({
+              width: { size: 100, type: WidthType.PERCENTAGE },
+              borders: {
+                top: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                bottom: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                left: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                right: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                insideHorizontal: { style: BorderStyle.SINGLE, size: 1, color: 'E2E8F0' },
+                insideVertical: { style: BorderStyle.SINGLE, size: 1, color: 'E2E8F0' },
+              },
+              rows: [
+                new TableRow({ tableHeader: true, cantSplit: true, children: headerCells }),
+                ...bodyRows,
+              ],
             }),
-        );
-        children.push(
-          new Table({
-            width: { size: 100, type: WidthType.PERCENTAGE },
-            borders: {
-              top: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
-              bottom: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
-              left: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
-              right: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
-              insideHorizontal: { style: BorderStyle.SINGLE, size: 1, color: 'E2E8F0' },
-              insideVertical: { style: BorderStyle.SINGLE, size: 1, color: 'E2E8F0' },
-            },
-            rows: [
-              new TableRow({ tableHeader: true, cantSplit: true, children: headerCells }),
-              ...bodyRows,
-            ],
-          }),
-        );
+          );
+        }
       }
     }
-  }
 
-  // Append any remaining unmatched diagrams at the end so zero diagrams are ever lost
-  const remainingDiags = allDiagrams.filter((d) => !usedDiagramIds.has(d.diagramId));
-  if (remainingDiags.length > 0) {
-    children.push(
-      new Paragraph({
-        text: '附：系统架构与业务交互设计图',
-        heading: HeadingLevel.HEADING_1,
-        spacing: { before: 280, after: 120 },
-      }),
-    );
+    const remainingDiags = allDiagrams.filter((d) => !usedDiagramIds.has(d.diagramId));
     for (const d of remainingDiags) pushDiagramBlock(d);
+
+    const buildHeadingStyle = (lvl: number, fallbackSize: number, builtinFallbackColor: string) => {
+      const hs = tpl?.headings[lvl];
+      const hFont = hs?.font || baseFont;
+      const hAscii = hs?.asciiFont || baseAsciiFont;
+      const hColor = hs?.color || (hasCustomTemplate ? baseColor || '000000' : builtinFallbackColor);
+      return {
+        run: {
+          font: makeRunFont(hFont, hAscii),
+          size: hs?.size || fallbackSize,
+          color: hColor,
+          bold: hs?.bold !== undefined ? hs.bold : true,
+          ...(hs?.italic !== undefined ? { italics: hs.italic } : {}),
+        },
+        ...(hs?.spacingBefore !== undefined || hs?.spacingAfter !== undefined || hs?.lineSpacing !== undefined
+          ? {
+              paragraph: {
+                spacing: {
+                  ...(hs.spacingBefore !== undefined ? { before: hs.spacingBefore } : {}),
+                  ...(hs.spacingAfter !== undefined ? { after: hs.spacingAfter } : {}),
+                  ...(hs.lineSpacing !== undefined ? { line: Math.min(hs.lineSpacing, 320) } : {}),
+                },
+              },
+            }
+          : {}),
+      };
+    };
+
+    const doc = new Document({
+      styles: {
+        default: {
+          document: {
+            run: {
+              font: makeRunFont(baseFont, baseAsciiFont),
+              size: baseSize,
+              ...(baseColor ? { color: baseColor } : {}),
+            },
+          },
+          title: {
+            run: {
+              font: makeRunFont(tpl?.title.font || baseFont, tpl?.title.asciiFont || baseAsciiFont),
+              size: tpl?.title.size || 44,
+              color: tpl?.title.color || (hasCustomTemplate ? baseColor || '000000' : '0F172A'),
+              bold: tpl?.title.bold !== undefined ? tpl.title.bold : true,
+            },
+          },
+          heading1: buildHeadingStyle(1, 32, '1E3A8A'),
+          heading2: buildHeadingStyle(2, 28, '1D4ED8'),
+          heading3: buildHeadingStyle(3, 24, '1E40AF'),
+          heading4: buildHeadingStyle(4, 22, '334155'),
+          heading5: buildHeadingStyle(5, 21, '334155'),
+        },
+      },
+      sections: [
+        {
+          properties: tpl?.pageMargin ? { page: { margin: tpl.pageMargin } } : undefined,
+          headers: tpl?.headerText
+            ? {
+                default: new Header({
+                  children: [
+                    new Paragraph({
+                      alignment: AlignmentType.RIGHT,
+                      children: [new TextRun({ text: tpl.headerText, size: 18, color: '64748B', font: baseFont })],
+                    }),
+                  ],
+                }),
+              }
+            : undefined,
+          footers: tpl?.footerText
+            ? {
+                default: new Footer({
+                  children: [
+                    new Paragraph({
+                      alignment: AlignmentType.CENTER,
+                      children: [new TextRun({ text: tpl.footerText, size: 18, color: '64748B', font: baseFont })],
+                    }),
+                  ],
+                }),
+              }
+            : undefined,
+          children,
+        },
+      ],
+    });
+    const rawBuf = await Packer.toBuffer(doc);
+    finalDocxBuffer = ensureDocxHeadingOutlineLevels(rawBuf);
   }
 
   const existingReqDocs = readArtifactsManifest(workspaceDir).filter((a) => a.artifactType === 'requirement-docx');
@@ -2051,94 +2199,7 @@ export async function reqExportDocx(
   }
   const outAbs = path.join(outputsDir, fileName);
   const outRel = `outputs/${fileName}`;
-
-  const buildHeadingStyle = (lvl: number, fallbackSize: number, builtinFallbackColor: string) => {
-    const hs = tpl?.headings[lvl];
-    const hFont = hs?.font || baseFont;
-    const hAscii = hs?.asciiFont || baseAsciiFont;
-    // Critical: when a custom template is uploaded, Word/WPS stores black headings as `auto` or omits `<w:color>`.
-    // Never fall back to hardcoded blue for uploaded templates — fall back to template normal color or pure black `000000`!
-    const hColor = hs?.color || (hasCustomTemplate ? baseColor || '000000' : builtinFallbackColor);
-    return {
-      run: {
-        font: makeRunFont(hFont, hAscii),
-        size: hs?.size || fallbackSize,
-        color: hColor,
-        bold: hs?.bold !== undefined ? hs.bold : true,
-        ...(hs?.italic !== undefined ? { italics: hs.italic } : {}),
-      },
-      ...(hs?.spacingBefore !== undefined || hs?.spacingAfter !== undefined || hs?.lineSpacing !== undefined
-        ? {
-            paragraph: {
-              spacing: {
-                ...(hs.spacingBefore !== undefined ? { before: hs.spacingBefore } : {}),
-                ...(hs.spacingAfter !== undefined ? { after: hs.spacingAfter } : {}),
-                ...(hs.lineSpacing !== undefined ? { line: hs.lineSpacing } : {}),
-              },
-            },
-          }
-        : {}),
-    };
-  };
-
-  const doc = new Document({
-    styles: {
-      default: {
-        document: {
-          run: {
-            font: makeRunFont(baseFont, baseAsciiFont),
-            size: baseSize,
-            ...(baseColor ? { color: baseColor } : {}),
-          },
-        },
-        title: {
-          run: {
-            font: makeRunFont(tpl?.title.font || baseFont, tpl?.title.asciiFont || baseAsciiFont),
-            size: tpl?.title.size || 44,
-            color: tpl?.title.color || (hasCustomTemplate ? baseColor || '000000' : '0F172A'),
-            bold: tpl?.title.bold !== undefined ? tpl.title.bold : true,
-          },
-        },
-        heading1: buildHeadingStyle(1, 32, '1E3A8A'),
-        heading2: buildHeadingStyle(2, 28, '1D4ED8'),
-        heading3: buildHeadingStyle(3, 24, '1E40AF'),
-        heading4: buildHeadingStyle(4, 22, '334155'),
-        heading5: buildHeadingStyle(5, 21, '334155'),
-      },
-    },
-    sections: [
-      {
-        properties: tpl?.pageMargin ? { page: { margin: tpl.pageMargin } } : undefined,
-        headers: tpl?.headerText
-          ? {
-              default: new Header({
-                children: [
-                  new Paragraph({
-                    alignment: AlignmentType.RIGHT,
-                    children: [new TextRun({ text: tpl.headerText, size: 18, color: '64748B', font: baseFont })],
-                  }),
-                ],
-              }),
-            }
-          : undefined,
-        footers: tpl?.footerText
-          ? {
-              default: new Footer({
-                children: [
-                  new Paragraph({
-                    alignment: AlignmentType.CENTER,
-                    children: [new TextRun({ text: tpl.footerText, size: 18, color: '64748B', font: baseFont })],
-                  }),
-                ],
-              }),
-            }
-          : undefined,
-        children,
-      },
-    ],
-  });
-  const buf = await Packer.toBuffer(doc);
-  fs.writeFileSync(outAbs, buf);
+  fs.writeFileSync(outAbs, finalDocxBuffer);
 
   const lineage: ArtifactSourceLineage = {
     sourceExcelPath: ctx.sourceExcelPath,

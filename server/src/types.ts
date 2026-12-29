@@ -203,6 +203,9 @@ export interface ReqDocConfigFormSpec {
   generateHeaders: string[];
   displayHeaders: string[];
   targetWordCount: number;
+  startHeadingLevel?: number;
+  autoNumberHeadings?: boolean;
+  includeDocumentTitle?: boolean;
   activeDiagramCount?: number;
   includeDiagrams?: boolean;
 }

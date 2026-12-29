@@ -2149,10 +2149,16 @@ export async function exportCosmicExcel(
         }
       }
 
-      // Clear old data rows if template had more rows than current output
-      const oldRowCount = ws.rowCount;
-      if (oldRowCount >= firstDataRow1) {
-        ws.spliceRows(firstDataRow1, oldRowCount - firstDataRow1 + 1);
+      // Clear ALL old data rows including trailing blank formatted ghost rows (ExcelJS _rows can hold thousands of empty rows)
+      const internalRows: unknown[] | undefined = Array.isArray(worksheetAny._rows)
+        ? worksheetAny._rows
+        : undefined;
+      const maxExistingRow = Math.max(ws.rowCount, internalRows ? internalRows.length : 0);
+      if (maxExistingRow >= firstDataRow1) {
+        ws.spliceRows(firstDataRow1, maxExistingRow - firstDataRow1 + 1);
+      }
+      if (internalRows && internalRows.length >= firstDataRow1) {
+        internalRows.length = firstDataRow1 - 1;
       }
 
       // Write new COSMIC rows
@@ -2187,12 +2193,16 @@ export async function exportCosmicExcel(
           const cell = excelRow.getCell(col.col1);
           cell.value = val;
           const baseStyle = colStyles.get(col.col1);
+          const isHierarchyCol = MERGE_TARGET_HEADERS.has(col.canonicalHeader);
+          const isCenterMetricCol =
+            col.canonicalHeader === '数据移动类型' || col.canonicalHeader === 'COSMIC功能点数';
           if (baseStyle) {
             cell.style = {
               ...JSON.parse(JSON.stringify(baseStyle)),
               alignment: {
                 ...(baseStyle.alignment || {}),
                 vertical: 'middle',
+                ...(isHierarchyCol || isCenterMetricCol ? { horizontal: 'center' } : {}),
                 wrapText: true,
               },
               border: {
@@ -2206,6 +2216,12 @@ export async function exportCosmicExcel(
         }
         dataMatrix.push(matrixRow);
       });
+
+      // Guarantee zero trailing blank ghost rows remain after writing exact output rows
+      const expectedTotalRows = firstDataRow1 + rows.length - 1;
+      if (internalRows && internalRows.length > expectedTotalRows) {
+        internalRows.length = expectedTotalRows;
+      }
 
       // Apply hierarchical vertical cell merges on 子系统 ~ 功能过程
       const mergeColIndices0 = activeCols

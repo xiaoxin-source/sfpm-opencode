@@ -36,7 +36,9 @@ export interface BatchGenerateParams {
   maxBatchReqChars?: number;
   /** 当源表第 2-7 列存在空列（如功能用户或功能用户需求为空）且用户允许 AI 补全时设为 true */
   fillEmptySourceColumns?: boolean;
-  /** 可选附加拆解口径要求（如“每条需求至少拆分为 E+R+W+X 4 个子过程”） */
+  /** 拆解移动类型口径：'full-erwx'（默认，每功能过程完整拆齐 E+R+W+X 4步对齐评审基准）或 'semantic'（按语义 2-4 步） */
+  movementMode?: 'full-erwx' | 'semantic';
+  /** 可选附加拆解口径要求（如“查询类仅拆 E+R+X”） */
   customInstruction?: string;
   /** 是否跳过本地行级增量缓存强制重跑，默认 false */
   bypassCache?: boolean;
@@ -284,6 +286,7 @@ export function validateSingleSequenceItems(
   src: CosmicSourceRow,
   items: SubProcessInputItem[] | undefined,
   fillEmptySourceColumns = false,
+  requireFullErwx = false,
 ): { ok: boolean; errors: string[] } {
   const seq = src.sequenceNumber;
   if (!items || items.length === 0) {
@@ -348,6 +351,14 @@ export function validateSingleSequenceItems(
       }
       seenExact.add(k);
     }
+    if (requireFullErwx) {
+      const missingMoves = (['E', 'R', 'W', 'X'] as const).filter((m) => !seenMoveType.has(m));
+      if (missingMoves.length > 0) {
+        errors.push(
+          `#${seq} 功能过程「${fp}」缺少移动类型 ${missingMoves.join('/')}（当前完整四步口径要求每功能过程拆齐 E+R+W+X 共 4 条子过程）`,
+        );
+      }
+    }
   }
 
   return { ok: errors.length === 0, errors };
@@ -363,8 +374,13 @@ function loadBlueprintIfExists(workspaceDir: string): CosmicBlueprint | null {
   }
 }
 
-function computeBlueprintFingerprint(bp: CosmicBlueprint | null, customInstruction: string): string {
+function computeBlueprintFingerprint(
+  bp: CosmicBlueprint | null,
+  customInstruction: string,
+  movementMode: 'full-erwx' | 'semantic' = 'full-erwx',
+): string {
   const raw = JSON.stringify({
+    mode: movementMode,
     groups: bp ? bp.standardDataGroups.map((g) => g.name.trim()).sort() : [],
     rules: bp ? (bp.granularityRules || []).map((r) => r.trim()) : [],
     custom: customInstruction.trim(),
@@ -381,7 +397,7 @@ export function computeRowCacheKey(
     .map(([k, v]) => [k.trim(), String(v ?? '').trim()] as const)
     .sort((a, b) => a[0].localeCompare(b[0]));
   const payload = JSON.stringify({
-    v: 1,
+    v: 2,
     bp: blueprintFingerprint,
     fill: fillEmptySourceColumns ? 1 : 0,
     data: sortedEntries,
@@ -507,25 +523,49 @@ export class CosmicRowHashCache {
 export function buildBatchSystemPrompt(params: {
   blueprint: CosmicBlueprint | null;
   fillEmptySourceColumns: boolean;
+  movementMode?: 'full-erwx' | 'semantic';
   customInstruction?: string;
 }): string {
   const { blueprint, fillEmptySourceColumns, customInstruction } = params;
+  const movementMode = params.movementMode ?? 'full-erwx';
+
+  const movementRuleLines =
+    movementMode === 'full-erwx'
+      ? [
+          '2. 功能过程完整性与完整四步口径（硬性红线）：每个功能过程名称须贴合业务语义且完整，由外部触发事件启动，【必须完整拆齐 E + R + W + X 共 4 个子过程】，且同一功能过程内每种数据移动类型（E / R / W / X）精确出现 1 次：',
+          '   - E（进入）：接收外部功能用户/上游模块提交的完整业务请求或触发输入；',
+          '   - R（读取）：读取目标业务持久化配置、主数据、局数据或规则数据执行校验/匹配；',
+          '   - W（写入）：持久化保存本次处理/查询/鉴权结果记录、业务状态更新或处理流水；',
+          '   - X（退出）：向接收方功能用户/上游模块返回处理结果、查询应答或结果队列；',
+          '   - 严禁省略 W 或 R，严禁在同一功能过程内出现多个 R、多个 W、多个 E 或多个 X。',
+        ]
+      : [
+          '2. 功能过程完整性与移动类型唯一性（硬性红线）：每个功能过程名称须为动宾结构，由外部触发事件启动，包含 2-4 个子过程：必须含 1 个 E（进入）+ 至少 1 个 R/W/X，且【同一功能过程内每种数据移动类型 E / R / W / X 最多只能出现 1 次】！',
+          '   - 严禁在同一个功能过程内出现多个 R、多个 W、多个 E 或多个 X；',
+          '   - 查询/核验/鉴权类典型为 E + R + X（3 条）；新增/修改/删除/办理类典型为 E + R + W + X（4 条）或 E + W + X（3 条）。',
+        ];
 
   const lines: string[] = [
-    '你是 COSMIC v4.0+ 软件功能规模度量专家。请将输入的每条软件功能需求拆解为标准 COSMIC 数据移动子过程。',
+    '你是 COSMIC v4.0+ 软件功能规模度量专家。请将输入的每条软件功能需求拆解为高质量、评审级标准 COSMIC 数据移动子过程。',
     '',
     '【核心度量铁律】',
     '1. 零漏行：输入的每个 #序号 都必须输出拆解结果。',
-    '2. 功能过程完整性与移动类型唯一性（硬性红线）：每个功能过程名称须为动宾结构，由外部触发事件启动，包含 2-4 个子过程：必须含 1 个 E（进入）+ 至少 1 个 R/W/X，且【同一功能过程内每种数据移动类型 E / R / W / X 最多只能出现 1 次】！',
-    '   - 严禁在同一个功能过程内出现多个 R、多个 W、多个 E 或多个 X（例如严禁 E+R+R+R+X）；',
-    '   - 若业务上确需查询多个实体，请合并为一条综合读取 R 子过程，或拆分为多个独立的功能过程；',
-    '   - 查询/核验/鉴权类典型为 E + R + X（3 条）；新增/修改/删除/办理类典型为 E + R + W + X（4 条）或 E + W + X（3 条）。',
-    '3. 数据移动红线：仅允许 E / R / W / X；纯内存计算/格式校验不单独算移动；同一功能过程内每种类型 E/R/W/X 仅限 1 条，严禁重复计点。',
-    '4. 数据组规范：必须是单一业务概念实体名词（严禁带“表/接口/JSON/报文”等物理后缀，严禁把两个实体用“和/及”拼在一起）；数据属性写 3-6 个关键业务字段，用中文顿号“、”分隔。',
+    ...movementRuleLines,
+    '3. 同模块功能过程名称唯一性（硬性红线）：同一三级模块下的不同需求，其「功能过程」名称必须显式保留协议、省内外、普通短信/长短信等关键业务区分词，严禁不同需求生成相同的「功能过程」名称！',
+    '4. 数据组按子业务域精准命名（严禁跨子业务串味）：',
+    '   - 每个子过程的「数据组」必须是贴合当前子业务与移动方向的单一业务实体（如 `端口白名单鉴权请求`、`端口白名单配置数据`、`端口白名单鉴权结果记录`、`端口白名单鉴权结果反馈`、`EC业务查询结果响应`、`SI订购业务结果队列`、`科学封堵鉴权结果反馈`）；',
+    '   - 严禁把某个子模块的数据组名（如“封堵鉴权结果”）硬套到其他不相关子业务模块（如白名单/EC/SI 查询）上；',
+    '   - 严禁带“表/库表/JSON报文”等物理实现后缀，严禁把两个独立实体用“和/及”硬拼。',
+    '5. 子过程描述与数据属性厚度要求：',
+    '   - 「子过程描述」须饱满具体（约 18-36 字），写明具体的发起/接收对象、业务操作与目标数据对象；',
+    '   - 「数据属性」须写出 **6-10 个** 贴合当前业务领域与通信协议的具象业务字段（中文顿号“、”分隔，如消息流水号、源端口号、目的号码、协议类型、签名内容、生效时间、失效时间、响应码、处理时间等），避免过于笼统单薄。',
   ];
 
   if (blueprint) {
-    lines.push('', '【全表统一领域蓝图与标准数据组词表（请严格优先复用以下标准名称，禁止同义异名）】');
+    lines.push(
+      '',
+      '【全表领域蓝图与参考标准数据组（同一实体优先复用标准名；若蓝图词表未涵盖当前子业务的专属请求/结果实体，请按当前子业务精准命名，严禁跨子业务乱套）】',
+    );
     if (blueprint.domainSummary) {
       lines.push(`系统定位：${blueprint.domainSummary}`);
     }
@@ -560,18 +600,18 @@ export function buildBatchSystemPrompt(params: {
   }
 
   lines.push(
-    '随后每行输出 1 个子过程：`移动类型(E/R/W/X)|子过程描述|数据组|数据属性1、数据属性2、数据属性3`',
+    '随后每行输出 1 个子过程：`移动类型(E/R/W/X)|子过程描述|数据组|数据属性1、数据属性2、...（6-10个）`',
     '（若单条需求确含多个独立功能过程，可为同一 #序号 连续输出多组过程头与子过程）',
     '',
     '【输出示例】',
-    '#101|管理员点击保存按钮|新增登记端口白名单',
+    '#101|行业核心程序发起端口白名单鉴权请求时|处理本地EC通过CMPP20协议下发短信的端口白名单鉴权请求',
     ...(fillEmptySourceColumns
-      ? ['@FILL|功能用户=系统管理员|功能用户需求=支持系统管理员录入并保存企业登记端口白名单信息']
+      ? ['@FILL|功能用户=发起者：行业核心程序；接收者：端口白名单鉴权模块|功能用户需求=行业核心程序向端口白名单鉴权模块发起端口白名单鉴权请求']
       : []),
-    'E|接收新增端口白名单请求参数|端口白名单新增请求|端口号、企业编码、生效日期、申请人',
-    'R|读取登记端口白名单核验是否重复|登记端口白名单|端口号、企业编码、白名单状态',
-    'W|持久化保存新增端口白名单记录|登记端口白名单|端口号、企业编码、生效日期、创建人',
-    'X|返回端口白名单新增处理结果|操作结果响应|状态码、处理结果说明',
+    'E|接收行业核心程序提交的CMPP20端口白名单鉴权请求|端口白名单鉴权请求|鉴权请求标识、消息流水号、EC编码、源端口号、目的号码、协议类型、短信签名内容、请求时间',
+    'R|读取登记端口白名单配置数据执行子端口与签名合法性匹配|端口白名单配置数据|白名单记录标识、EC编码、端口编码、允许短信签名、白名单状态、生效时间、失效时间、配置更新时间',
+    'W|持久化保存本次端口白名单鉴权处理结果与状态记录|端口白名单鉴权结果记录|鉴权结果记录标识、鉴权请求标识、端口编码、鉴权结论、失败原因分类、处理节点标识、处理完成时间',
+    'X|向行业核心程序返回端口白名单鉴权结果与放行结论|端口白名单鉴权结果反馈|鉴权请求标识、响应状态码、端口白名单鉴权结论、允许下发标识、拒绝下发原因、响应时间',
   );
 
   return lines.join('\n');
@@ -654,6 +694,95 @@ export function groupRowsIntoModuleBatches(
 }
 
 const GENERIC_GROUP_SUFFIX_RE = /(?:信息|记录|数据|明细|列表|台账|档案|内容|资料)$/;
+
+/**
+ * 确定性防撞名护栏：若同一末级模块内有多个不同 sequenceNumber 产出了完全相同的「功能过程」名称
+ * （例如「普通短信」与「长短信」都被命名为「发起科学封堵鉴权」），自动结合原始「功能用户需求」
+ * 差异词予以区分，防止下游需求文档按功能过程去重时丢失条目或造成图文矛盾。
+ */
+export function disambiguateSameModuleFunctionalProcesses(
+  items: SubProcessInputItem[],
+  sourceRows: CosmicSourceRow[],
+): number {
+  const srcMap = new Map<number, CosmicSourceRow>();
+  for (const r of sourceRows) {
+    srcMap.set(r.sequenceNumber, r);
+  }
+
+  // Group distinct sequenceNumbers by (leafModulePath, functionalProcess)
+  const bucketMap = new Map<string, Set<number>>();
+  for (const it of items) {
+    const src = srcMap.get(it.sequenceNumber);
+    if (!src) continue;
+    const modKey = [src.data['子系统'], src.data['一级模块'], src.data['二级模块'], src.data['三级模块']]
+      .map((s) => (s || '').trim())
+      .join('||');
+    const fp = (it.functionalProcess || '').trim();
+    if (!fp) continue;
+    const key = `${modKey}:::${fp}`;
+    const seqs = bucketMap.get(key) || new Set<number>();
+    seqs.add(it.sequenceNumber);
+    bucketMap.set(key, seqs);
+  }
+
+  let fixedSeqCount = 0;
+  for (const [key, seqSet] of bucketMap.entries()) {
+    if (seqSet.size <= 1) continue;
+    const origFp = key.split(':::')[1] || '';
+    const seqList = Array.from(seqSet);
+    const furs = seqList.map((seq) => (srcMap.get(seq)?.data['功能用户需求'] || '').trim());
+    // Only disambiguate when the underlying requirements actually differ
+    if (new Set(furs.filter(Boolean)).size <= 1) continue;
+
+    // Compute longest common prefix & suffix among distinct FURs to extract concise differentiating phrase
+    const validFurs = furs.filter(Boolean);
+    let prefixLen = 0;
+    while (
+      validFurs.every((f) => f.length > prefixLen && f[prefixLen] === validFurs[0][prefixLen])
+    ) {
+      prefixLen++;
+    }
+    let suffixLen = 0;
+    while (
+      validFurs.every(
+        (f) =>
+          f.length - suffixLen > prefixLen &&
+          f[f.length - 1 - suffixLen] === validFurs[0][validFurs[0].length - 1 - suffixLen],
+      )
+    ) {
+      suffixLen++;
+    }
+
+    const newFpBySeq = new Map<number, string>();
+    for (let i = 0; i < seqList.length; i++) {
+      const seq = seqList[i];
+      const fur = furs[i];
+      if (!fur) continue;
+      const diffCore = fur.slice(prefixLen, fur.length - suffixLen).trim();
+      let candidate = '';
+      if (diffCore.length >= 2 && diffCore.length <= 18 && !origFp.includes(diffCore)) {
+        candidate = `${origFp}（${diffCore}）`;
+      } else if (fur.length <= 42) {
+        candidate = fur;
+      } else {
+        candidate = `${origFp}（${fur.slice(0, 18)}）`;
+      }
+      if (candidate && candidate !== origFp) {
+        newFpBySeq.set(seq, candidate);
+      }
+    }
+
+    if (newFpBySeq.size > 0) {
+      for (const it of items) {
+        if ((it.functionalProcess || '').trim() === origFp && newFpBySeq.has(it.sequenceNumber)) {
+          it.functionalProcess = newFpBySeq.get(it.sequenceNumber)!;
+        }
+      }
+      fixedSeqCount += newFpBySeq.size;
+    }
+  }
+  return fixedSeqCount;
+}
 
 /**
  * 全表 0-Token 自动同义数据组收敛：
@@ -1062,6 +1191,11 @@ export async function batchGenerateCosmic(
   const maxBatchReqChars = Math.max(400, Math.min(12000, Math.floor(params.maxBatchReqChars ?? 1000)));
   const fillEmptySourceColumns = Boolean(params.fillEmptySourceColumns);
   const customInstruction = (params.customInstruction || '').trim();
+  const explicitSemantic =
+    params.movementMode === 'semantic' ||
+    /(?:只需|仅拆|只拆|按国际标准).*(?:E\+R\+X|2-4|不拆W|不计W)/i.test(customInstruction);
+  const movementMode: 'full-erwx' | 'semantic' = explicitSemantic ? 'semantic' : (params.movementMode ?? 'full-erwx');
+  const requireFullErwx = movementMode === 'full-erwx';
   const bypassCache = Boolean(params.bypassCache);
   const timeoutMs = Math.max(15000, params.requestTimeoutMs ?? 180000);
   const idleTimeoutMs = Math.max(10000, params.idleTimeoutMs ?? 60000);
@@ -1070,7 +1204,7 @@ export async function batchGenerateCosmic(
   const checkAborted = () => isAbortFlagTriggered(abortFlagPath, startedAt);
 
   const blueprint = loadBlueprintIfExists(workspaceDir);
-  const bpFingerprint = computeBlueprintFingerprint(blueprint, customInstruction);
+  const bpFingerprint = computeBlueprintFingerprint(blueprint, customInstruction, movementMode);
   const cachePath = resolveDefaultCacheFilePath(workspaceDir, params.cacheFilePath);
   const rowCache = new CosmicRowHashCache(cachePath);
 
@@ -1091,7 +1225,7 @@ export async function batchGenerateCosmic(
     if (!bypassCache) {
       const cached = rowCache.get(key, row.sequenceNumber);
       if (cached) {
-        const check = validateSingleSequenceItems(row, cached, fillEmptySourceColumns);
+        const check = validateSingleSequenceItems(row, cached, fillEmptySourceColumns, requireFullErwx);
         if (check.ok) {
           acceptedBySeq.set(row.sequenceNumber, cached);
           cacheHitRows++;
@@ -1179,6 +1313,7 @@ export async function batchGenerateCosmic(
     const systemPrompt = buildBatchSystemPrompt({
       blueprint,
       fillEmptySourceColumns,
+      movementMode,
       customInstruction,
     });
 
@@ -1259,7 +1394,7 @@ export async function batchGenerateCosmic(
       const parsedMap = parseCosmicPipeDsl(rawOutput);
       for (const r of chunkRows) {
         const seqItems = parsedMap.get(r.sequenceNumber);
-        const check = validateSingleSequenceItems(r, seqItems, fillEmptySourceColumns);
+        const check = validateSingleSequenceItems(r, seqItems, fillEmptySourceColumns, requireFullErwx);
         if (check.ok && seqItems) {
           acceptValidatedRow(r, seqItems);
           failedMap.delete(r.sequenceNumber);
@@ -1338,7 +1473,7 @@ export async function batchGenerateCosmic(
           const parsedMap = parseCosmicPipeDsl(rawOutput);
           for (const item of chunk) {
             const seqItems = parsedMap.get(item.row.sequenceNumber);
-            const check = validateSingleSequenceItems(item.row, seqItems, fillEmptySourceColumns);
+            const check = validateSingleSequenceItems(item.row, seqItems, fillEmptySourceColumns, requireFullErwx);
             if (check.ok && seqItems) {
               acceptValidatedRow(item.row, seqItems);
               failedMap.delete(item.row.sequenceNumber);
@@ -1388,7 +1523,7 @@ export async function batchGenerateCosmic(
     }
   }
 
-  // Step 4: Assemble all items in deterministic sequence order, auto-normalize synonym data groups, save & validate
+  // Step 4: Assemble all items in deterministic sequence order, disambiguate same-module colliding FPs, auto-normalize synonyms, save & validate
   const allItems: SubProcessInputItem[] = [];
   for (const row of sourceRows) {
     const seqItems = acceptedBySeq.get(row.sequenceNumber);
@@ -1397,6 +1532,7 @@ export async function batchGenerateCosmic(
     }
   }
 
+  disambiguateSameModuleFunctionalProcesses(allItems, sourceRows);
   const normResult = normalizeSynonymDataGroups(allItems, blueprint);
   const saved = saveCosmicRows(workspaceDir, { items: allItems });
   const validation = validateCosmic(workspaceDir);

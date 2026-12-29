@@ -660,6 +660,8 @@ async function uploadFiles(files: File[], customHint = '') {
       latestReqFormCard.reqDocForm.selectedTemplatePath = latestDocx.relativePath;
       const draft = getReqFormDraft(latestReqFormCard);
       draft.useBuiltinTemplate = false;
+      draft.autoNumberHeadings = false;
+      draft.includeDocumentTitle = false;
       if (pendingAttachments.value.length === 0) {
         return;
       }
@@ -724,6 +726,8 @@ async function handleAttachSampleDocx(autoSendReply?: string) {
       latestReqFormCard.reqDocForm.selectedTemplatePath = res.attachment.relativePath;
       const draft = getReqFormDraft(latestReqFormCard);
       draft.useBuiltinTemplate = false;
+      draft.autoNumberHeadings = false;
+      draft.includeDocumentTitle = false;
       return;
     }
     pendingAttachments.value.push(res.attachment);
@@ -755,6 +759,9 @@ interface ReqFormDraft {
   useBuiltinTemplate: boolean;
   levels: ReqFormLevelDraft[];
   displayHeaders: string[];
+  startHeadingLevel: 1 | 2 | 3;
+  autoNumberHeadings: boolean;
+  includeDocumentTitle: boolean;
   includeDiagrams: boolean;
 }
 
@@ -794,6 +801,9 @@ function getReqFormDraft(card: InteractiveOptionCard): ReqFormDraft {
         wordCount: spec.targetWordCount || 250,
       })),
       displayHeaders: [...(spec.displayHeaders || [])],
+      startHeadingLevel: (spec.startHeadingLevel === 2 || spec.startHeadingLevel === 3 ? spec.startHeadingLevel : 1),
+      autoNumberHeadings: spec.autoNumberHeadings !== undefined ? Boolean(spec.autoNumberHeadings) : !spec.hasUploadedTemplate,
+      includeDocumentTitle: spec.includeDocumentTitle !== undefined ? Boolean(spec.includeDocumentTitle) : !spec.hasUploadedTemplate,
       includeDiagrams: Boolean(spec.includeDiagrams),
     };
   }
@@ -887,6 +897,9 @@ async function submitReqDocConfigForm(card: InteractiveOptionCard) {
     levelWordCounts,
     displayHeaders: draft.docMode === 'doc1' ? [...draft.displayHeaders] : [],
     targetWordCount: leafWords,
+    startHeadingLevel: draft.startHeadingLevel,
+    autoNumberHeadings: draft.autoNumberHeadings,
+    includeDocumentTitle: draft.includeDocumentTitle,
     includeDiagrams,
   };
 
@@ -905,7 +918,7 @@ async function submitReqDocConfigForm(card: InteractiveOptionCard) {
     `已确认需求规格说明书生成配置：\n` +
     `- 数据源：${displayExcelName}\n` +
     `- Word 模板：${displayTemplateName}\n` +
-    `- 文档模式：${draft.docMode.toUpperCase()}\n` +
+    `- 文档模式：${draft.docMode.toUpperCase()}｜起始标题：${draft.startHeadingLevel}级标题｜自动编号：${draft.autoNumberHeadings ? '是' : '否'}｜顶部主标题：${draft.includeDocumentTitle ? '是' : '否'}\n` +
     `- 标题与生成开关：${levelSummary}\n` +
     `- 末级展示字段：${draft.displayHeaders.join('、') || '无'}\n` +
     `- 嵌入已有图表：${includeDiagrams ? `是（嵌入本会话已有 ${spec.activeDiagramCount} 张架构图/UML）` : '否（仅导出纯需求规格说明书 Word）'}`;
@@ -2157,6 +2170,39 @@ onUnmounted(() => {
                         @click="toggleChipInList(getReqFormDraft(msg.optionCard).displayHeaders, col)"
                       >
                         {{ col }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- Word Outline & Heading Formatting Controls (aligns with native template / existing doc insertion) -->
+                  <div class="reqform-section">
+                    <div class="reqform-label">Word 标题排版选项（上传模板时默认原包保真，可自由调节）</div>
+                    <div class="reqform-chip-wrap" style="align-items: center; gap: 8px">
+                      <button
+                        v-for="lv in [1, 2, 3] as const"
+                        :key="lv"
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getReqFormDraft(msg.optionCard).startHeadingLevel === lv }"
+                        @click="getReqFormDraft(msg.optionCard).startHeadingLevel = lv"
+                      >
+                        从 {{ lv }} 级标题起步{{ lv === 2 ? '（适配并入大文档）' : '' }}
+                      </button>
+                      <button
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getReqFormDraft(msg.optionCard).autoNumberHeadings }"
+                        @click="getReqFormDraft(msg.optionCard).autoNumberHeadings = !getReqFormDraft(msg.optionCard).autoNumberHeadings"
+                      >
+                        标题自动编号 (1 / 1.1)：{{ getReqFormDraft(msg.optionCard).autoNumberHeadings ? '开' : '关' }}
+                      </button>
+                      <button
+                        type="button"
+                        class="reqform-chip"
+                        :class="{ active: getReqFormDraft(msg.optionCard).includeDocumentTitle }"
+                        @click="getReqFormDraft(msg.optionCard).includeDocumentTitle = !getReqFormDraft(msg.optionCard).includeDocumentTitle"
+                      >
+                        顶部文档大标题：{{ getReqFormDraft(msg.optionCard).includeDocumentTitle ? '开' : '关' }}
                       </button>
                     </div>
                   </div>

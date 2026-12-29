@@ -279,6 +279,11 @@ server.tool(
       .optional()
       .default(false)
       .describe('当源表第 2-7 列存在空列（如功能用户或功能用户需求为空）且用户允许 AI 自动补全时设为 true'),
+    movementMode: z
+      .enum(['full-erwx', 'semantic'])
+      .optional()
+      .default('full-erwx')
+      .describe('移动类型口径：full-erwx（默认，每功能过程完整拆齐 E+R+W+X 共 4 条子过程）或 semantic（按语义拆 2-4 条）'),
     customInstruction: z
       .string()
       .optional()
@@ -291,12 +296,13 @@ server.tool(
         '是否跳过行级增量缓存强制全部重新推理，默认 false。注意：无需等用户说出“缓存”一词！凡是用户表达“这版不满意/全部重新生成/换个写法重拆/拆得太粗重来”等推翻重做意图时，必须自动设为 true。',
       ),
   },
-  async ({ concurrency, batchSize, fillEmptySourceColumns, customInstruction, bypassCache }) => {
+  async ({ concurrency, batchSize, fillEmptySourceColumns, movementMode, customInstruction, bypassCache }) => {
     try {
       const res = await batchGenerateCosmic(workspaceDir, {
         concurrency,
         batchSize,
         fillEmptySourceColumns,
+        movementMode,
         customInstruction,
         bypassCache,
       });
@@ -545,6 +551,21 @@ server.tool(
       .record(z.number().int().min(80).max(1200))
       .optional()
       .describe('可选按标题级别分别指定目标字数，如 { "2": 180, "3": 250 }'),
+    startHeadingLevel: z
+      .number()
+      .int()
+      .min(1)
+      .max(3)
+      .optional()
+      .describe('起始 Word 标题级别：1=从1级标题开始（默认），2=从2级标题开始（适配直接并入现有大文档），3=从3级标题开始'),
+    autoNumberHeadings: z
+      .boolean()
+      .optional()
+      .describe('是否在标题前自动拼接 1 / 1.1 / 1.1.1 编号（上传自定义模板时默认 false，内置模板默认 true）'),
+    includeDocumentTitle: z
+      .boolean()
+      .optional()
+      .describe('是否在文档顶部插入居中文档主标题（上传自定义模板时默认 false，内置模板默认 true）'),
     batchSize: z.number().int().min(2).max(15).optional().default(6).describe('每批章节数，默认 6'),
   },
   async (args) => {
@@ -684,6 +705,9 @@ server.tool(
       .string()
       .optional()
       .describe('可选：指定功能架构图插入的目标章节标题、编号标题或 sectionId（非空时优先插到该章节下）'),
+    startHeadingLevel: z.number().int().min(1).max(3).optional().describe('可选覆盖起始 Word 标题级别（1/2/3）'),
+    autoNumberHeadings: z.boolean().optional().describe('可选覆盖是否自动拼接数字编号'),
+    includeDocumentTitle: z.boolean().optional().describe('可选覆盖是否生成文档顶部主标题'),
     note: z.string().optional().describe('版本备注'),
   },
   async (args) => {

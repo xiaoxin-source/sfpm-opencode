@@ -24,13 +24,15 @@ import {
 import {
   CosmicRowHashCache,
   batchGenerateCosmic,
+  disambiguateSameModuleFunctionalProcesses,
   groupRowsIntoModuleBatches,
   normalizeSynonymDataGroups,
   parseCosmicPipeDsl,
   validateSingleSequenceItems,
 } from '../src/cosmic-batch.js';
 import { batchGenerateDiagrams } from '../src/diagram-batch.js';
-import { renderDiagramToSvg, validateDiagramCode } from '../src/diagram-engine.js';
+import { renderDiagramToSvg, sanitizeHtmlNoEmoji, validateDiagramCode } from '../src/diagram-engine.js';
+import { readZipEntriesAsBuffers } from '../src/docx-template-cloner.js';
 import { KeyedConcurrencyLimiter } from '../src/opencode-bridge.js';
 import { batchGenerateReqSections } from '../src/reqdoc-batch.js';
 import {
@@ -387,20 +389,131 @@ test('2. Requirement Doc (Doc1/Doc2), Diagram Validator, Embed-to-Word & Upstrea
     });
     assert.equal(savedArch.status, 'PASS');
 
+    const ucCode =
+      '@startuml\nleft to right direction\nactor "系统管理员" as A1\nusecase "本地EC前转外省用户CMPP30普通短信科学封堵鉴权" as UC1\nA1 --> UC1\n@enduml';
     const savedUc = picSaveDiagram(tmpWs, {
       diagramId: 'uc_01',
       kind: 'USE_CASE',
-      title: '子端口登记与鉴权用例图',
+      title: '业务功能项_1用例图',
       diagramSyntax: 'plantuml',
-      titlePath: ['行业短信能力中心', '子端口登记与鉴权'],
-      diagramCode:
-        '@startuml\nleft to right direction\nactor "系统管理员" as A1\nusecase "端口白名单鉴权" as UC1\nA1 --> UC1\n@enduml',
+      titlePath: ['行业短信能力中心', '子端口登记与鉴权', '业务功能项_1'],
+      diagramCode: ucCode,
     });
     assert.equal(savedUc.status, 'PASS');
+
+    const seqCode = [
+      '@startuml',
+      'title 业务功能项_1业务时序图',
+      'actor "行业核心程序" as A1',
+      'participant "行业网关" as S1',
+      'participant "结果记录" as DB1',
+      '== 功能过程1，端口白名单鉴权请求处理 ==',
+      'A1 -> S1 : E 接收行业核心程序提交的CMPP20端口白名单鉴权请求',
+      'S1 -> S1 : R 读取登记端口白名单配置执行合法性校验',
+      'S1 -> DB1 : W 保存端口白名单鉴权处理结果记录',
+      'S1 --> A1 : X 返回端口白名单鉴权结果给行业核心程序',
+      '@enduml',
+    ].join('\n');
+    const savedSeq = picSaveDiagram(tmpWs, {
+      diagramId: 'seq_01',
+      kind: 'SEQUENCE',
+      title: '业务功能项_1业务时序图',
+      diagramSyntax: 'plantuml-sequence',
+      titlePath: ['行业短信能力中心', '子端口登记与鉴权', '业务功能项_1'],
+      diagramCode: seqCode,
+    });
+    assert.equal(savedSeq.status, 'PASS');
+
+    // Verify Java review-grade SVG rendering upgrades:
+    // 1) Sequence diagram renders yellow process divider banner, black step circle badges, bottom repeated participants, and zero '...' truncation!
+    const seqSvg = renderDiagramToSvg('plantuml-sequence', seqCode, { hideTitle: true });
+    assert.ok(seqSvg && seqSvg.svg.includes('#fef9c3'), '时序图应渲染功能过程黄色分组横幅');
+    assert.ok(seqSvg!.svg.includes('fill="#0f172a"'), '时序图应渲染黑底白字圆圈步骤序号');
+    assert.ok(!seqSvg!.svg.includes('…'), '时序图精简消息不应被截断为省略号');
+    assert.ok((seqSvg!.svg.match(/行业核心程序/g) || []).length >= 2, '时序图底部应重复渲染参与者框');
+
+    // 2) Use Case SVG respects word boundaries (never splits CMPP30 into CMPP3 / 0)
+    const ucSvg = renderDiagramToSvg('plantuml', ucCode, { hideTitle: true });
+    assert.ok(ucSvg && ucSvg.svg.includes('CMPP30'), '用例图词边界换行不得把 CMPP30 劈成两半');
+
+    // 3) HTML architecture Emoji sanitizer removes tofu-prone Emoji/dingbat symbols
+    assert.equal(sanitizeHtmlNoEmoji('<div>🚀行业网关◇◇◇</div>'), '<div>行业网关</div>');
 
     const pub = await picPublishBundle(tmpWs, { embedIntoRequirementDoc: true, note: '架构图与用例图发布并嵌回Word' });
     assert.equal(pub.diagramArtifact.artifactType, 'diagram-bundle');
     assert.ok(pub.embeddedDocArtifact, '应同步产出含图版需求规格说明书 Word');
+
+    // Verify native template cloning preserves styles.xml outlineLvl AND orders content as:
+    // 顶部【功能架构图】 -> 章节标题 -> 正文(【功能概述】/【功能描述】) -> 【用例图】 -> 【时序图】 -> 【功能过程】
+    const embZip = readZipEntriesAsBuffers(fs.readFileSync(path.join(tmpWs, pub.embeddedDocArtifact!.relativePath)));
+    const embStyles = embZip.get('word/styles.xml')?.toString('utf8') || '';
+    const embDocXml = embZip.get('word/document.xml')?.toString('utf8') || '';
+    assert.ok(embStyles.includes('<w:outlineLvl w:val="0"'), '原生模板克隆导出的 styles.xml 应完整保留 outlineLvl 大纲层级');
+    assert.ok(!embDocXml.includes('总体功能架构设计'), '顶部功能架构图不应伪造多余的一级标题「总体功能架构设计」');
+    const idxArch = embDocXml.indexOf('【功能架构图】');
+    const idxDesc = embDocXml.indexOf('【功能概述】');
+    const idxUc = embDocXml.indexOf('【用例图】');
+    const idxSeq = embDocXml.indexOf('【时序图】');
+    assert.ok(idxArch >= 0 && idxDesc > idxArch, '顶部功能架构图应位于章节正文之前');
+    assert.ok(idxUc > idxDesc && idxSeq > idxUc, '章节内排版应严格遵循 标题 -> 正文 -> 【用例图】 -> 【时序图】');
+
+    // Also verify Doc1 displayRows (【功能过程】) sits right BELOW 【用例图】/【时序图】
+    const secJsonPath = path.join(tmpWs, 'state', 'req_sections.json');
+    const secPayload = JSON.parse(fs.readFileSync(secJsonPath, 'utf8'));
+    const targetSec = secPayload.sections.find((s: any) => s.title === '业务功能项_1');
+    assert.ok(targetSec, '应找到末级章节 业务功能项_1');
+    if (targetSec) {
+      targetSec.content = '【功能描述】：测试子端口登记与鉴权完整业务链路。';
+      targetSec.displayRows = [{ 功能过程: '处理端口白名单鉴权请求' }];
+      fs.writeFileSync(secJsonPath, JSON.stringify(secPayload, null, 2), 'utf8');
+      const doc1Emb = await reqExportDocx(tmpWs, {
+        includeDiagrams: true,
+        startHeadingLevel: 2,
+        note: 'Doc1含图顺序与2级起步验证',
+      });
+      const d1Zip = readZipEntriesAsBuffers(fs.readFileSync(path.join(tmpWs, doc1Emb.relativePath)));
+      const d1Xml = d1Zip.get('word/document.xml')?.toString('utf8') || '';
+      const iDesc = d1Xml.indexOf('【功能描述】');
+      const iUc = d1Xml.indexOf('【用例图】');
+      const iSeq = d1Xml.indexOf('【时序图】');
+      const iProc = d1Xml.indexOf('【功能过程】');
+      assert.ok(
+        iDesc >= 0 && iDesc < iUc && iUc < iSeq && iSeq < iProc,
+        'Doc1 含图章节应严格遵循 标题 -> 【功能描述】 -> 【用例图】 -> 【时序图】 -> 【功能过程】',
+      );
+    }
+
+    // Verify builtin (non-template) mode ALSO gets <w:outlineLvl> injected into styles.xml
+    const ctxBuiltin = JSON.parse(fs.readFileSync(path.join(tmpWs, 'state', 'req_context.json'), 'utf8'));
+    ctxBuiltin.templatePath = 'builtin';
+    fs.writeFileSync(path.join(tmpWs, 'state', 'req_context.json'), JSON.stringify(ctxBuiltin, null, 2), 'utf8');
+    const builtinDocArt = await reqExportDocx(tmpWs, { includeDiagrams: false, note: '内置样式大纲验证' });
+    const builtinZip = readZipEntriesAsBuffers(fs.readFileSync(path.join(tmpWs, builtinDocArt.relativePath)));
+    const builtinStyles = builtinZip.get('word/styles.xml')?.toString('utf8') || '';
+    assert.ok(builtinStyles.includes('<w:outlineLvl w:val="0"'), '内置模板导出的 Heading1 也应具备 outlineLvl=0 以支持 Word 导航窗格');
+
+    // Verify same-module functional process disambiguation prevents Word single-column dedup loss
+    const dummySrcRows = [
+      {
+        sequenceNumber: 1,
+        excelRowNumber: 2,
+        lockedFields: ['子系统', '一级模块', '二级模块', '三级模块', '功能用户', '功能用户需求'],
+        data: { 子系统: '网关', 一级模块: 'M1', 二级模块: 'M2', 三级模块: 'M3', 功能用户: 'A', 功能用户需求: '本地EC发给本省用户CMPP20普通短信科学封堵鉴权' },
+      },
+      {
+        sequenceNumber: 2,
+        excelRowNumber: 3,
+        lockedFields: ['子系统', '一级模块', '二级模块', '三级模块', '功能用户', '功能用户需求'],
+        data: { 子系统: '网关', 一级模块: 'M1', 二级模块: 'M2', 三级模块: 'M3', 功能用户: 'A', 功能用户需求: '本地EC发给本省用户CMPP20长短信科学封堵鉴权' },
+      },
+    ];
+    const collidingItems = [
+      { sequenceNumber: 1, triggerCondition: 'T', functionalProcess: '发起科学封堵鉴权', subProcessDesc: 'D', dataMovementType: 'E', dataGroup: 'G', dataAttributes: 'A', cfp: '1' },
+      { sequenceNumber: 2, triggerCondition: 'T', functionalProcess: '发起科学封堵鉴权', subProcessDesc: 'D', dataMovementType: 'E', dataGroup: 'G', dataAttributes: 'A', cfp: '1' },
+    ];
+    const fixedCnt = disambiguateSameModuleFunctionalProcesses(collidingItems, dummySrcRows);
+    assert.equal(fixedCnt, 2);
+    assert.notEqual(collidingItems[0].functionalProcess, collidingItems[1].functionalProcess, '同模块不同需求不得保留相同功能过程名');
 
     // Now export COSMIC v2 -> workspaceListAssets should detect stale downstream warning!
     await exportCosmicExcel(tmpWs, { note: 'COSMIC v2 修订' });

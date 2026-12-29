@@ -203,41 +203,57 @@ const escapeXml = (value: unknown) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
-const charUnit = (ch: string) => (ch.charCodeAt(0) > 0x2e7f ? 12 : 6.5);
+// Strip Emoji, pictographs, dingbats, and private-use icons that turn into tofu boxes (◇/□) in headless screenshots
+const EMOJI_TOFU_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{25C6}-\u{25C9}\u{E000}-\u{F8FF}\uFE0E\uFE0F]/gu;
 
-function wrapLabelByWidth(value: string, maxWidth: number, maxLines: number): string[] {
-  const chars = Array.from(String(value || '-'));
+export function sanitizeHtmlNoEmoji(html: string): string {
+  return html.replace(EMOJI_TOFU_RE, '');
+}
+
+const charUnit = (ch: string) => (ch.charCodeAt(0) > 0x2e7f ? 12 : 6.6);
+
+/**
+ * 词边界感知的宽度换行器：
+ * - 避免把英文/数字协议词（如 CMPP20、CMPP30、KERNEL、CTRL）从中间劈断成 CMPP3 / 0；
+ * - maxLines 设为 Infinity 或较大值时绝不截断为省略号。
+ */
+function wrapLabelByWidth(value: string, maxWidth: number, maxLines = 4): string[] {
+  const text = String(value || '-').replace(/\\n/g, ' ').replace(/\s+/g, ' ').trim() || '-';
+  // Tokenize into ASCII word runs vs individual CJK/punctuation chars so protocol codes stay intact
+  const tokens = text.match(/[A-Za-z0-9_.-]+|./gu) || ['-'];
+  const tokenWidth = (tok: string) => {
+    let sum = 0;
+    for (const ch of tok) sum += charUnit(ch);
+    return sum;
+  };
+
   const rows: string[] = [];
   let row = '';
   let rowWidth = 0;
-  for (let i = 0; i < chars.length; i++) {
-    const w = charUnit(chars[i]);
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const w = tokenWidth(tok);
     if (row && rowWidth + w > maxWidth) {
-      if (rows.length === maxLines - 1) {
-        rows.push(`${row.slice(0, Math.max(1, row.length - 1))}…`);
+      if (rows.length >= maxLines - 1) {
+        rows.push(`${row.trimEnd().slice(0, Math.max(1, row.trimEnd().length - 1))}…`);
         row = '';
         break;
       }
-      rows.push(row);
-      row = '';
-      rowWidth = 0;
+      rows.push(row.trimEnd());
+      row = tok.trimStart();
+      rowWidth = tokenWidth(row);
+      continue;
     }
-    row += chars[i];
+    row += tok;
     rowWidth += w;
   }
-  if (row) rows.push(row);
-  return rows.slice(0, maxLines);
+  if (row.trim()) rows.push(row.trim());
+  return rows.length > 0 ? rows.slice(0, maxLines) : ['-'];
 }
 
-function svgText(value: string, x: number, y: number, className: string, max = 12, lineHeight = 16): string {
-  const text = String(value || '-');
-  const raw = Array.from({ length: Math.max(1, Math.ceil(text.length / max)) }, (_, idx) =>
-    text.slice(idx * max, (idx + 1) * max),
-  );
-  const values =
-    raw.length > 3
-      ? raw.slice(0, 3).map((line, idx) => (idx === 2 ? `${line.slice(0, Math.max(1, line.length - 1))}…` : line))
-      : raw;
+function svgText(value: string, x: number, y: number, className: string, maxWidthPx = 140, lineHeight = 16, maxLines = 3): string {
+  const values = wrapLabelByWidth(String(value || '-'), maxWidthPx, maxLines);
   const startY = y - ((values.length - 1) * lineHeight) / 2;
   return `<text class="${className}" text-anchor="middle" x="${x}">${values
     .map((line, idx) => `<tspan x="${x}" y="${(startY + idx * lineHeight).toFixed(1)}">${escapeXml(line)}</tspan>`)
@@ -256,7 +272,11 @@ function drawStickActor(cx: number, cy: number, scale = 1): string {
   );
 }
 
-export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { svg: string; width: number; height: number } | null {
+export function renderDiagramToSvg(
+  syntax: DiagramSyntax,
+  rawCode: string,
+  opts: { hideTitle?: boolean } = {},
+): { svg: string; width: number; height: number } | null {
   const code = stripMarkdownCodeFences(rawCode);
   if (!code) return null;
 
@@ -313,14 +333,17 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
 
   // Parse PlantUML
   const titleMatch = code.match(/^\s*title\s+(.+)$/im);
-  const title = titleMatch ? titleMatch[1].trim().replace(/^["'“”]+|["'“”]+$/g, '') : '';
+  const title = opts.hideTitle ? '' : titleMatch ? titleMatch[1].trim().replace(/^["'“”]+|["'“”]+$/g, '') : '';
   const actors: Array<{ alias: string; label: string; type: string }> = [];
   const actorMap = new Map<string, { alias: string; label: string; type: string }>();
   const useCases: Array<{ alias: string; label: string }> = [];
   const ucAliasSet = new Set<string>();
   const ucLinks: Array<{ from: string; to: string; dashed: boolean; label?: string }> = [];
   const messages: Array<{ from: string; to: string; label: string; dashed: boolean }> = [];
-  const regions: Array<{ title: string; start: number }> = [];
+  type SeqEvent =
+    | { kind: 'banner'; text: string; tone: 'process' | 'branch' }
+    | { kind: 'message'; from: string; to: string; label: string; dashed: boolean };
+  const seqEvents: SeqEvent[] = [];
 
   const addActor = (type: string, label: string, alias: string) => {
     if (!actorMap.has(alias)) {
@@ -339,14 +362,29 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
   for (const rawLine of code.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith("'") || /^@(?:start|end)uml/i.test(trimmed)) continue;
+    if (/^(?:autonumber|skinparam|hide\s+footbox|left\s+to\s+right\s+direction|title\s+)/i.test(trimmed)) continue;
+
+    // Divider banner: == 功能过程1，xxx ==
+    const dividerMatch = trimmed.match(/^==\s*(.+?)\s*==$/);
+    if (dividerMatch) {
+      seqEvents.push({ kind: 'banner', text: dividerMatch[1].trim(), tone: 'process' });
+      continue;
+    }
+    // Note over banner: note over A, B : 功能过程1，xxx
+    const noteOverMatch = trimmed.match(/^note\s+over\s+[^:]+:\s*(.+)$/i);
+    if (noteOverMatch) {
+      seqEvents.push({ kind: 'banner', text: noteOverMatch[1].trim(), tone: 'process' });
+      continue;
+    }
 
     const blockStart = trimmed.match(/^(alt|else|opt|loop)\s*(.*)$/i);
     if (blockStart) {
       const kw = blockStart[1].toLowerCase();
       const lbl = blockStart[2]?.trim();
-      regions.push({ title: lbl ? `[${kw}] ${lbl}` : `[${kw}]`, start: messages.length });
+      seqEvents.push({ kind: 'banner', text: lbl ? `[${kw}] ${lbl}` : `[${kw}]`, tone: 'branch' });
       continue;
     }
+    if (/^end$/i.test(trimmed)) continue;
 
     const actorQuoted = trimmed.match(/^(actor|participant|database)\s+"([^"]+)"(?:\s+as\s+([\w-]+))?/i);
     if (actorQuoted) {
@@ -372,15 +410,19 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
     const revMsgWithLabel = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*(<-{1,2}|<\.{1,2})\s*([\w\u4e00-\u9fa5-]+)\s*:\s*(.+)$/);
     if (revMsgWithLabel) {
       const dashed = revMsgWithLabel[2].includes('--') || revMsgWithLabel[2].includes('..');
-      messages.push({ from: revMsgWithLabel[3], to: revMsgWithLabel[1], label: revMsgWithLabel[4].trim(), dashed });
-      ucLinks.push({ from: revMsgWithLabel[3], to: revMsgWithLabel[1], dashed, label: revMsgWithLabel[4].trim() });
+      const m = { from: revMsgWithLabel[3], to: revMsgWithLabel[1], label: revMsgWithLabel[4].trim(), dashed };
+      messages.push(m);
+      seqEvents.push({ kind: 'message', ...m });
+      ucLinks.push({ from: m.from, to: m.to, dashed, label: m.label });
       continue;
     }
     const msgWithLabel = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*((?:-{1,2}|\.{1,2})>)\s*([\w\u4e00-\u9fa5-]+)\s*:\s*(.+)$/);
     if (msgWithLabel) {
       const dashed = msgWithLabel[2].includes('--') || msgWithLabel[2].includes('..');
-      messages.push({ from: msgWithLabel[1], to: msgWithLabel[3], label: msgWithLabel[4].trim(), dashed });
-      ucLinks.push({ from: msgWithLabel[1], to: msgWithLabel[3], dashed, label: msgWithLabel[4].trim() });
+      const m = { from: msgWithLabel[1], to: msgWithLabel[3], label: msgWithLabel[4].trim(), dashed };
+      messages.push(m);
+      seqEvents.push({ kind: 'message', ...m });
+      ucLinks.push({ from: m.from, to: m.to, dashed, label: m.label });
       continue;
     }
     const revSimpleLink = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*(<-{1,2}|<\.{1,2})\s*([\w\u4e00-\u9fa5-]+)$/);
@@ -404,53 +446,129 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
             { alias: 'A1', label: '发起角色', type: 'actor' },
             { alias: 'S1', label: '业务服务', type: 'participant' },
           ];
-    const width = Math.max(920, participants.length * 200);
+    const colGap = participants.length <= 3 ? 270 : participants.length === 4 ? 225 : 205;
+    const padX = 115;
+    const width = Math.max(880, padX * 2 + Math.max(1, participants.length - 1) * colGap + 40);
+    const usableW = width - padX * 2 - 40;
     const positions = new Map(
-      participants.map((p, i) => [p.alias, 130 + i * ((width - 260) / Math.max(participants.length - 1, 1))]),
+      participants.map((p, i) => [p.alias, padX + i * (usableW / Math.max(participants.length - 1, 1))]),
     );
-    const TITLE_H = title ? 34 : 0;
-    const TOP_H = 142 + TITLE_H;
-    const ROW_H = 56;
-    const height = Math.max(300, TOP_H + messages.length * ROW_H + 80);
 
-    const pTop = participants
+    const TITLE_H = title ? 32 : 0;
+    const HEADER_BOTTOM = 94 + TITLE_H;
+    let curY = HEADER_BOTTOM + 26;
+    const eventParts: string[] = [];
+    let stepNum = 0;
+
+    for (const ev of seqEvents) {
+      if (ev.kind === 'banner') {
+        const isProc = ev.tone === 'process';
+        const bannerH = isProc ? 32 : 24;
+        const fill = isProc ? '#fef9c3' : '#f1f5f9';
+        const stroke = isProc ? '#d97706' : '#94a3b8';
+        const txtCol = isProc ? '#854d0e' : '#475569';
+        const bx = 24;
+        const bw = width - 48;
+        const lines = wrapLabelByWidth(ev.text, bw - 36, 2);
+        const effH = Math.max(bannerH, lines.length * 16 + 14);
+        eventParts.push(
+          `<g>` +
+            `<rect x="${bx}" y="${curY}" width="${bw}" height="${effH}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="1.2"/>` +
+            lines
+              .map(
+                (ln, li) =>
+                  `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="${isProc ? 12.5 : 11.5}" font-weight="700" fill="${txtCol}" text-anchor="middle" x="${width / 2}" y="${curY + 20 + li * 16 - (lines.length > 1 ? 4 : 0)}">${escapeXml(ln)}</text>`,
+              )
+              .join('') +
+            `</g>`,
+        );
+        curY += effH + 22;
+        continue;
+      }
+
+      stepNum++;
+      const from = positions.get(ev.from) ?? padX;
+      const to = positions.get(ev.to) ?? width - padX;
+      const cleanLabel = ev.label
+        .replace(/^\d+[\.\)、]\s*/, '')
+        .replace(/\\n/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const dashAttr = ev.dashed ? ' stroke-dasharray="6 4"' : '';
+
+      if (Math.abs(from - to) < 2) {
+        // True PlantUML right-hand self-call loop (e.g. R 读取本地配置/规则)
+        const loopW = 36;
+        const loopH = 22;
+        const maxSelfW = Math.max(150, width - from - loopW - 36);
+        const lines = wrapLabelByWidth(cleanLabel, maxSelfW, 4);
+        const labelBlockH = lines.length * 16;
+        const topY = curY + Math.max(12, labelBlockH - 4);
+        const badgeCx = from + 14;
+        const badgeCy = topY - 12 - (lines.length - 1) * 16;
+        eventParts.push(
+          `<g>` +
+            `<circle cx="${badgeCx}" cy="${badgeCy}" r="9" fill="#0f172a"/>` +
+            `<text font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#ffffff" text-anchor="middle" x="${badgeCx}" y="${badgeCy + 3.5}">${stepNum}</text>` +
+            lines
+              .map(
+                (ln, li) =>
+                  `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12" fill="#1e293b" x="${badgeCx + 15}" y="${badgeCy + 4 + li * 16}">${escapeXml(ln)}</text>`,
+              )
+              .join('') +
+            `<path fill="none" stroke="#1d4ed8" stroke-width="1.8"${dashAttr} d="M ${from} ${topY} L ${from + loopW} ${topY} L ${from + loopW} ${topY + loopH} L ${from} ${topY + loopH}"/>` +
+            `<path fill="none" stroke="#1d4ed8" stroke-width="1.8" d="M ${from} ${topY + loopH} l 8 -5 M ${from} ${topY + loopH} l 8 5"/>` +
+            `</g>`,
+        );
+        curY = topY + loopH + 28;
+      } else {
+        const dir = from < to ? 1 : -1;
+        const spanW = Math.abs(to - from);
+        const availW = Math.max(160, spanW - 44);
+        const lines = wrapLabelByWidth(cleanLabel, availW, 4);
+        const y = curY + lines.length * 16 + 8;
+        const leftX = Math.min(from, to) + 12;
+        const badgeCx = leftX + 9;
+        const firstLineY = y - 10 - (lines.length - 1) * 16;
+        eventParts.push(
+          `<g>` +
+            `<circle cx="${badgeCx}" cy="${firstLineY - 4}" r="9" fill="#0f172a"/>` +
+            `<text font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#ffffff" text-anchor="middle" x="${badgeCx}" y="${firstLineY - 0.5}">${stepNum}</text>` +
+            lines
+              .map(
+                (ln, li) =>
+                  `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12" fill="#1e293b" x="${badgeCx + 15}" y="${firstLineY + li * 16}">${escapeXml(ln)}</text>`,
+              )
+              .join('') +
+            `<line stroke="#1d4ed8" stroke-width="1.8"${dashAttr} x1="${from}" y1="${y}" x2="${to}" y2="${y}"/>` +
+            `<path fill="none" stroke="#1d4ed8" stroke-width="1.8" d="M ${to} ${y} l ${-dir * 8} -5 M ${to} ${y} l ${-dir * 8} 5"/>` +
+            `</g>`,
+        );
+        curY = y + 24;
+      }
+    }
+
+    const FOOTER_TOP = Math.max(HEADER_BOTTOM + 80, curY + 10);
+    const height = FOOTER_TOP + 86;
+
+    const renderParticipantNode = (p: { alias: string; label: string; type: string }, baseTopY: number) => {
+      const x = positions.get(p.alias)!;
+      if (p.type === 'actor') {
+        return `<g>${drawStickActor(x, baseTopY + 26, 0.95)}${svgText(p.label, x, baseTopY + 58, 'label', 120, 14, 2)}</g>`;
+      }
+      const fill = p.type === 'database' ? '#f0fdf4' : '#eef2ff';
+      const stroke = p.type === 'database' ? '#16a34a' : '#818cf8';
+      return `<g><rect fill="${fill}" stroke="${stroke}" stroke-width="1.4" x="${x - 68}" y="${baseTopY + 6}" width="136" height="44" rx="6"/>${svgText(p.label, x, baseTopY + 32, 'label', 122, 14, 2)}</g>`;
+    };
+
+    const lifelines = participants
       .map((p) => {
         const x = positions.get(p.alias)!;
-        const life = `<line stroke="#94a3b8" stroke-dasharray="5 4" x1="${x}" y1="${90 + TITLE_H}" x2="${x}" y2="${height - 46}"/>`;
-        if (p.type === 'actor') {
-          return `<g>${drawStickActor(x, 48 + TITLE_H, 1)}${svgText(p.label, x, 80 + TITLE_H, 'label', 10)}${life}</g>`;
-        }
-        const fill = p.type === 'database' ? '#f0fdf4' : '#eff6ff';
-        const stroke = p.type === 'database' ? '#16a34a' : '#3b82f6';
-        return `<g><rect fill="${fill}" stroke="${stroke}" stroke-width="1.5" x="${x - 66}" y="${22 + TITLE_H}" width="132" height="44" rx="6"/>${svgText(p.label, x, 46 + TITLE_H, 'label', 10)}${life}</g>`;
+        return `<line stroke="#94a3b8" stroke-dasharray="5 4" stroke-width="1.2" x1="${x}" y1="${HEADER_BOTTOM}" x2="${x}" y2="${FOOTER_TOP}"/>`;
       })
       .join('');
-
-    const msgSvg = messages
-      .map((m, idx) => {
-        const from = positions.get(m.from) ?? 130;
-        const to = positions.get(m.to) ?? width - 130;
-        const y = TOP_H + idx * ROW_H;
-        const dir = from <= to ? 1 : -1;
-        const dashAttr = m.dashed ? ' stroke-dasharray="6 4"' : '';
-        const lx = Math.min(from, to) + 18;
-        const maxW = Math.max(90, Math.abs(to - from) - 32);
-        const cleanLabel = m.label.replace(/\\n/g, ' ').replace(/\s+/g, ' ').trim();
-        const lines = wrapLabelByWidth(`${idx + 1}. ${cleanLabel}`, maxW, 2);
-        return (
-          `<g>` +
-          `<line stroke="#1d4ed8" stroke-width="2"${dashAttr} x1="${from}" y1="${y}" x2="${to}" y2="${y}"/>` +
-          `<path fill="none" stroke="#1d4ed8" stroke-width="2" d="M ${to} ${y} l ${-dir * 8} -5 M ${to} ${y} l ${-dir * 8} 5"/>` +
-          lines
-            .map(
-              (ln, li) =>
-                `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12" fill="#1e293b" x="${lx}" y="${y - 8 - (lines.length - 1 - li) * 14}">${escapeXml(ln)}</text>`,
-            )
-            .join('') +
-          `</g>`
-        );
-      })
-      .join('');
+    const pTop = participants.map((p) => renderParticipantNode(p, 16 + TITLE_H)).join('');
+    const pBottom = participants.map((p) => renderParticipantNode(p, FOOTER_TOP + 4)).join('');
 
     const titleEl = title
       ? `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#0f172a" x="${width / 2}" y="26" text-anchor="middle">${escapeXml(title)}</text>`
@@ -463,27 +581,31 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
         .label{font-family:Arial,'Microsoft YaHei',sans-serif;font-size:12px;font-weight:600;fill:#1e293b}
       </style>
       <rect width="100%" height="100%" fill="#ffffff"/>
-      ${titleEl}${pTop}${msgSvg}
+      ${titleEl}${lifelines}${pTop}${eventParts.join('')}${pBottom}
     </svg>`;
     return { svg, width, height };
   }
 
-  // Use-Case Diagram
+  // Use-Case Diagram (Java-aligned crisp layout with wide ovals & word-boundary wrapping)
   const effActors = actors.length > 0 ? actors : [{ alias: 'A1', label: '业务角色', type: 'actor' }];
   const effUcs = useCases.length > 0 ? useCases : [{ alias: 'UC1', label: '核心用例' }];
   const TITLE_H = title ? 34 : 0;
-  const cols = effUcs.length > 6 ? 2 : 1;
+  const cols = effUcs.length > 7 ? 2 : 1;
   const perCol = Math.ceil(effUcs.length / cols);
-  const width = cols === 2 ? 1040 : 820;
-  const height = Math.max(360, perCol * 74 + 110 + TITLE_H);
+  const ovalRx = cols === 2 ? 148 : 195;
+  const ovalRy = 27;
+  const rowPitch = 74;
+  const width = cols === 2 ? 1080 : 900;
+  const height = Math.max(300, perCol * rowPitch + 72 + TITLE_H);
 
   const actorCoords = new Map<string, { x: number; y: number }>();
-  const actorStep = (height - 110 - TITLE_H) / Math.max(1, effActors.length);
+  const actorBandH = Math.max(100, height - 96 - TITLE_H);
+  const actorStep = actorBandH / Math.max(1, effActors.length);
   const actorSvg = effActors
     .map((a, i) => {
-      const y = 85 + TITLE_H + i * actorStep + (effActors.length === 1 ? (height - 190 - TITLE_H) / 2 : 0);
-      actorCoords.set(a.alias, { x: 146, y });
-      return `<g>${drawStickActor(120, y, 1.15)}${svgText(a.label, 120, y + 40, 'label', 10)}</g>`;
+      const y = 66 + TITLE_H + actorStep * (i + 0.5);
+      actorCoords.set(a.alias, { x: 162, y });
+      return `<g>${drawStickActor(132, y, 1.1)}${svgText(a.label, 132, y + 36, 'label', 150, 15, 2)}</g>`;
     })
     .join('');
 
@@ -492,10 +614,10 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
     .map((uc, idx) => {
       const c = Math.floor(idx / perCol);
       const r = idx % perCol;
-      const cx = 460 + c * 330;
-      const cy = 92 + TITLE_H + r * 74;
-      ucCoords.set(uc.alias, { left: cx - 135, right: cx + 135, cx, cy });
-      return `<g><ellipse fill="#eff6ff" stroke="#2563eb" stroke-width="1.6" cx="${cx}" cy="${cy}" rx="135" ry="26"/>${svgText(uc.label, cx, cy + 4, 'uc-label', 15, 14)}</g>`;
+      const cx = (cols === 2 ? 468 : 570) + c * 335;
+      const cy = 66 + TITLE_H + r * rowPitch;
+      ucCoords.set(uc.alias, { left: cx - ovalRx, right: cx + ovalRx, cx, cy });
+      return `<g><ellipse fill="#f8fafc" stroke="#334155" stroke-width="1.5" cx="${cx}" cy="${cy}" rx="${ovalRx}" ry="${ovalRy}"/>${svgText(uc.label, cx, cy + 4, 'uc-label', ovalRx * 1.72, 15, 2)}</g>`;
     })
     .join('');
 
@@ -505,14 +627,13 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
       const aFrom = actorCoords.get(l.from);
       const uTo = ucCoords.get(l.to);
       if (aFrom && uTo) {
-        return `<line stroke="#475569" stroke-width="1.5"${dashAttr} x1="${aFrom.x}" y1="${aFrom.y}" x2="${uTo.left}" y2="${uTo.cy}"/>`;
+        return `<line stroke="#334155" stroke-width="1.4"${dashAttr} x1="${aFrom.x}" y1="${aFrom.y}" x2="${uTo.left}" y2="${uTo.cy}"/>`;
       }
       const uFrom = ucCoords.get(l.from);
       const aTo = actorCoords.get(l.to);
       if (uFrom && aTo) {
-        return `<line stroke="#475569" stroke-width="1.5"${dashAttr} x1="${aTo.x}" y1="${aTo.y}" x2="${uFrom.left}" y2="${uFrom.cy}"/>`;
+        return `<line stroke="#334155" stroke-width="1.4"${dashAttr} x1="${aTo.x}" y1="${aTo.y}" x2="${uFrom.left}" y2="${uFrom.cy}"/>`;
       }
-      // UseCase -> UseCase relationship (e.g. <<include>> / <<extend>>)
       if (uFrom && uTo && l.from !== l.to) {
         const sameCol = Math.abs(uFrom.cx - uTo.cx) < 10;
         const x1 = sameCol ? uFrom.right : uFrom.cx < uTo.cx ? uFrom.right : uFrom.left;
@@ -540,11 +661,10 @@ export function renderDiagramToSvg(syntax: DiagramSyntax, rawCode: string): { sv
       .actor-head{fill:#fff;stroke:#1e293b;stroke-width:1.6}
       .actor-line{fill:none;stroke:#1e293b;stroke-width:2;stroke-linecap:round}
       .label{font-family:Arial,'Microsoft YaHei',sans-serif;font-size:13px;font-weight:600;fill:#1e293b}
-      .uc-label{font-family:Arial,'Microsoft YaHei',sans-serif;font-size:12px;fill:#1e3a8a}
+      .uc-label{font-family:Arial,'Microsoft YaHei',sans-serif;font-size:12.5px;fill:#0f172a}
     </style>
     <rect width="100%" height="100%" fill="#ffffff"/>
     ${titleEl}
-    <rect fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="6 4" x="275" y="${44 + TITLE_H}" width="${width - 305}" height="${height - 68 - TITLE_H}" rx="10"/>
     ${linkSvg}${actorSvg}${ucSvg}
   </svg>`;
 
@@ -584,15 +704,16 @@ function buildDiagramHtmlPayload(
   let viewportH = 720;
 
   if (diagram.diagramSyntax === 'html') {
-    const raw = stripMarkdownCodeFences(diagram.diagramCode);
+    const raw = sanitizeHtmlNoEmoji(stripMarkdownCodeFences(diagram.diagramCode));
     htmlContent = /<html\b/i.test(raw)
       ? raw
       : `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><style>html,body{margin:0;padding:0;background:#fff;overflow:hidden;}</style></head><body>${raw}</body></html>`;
   } else {
-    const renderedSvg = renderDiagramToSvg(diagram.diagramSyntax, diagram.diagramCode);
+    // Hide duplicate internal title in Word-embedded PNGs since Word already prints clean 【用例图】/【时序图】 label
+    const renderedSvg = renderDiagramToSvg(diagram.diagramSyntax, diagram.diagramCode, { hideTitle: true });
     if (!renderedSvg) return null;
     viewportW = Math.max(600, renderedSvg.width);
-    viewportH = Math.max(320, renderedSvg.height);
+    viewportH = Math.max(280, renderedSvg.height);
     htmlContent = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><style>html,body{margin:0;padding:0;background:#fff;overflow:hidden;}</style></head><body>${renderedSvg.svg}</body></html>`;
   }
   return { htmlContent, viewportW, viewportH };
@@ -601,7 +722,7 @@ function buildDiagramHtmlPayload(
 function computeDiagramPngHash(diagram: Pick<DiagramItemRecord, 'diagramSyntax' | 'diagramCode'>): string {
   return crypto
     .createHash('sha256')
-    .update(`v2|${diagram.diagramSyntax}|${stripMarkdownCodeFences(diagram.diagramCode)}`)
+    .update(`v3|${diagram.diagramSyntax}|${stripMarkdownCodeFences(diagram.diagramCode)}`)
     .digest('hex')
     .slice(0, 24);
 }
