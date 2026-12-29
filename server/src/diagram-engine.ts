@@ -341,8 +341,13 @@ export function renderDiagramToSvg(
   const ucLinks: Array<{ from: string; to: string; dashed: boolean; label?: string }> = [];
   const messages: Array<{ from: string; to: string; label: string; dashed: boolean }> = [];
   type SeqEvent =
-    | { kind: 'banner'; text: string; tone: 'process' | 'branch' }
-    | { kind: 'message'; from: string; to: string; label: string; dashed: boolean };
+    | { kind: 'divider'; text: string }
+    | { kind: 'frame_open'; keyword: string; label: string }
+    | { kind: 'frame_else'; label: string }
+    | { kind: 'frame_end' }
+    | { kind: 'activate'; alias: string }
+    | { kind: 'deactivate'; alias: string }
+    | { kind: 'message'; from: string; to: string; label: string; dashed: boolean; activateTarget?: boolean; deactivateSource?: boolean };
   const seqEvents: SeqEvent[] = [];
 
   const addActor = (type: string, label: string, alias: string) => {
@@ -364,27 +369,46 @@ export function renderDiagramToSvg(
     if (!trimmed || trimmed.startsWith("'") || /^@(?:start|end)uml/i.test(trimmed)) continue;
     if (/^(?:autonumber|skinparam|hide\s+footbox|left\s+to\s+right\s+direction|title\s+)/i.test(trimmed)) continue;
 
-    // Divider banner: == 功能过程1，xxx ==
+    // Divider: == 阶段 ==
     const dividerMatch = trimmed.match(/^==\s*(.+?)\s*==$/);
     if (dividerMatch) {
-      seqEvents.push({ kind: 'banner', text: dividerMatch[1].trim(), tone: 'process' });
+      seqEvents.push({ kind: 'divider', text: dividerMatch[1].trim() });
       continue;
     }
-    // Note over banner: note over A, B : 功能过程1，xxx
+    // Note over: note over A, B : xxx
     const noteOverMatch = trimmed.match(/^note\s+over\s+[^:]+:\s*(.+)$/i);
     if (noteOverMatch) {
-      seqEvents.push({ kind: 'banner', text: noteOverMatch[1].trim(), tone: 'process' });
+      seqEvents.push({ kind: 'divider', text: noteOverMatch[1].trim() });
       continue;
     }
-
-    const blockStart = trimmed.match(/^(alt|else|opt|loop)\s*(.*)$/i);
-    if (blockStart) {
-      const kw = blockStart[1].toLowerCase();
-      const lbl = blockStart[2]?.trim();
-      seqEvents.push({ kind: 'banner', text: lbl ? `[${kw}] ${lbl}` : `[${kw}]`, tone: 'branch' });
+    // Activation bar directives: activate S1 / deactivate S1
+    const actMatch = trimmed.match(/^(activate|deactivate)\s+([\w\u4e00-\u9fa5-]+)\b/i);
+    if (actMatch) {
+      seqEvents.push({
+        kind: actMatch[1].toLowerCase() === 'activate' ? 'activate' : 'deactivate',
+        alias: actMatch[2],
+      });
       continue;
     }
-    if (/^end$/i.test(trimmed)) continue;
+    // Combined Fragment Frames: alt / opt / loop / par / break / critical / group / else / end
+    const frameOpen = trimmed.match(/^(alt|opt|loop|par|break|critical|group)\b\s*(.*)$/i);
+    if (frameOpen) {
+      seqEvents.push({
+        kind: 'frame_open',
+        keyword: frameOpen[1].toLowerCase(),
+        label: (frameOpen[2] || '').trim(),
+      });
+      continue;
+    }
+    const frameElse = trimmed.match(/^else\b\s*(.*)$/i);
+    if (frameElse) {
+      seqEvents.push({ kind: 'frame_else', label: (frameElse[1] || '').trim() });
+      continue;
+    }
+    if (/^end$/i.test(trimmed)) {
+      seqEvents.push({ kind: 'frame_end' });
+      continue;
+    }
 
     const actorQuoted = trimmed.match(/^(actor|participant|database)\s+"([^"]+)"(?:\s+as\s+([\w-]+))?/i);
     if (actorQuoted) {
@@ -407,21 +431,31 @@ export function renderDiagramToSvg(
       continue;
     }
     // Reverse arrow with label: A <-- B : msg or A <- B : msg
-    const revMsgWithLabel = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*(<-{1,2}|<\.{1,2})\s*([\w\u4e00-\u9fa5-]+)\s*:\s*(.+)$/);
+    const revMsgWithLabel = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*(<-{1,2}|<\.{1,2})\s*([\w\u4e00-\u9fa5-]+)\s*(?:(\+\+|--))?\s*:\s*(.+)$/);
     if (revMsgWithLabel) {
       const dashed = revMsgWithLabel[2].includes('--') || revMsgWithLabel[2].includes('..');
-      const m = { from: revMsgWithLabel[3], to: revMsgWithLabel[1], label: revMsgWithLabel[4].trim(), dashed };
+      const m = { from: revMsgWithLabel[3], to: revMsgWithLabel[1], label: revMsgWithLabel[5].trim(), dashed };
       messages.push(m);
-      seqEvents.push({ kind: 'message', ...m });
+      seqEvents.push({
+        kind: 'message',
+        ...m,
+        activateTarget: revMsgWithLabel[4] === '++',
+        deactivateSource: revMsgWithLabel[4] === '--',
+      });
       ucLinks.push({ from: m.from, to: m.to, dashed, label: m.label });
       continue;
     }
-    const msgWithLabel = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*((?:-{1,2}|\.{1,2})>)\s*([\w\u4e00-\u9fa5-]+)\s*:\s*(.+)$/);
+    const msgWithLabel = trimmed.match(/^([\w\u4e00-\u9fa5-]+)\s*((?:-{1,2}|\.{1,2})>)\s*([\w\u4e00-\u9fa5-]+)\s*(?:(\+\+|--))?\s*:\s*(.+)$/);
     if (msgWithLabel) {
       const dashed = msgWithLabel[2].includes('--') || msgWithLabel[2].includes('..');
-      const m = { from: msgWithLabel[1], to: msgWithLabel[3], label: msgWithLabel[4].trim(), dashed };
+      const m = { from: msgWithLabel[1], to: msgWithLabel[3], label: msgWithLabel[5].trim(), dashed };
       messages.push(m);
-      seqEvents.push({ kind: 'message', ...m });
+      seqEvents.push({
+        kind: 'message',
+        ...m,
+        activateTarget: msgWithLabel[4] === '++',
+        deactivateSource: msgWithLabel[4] === '--',
+      });
       ucLinks.push({ from: m.from, to: m.to, dashed, label: m.label });
       continue;
     }
@@ -446,127 +480,309 @@ export function renderDiagramToSvg(
             { alias: 'A1', label: '发起角色', type: 'actor' },
             { alias: 'S1', label: '业务服务', type: 'participant' },
           ];
-    const colGap = participants.length <= 3 ? 270 : participants.length === 4 ? 225 : 205;
-    const padX = 115;
-    const width = Math.max(880, padX * 2 + Math.max(1, participants.length - 1) * colGap + 40);
-    const usableW = width - padX * 2 - 40;
+    const lastAlias = participants[participants.length - 1]?.alias;
+    const hasRightmostSelfCall = Boolean(
+      lastAlias &&
+        seqEvents.some((ev) => ev.kind === 'message' && ev.from === lastAlias && ev.to === lastAlias),
+    );
+    const colGap = participants.length <= 3 ? 255 : participants.length === 4 ? 215 : participants.length === 5 ? 188 : 168;
+    const padX = 96;
+    const rightExtra = hasRightmostSelfCall ? 110 : 0;
+    const width = Math.max(820, padX * 2 + Math.max(1, participants.length - 1) * colGap + 36 + rightExtra);
+    const usableW = width - padX * 2 - 20 - rightExtra;
     const positions = new Map(
-      participants.map((p, i) => [p.alias, padX + i * (usableW / Math.max(participants.length - 1, 1))]),
+      participants.map((p, i) => [p.alias, padX + 10 + i * (usableW / Math.max(participants.length - 1, 1))]),
     );
 
     const TITLE_H = title ? 32 : 0;
     const HEADER_BOTTOM = 94 + TITLE_H;
-    let curY = HEADER_BOTTOM + 26;
-    const eventParts: string[] = [];
+    let curY = HEADER_BOTTOM + 18;
+    let lastMessageY = HEADER_BOTTOM + 24;
     let stepNum = 0;
 
-    for (const ev of seqEvents) {
-      if (ev.kind === 'banner') {
-        const isProc = ev.tone === 'process';
-        const bannerH = isProc ? 32 : 24;
-        const fill = isProc ? '#fef9c3' : '#f1f5f9';
-        const stroke = isProc ? '#d97706' : '#94a3b8';
-        const txtCol = isProc ? '#854d0e' : '#475569';
-        const bx = 24;
-        const bw = width - 48;
+    interface FrameBox {
+      keyword: string;
+      label: string;
+      startY: number;
+      dividers: Array<{ y: number; label: string }>;
+      endY: number;
+      depth: number;
+    }
+    const openFrames: FrameBox[] = [];
+    const completedFrames: FrameBox[] = [];
+
+    interface ActivationSpan {
+      alias: string;
+      startY: number;
+      endY: number;
+      depth: number;
+    }
+    const activeStacks = new Map<string, Array<{ startY: number; depth: number }>>();
+    const activationSpans: ActivationSpan[] = [];
+
+    const openActivation = (alias: string, startY: number) => {
+      if (!positions.has(alias)) return;
+      const stack = activeStacks.get(alias) || [];
+      stack.push({ startY, depth: stack.length });
+      activeStacks.set(alias, stack);
+    };
+    const closeActivation = (alias: string, endY: number) => {
+      const stack = activeStacks.get(alias);
+      if (!stack || stack.length === 0) return;
+      const popped = stack.pop()!;
+      activationSpans.push({
+        alias,
+        startY: popped.startY,
+        endY: Math.max(popped.startY + 14, endY),
+        depth: popped.depth,
+      });
+    };
+    const isActive = (alias: string) => (activeStacks.get(alias)?.length || 0) > 0;
+
+    const msgParts: string[] = [];
+
+    for (let evIdx = 0; evIdx < seqEvents.length; evIdx++) {
+      const ev = seqEvents[evIdx];
+
+      if (ev.kind === 'activate') {
+        openActivation(ev.alias, lastMessageY);
+        continue;
+      }
+      if (ev.kind === 'deactivate') {
+        closeActivation(ev.alias, lastMessageY);
+        continue;
+      }
+      if (ev.kind === 'frame_open') {
+        const frame: FrameBox = {
+          keyword: ev.keyword,
+          label: ev.label,
+          startY: curY,
+          dividers: [],
+          endY: curY + 48,
+          depth: openFrames.length,
+        };
+        openFrames.push(frame);
+        curY += 36;
+        continue;
+      }
+      if (ev.kind === 'frame_else') {
+        const top = openFrames[openFrames.length - 1];
+        if (top) {
+          top.dividers.push({ y: curY + 2, label: ev.label });
+          curY += 28;
+        }
+        continue;
+      }
+      if (ev.kind === 'frame_end') {
+        const closed = openFrames.pop();
+        if (closed) {
+          closed.endY = Math.max(closed.startY + 42, curY + 6);
+          completedFrames.push(closed);
+          curY = closed.endY + 18;
+        }
+        continue;
+      }
+      if (ev.kind === 'divider') {
+        const bx = 26;
+        const bw = width - 52;
         const lines = wrapLabelByWidth(ev.text, bw - 36, 2);
-        const effH = Math.max(bannerH, lines.length * 16 + 14);
-        eventParts.push(
+        const effH = Math.max(28, lines.length * 16 + 10);
+        msgParts.push(
           `<g>` +
-            `<rect x="${bx}" y="${curY}" width="${bw}" height="${effH}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="1.2"/>` +
+            `<rect x="${bx}" y="${curY}" width="${bw}" height="${effH}" rx="4" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.1"/>` +
             lines
               .map(
                 (ln, li) =>
-                  `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="${isProc ? 12.5 : 11.5}" font-weight="700" fill="${txtCol}" text-anchor="middle" x="${width / 2}" y="${curY + 20 + li * 16 - (lines.length > 1 ? 4 : 0)}">${escapeXml(ln)}</text>`,
+                  `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12" font-weight="700" fill="#334155" text-anchor="middle" x="${width / 2}" y="${curY + 18 + li * 16 - (lines.length > 1 ? 4 : 0)}">${escapeXml(ln)}</text>`,
               )
               .join('') +
             `</g>`,
         );
-        curY += effH + 22;
+        curY += effH + 16;
         continue;
       }
 
+      // Message arrow
       stepNum++;
-      const from = positions.get(ev.from) ?? padX;
-      const to = positions.get(ev.to) ?? width - padX;
+      const rawFrom = positions.get(ev.from) ?? padX + 10;
+      const rawTo = positions.get(ev.to) ?? width - padX - 10;
       const cleanLabel = ev.label
         .replace(/^\d+[\.\)、]\s*/, '')
         .replace(/\\n/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
-      const dashAttr = ev.dashed ? ' stroke-dasharray="6 4"' : '';
+      const dashAttr = ev.dashed ? ' stroke-dasharray="5 3"' : '';
 
-      if (Math.abs(from - to) < 2) {
-        // True PlantUML right-hand self-call loop (e.g. R 读取本地配置/规则)
-        const loopW = 36;
-        const loopH = 22;
-        const maxSelfW = Math.max(150, width - from - loopW - 36);
-        const lines = wrapLabelByWidth(cleanLabel, maxSelfW, 4);
-        const labelBlockH = lines.length * 16;
-        const topY = curY + Math.max(12, labelBlockH - 4);
-        const badgeCx = from + 14;
-        const badgeCy = topY - 12 - (lines.length - 1) * 16;
-        eventParts.push(
+      const nextEv = seqEvents[evIdx + 1];
+      const willActivateTarget = ev.activateTarget || (nextEv?.kind === 'activate' && nextEv.alias === ev.to);
+      const fromActive = isActive(ev.from);
+      const toActive = isActive(ev.to) || willActivateTarget;
+
+      if (Math.abs(rawFrom - rawTo) < 2) {
+        const barOffset = fromActive ? 5 : 0;
+        const xBase = rawFrom + barOffset;
+        const loopW = 34;
+        const loopH = 20;
+        const maxSelfW = Math.max(150, width - xBase - loopW - 28);
+        const lines = wrapLabelByWidth(`${stepNum} ${cleanLabel}`, maxSelfW, 4);
+        const topY = curY + lines.length * 16 + 4;
+        const firstLineY = topY - 6 - (lines.length - 1) * 16;
+        msgParts.push(
           `<g>` +
-            `<circle cx="${badgeCx}" cy="${badgeCy}" r="9" fill="#0f172a"/>` +
-            `<text font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#ffffff" text-anchor="middle" x="${badgeCx}" y="${badgeCy + 3.5}">${stepNum}</text>` +
             lines
-              .map(
-                (ln, li) =>
-                  `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12" fill="#1e293b" x="${badgeCx + 15}" y="${badgeCy + 4 + li * 16}">${escapeXml(ln)}</text>`,
-              )
+              .map((ln, li) => {
+                if (li === 0 && ln.startsWith(`${stepNum} `)) {
+                  const rest = ln.slice(String(stepNum).length + 1);
+                  return `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12.5" fill="#0f172a" x="${xBase + 8}" y="${firstLineY}"><tspan font-weight="700">${stepNum}</tspan> ${escapeXml(rest)}</text>`;
+                }
+                return `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12.5" fill="#0f172a" x="${xBase + 8}" y="${firstLineY + li * 16}">${escapeXml(ln)}</text>`;
+              })
               .join('') +
-            `<path fill="none" stroke="#1d4ed8" stroke-width="1.8"${dashAttr} d="M ${from} ${topY} L ${from + loopW} ${topY} L ${from + loopW} ${topY + loopH} L ${from} ${topY + loopH}"/>` +
-            `<path fill="none" stroke="#1d4ed8" stroke-width="1.8" d="M ${from} ${topY + loopH} l 8 -5 M ${from} ${topY + loopH} l 8 5"/>` +
+            `<path fill="none" stroke="#0f172a" stroke-width="1.4"${dashAttr} d="M ${xBase} ${topY} L ${xBase + loopW} ${topY} L ${xBase + loopW} ${topY + loopH} L ${xBase} ${topY + loopH}"/>` +
+            `<polygon points="${xBase},${topY + loopH} ${xBase + 10},${topY + loopH - 4.5} ${xBase + 7},${topY + loopH} ${xBase + 10},${topY + loopH + 4.5}" fill="#0f172a"/>` +
             `</g>`,
         );
-        curY = topY + loopH + 28;
+        lastMessageY = topY;
+        if (ev.activateTarget) openActivation(ev.to, topY);
+        if (ev.deactivateSource) closeActivation(ev.from, topY + loopH);
+        curY = topY + loopH + 20;
       } else {
-        const dir = from < to ? 1 : -1;
-        const spanW = Math.abs(to - from);
-        const availW = Math.max(160, spanW - 44);
-        const lines = wrapLabelByWidth(cleanLabel, availW, 4);
-        const y = curY + lines.length * 16 + 8;
-        const leftX = Math.min(from, to) + 12;
-        const badgeCx = leftX + 9;
-        const firstLineY = y - 10 - (lines.length - 1) * 16;
-        eventParts.push(
+        const dir = rawFrom < rawTo ? 1 : -1;
+        const x1 = rawFrom + (fromActive ? dir * 5 : 0);
+        const x2 = rawTo - (toActive ? dir * 5 : 0);
+        const spanW = Math.abs(x2 - x1);
+        const availW = Math.max(135, spanW - 18);
+        const lines = wrapLabelByWidth(`${stepNum} ${cleanLabel}`, availW, 4);
+        const y = curY + lines.length * 16 + 6;
+        const leftX = Math.min(x1, x2) + 8;
+        const firstLineY = y - 7 - (lines.length - 1) * 16;
+        msgParts.push(
           `<g>` +
-            `<circle cx="${badgeCx}" cy="${firstLineY - 4}" r="9" fill="#0f172a"/>` +
-            `<text font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#ffffff" text-anchor="middle" x="${badgeCx}" y="${firstLineY - 0.5}">${stepNum}</text>` +
             lines
-              .map(
-                (ln, li) =>
-                  `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12" fill="#1e293b" x="${badgeCx + 15}" y="${firstLineY + li * 16}">${escapeXml(ln)}</text>`,
-              )
+              .map((ln, li) => {
+                if (li === 0 && ln.startsWith(`${stepNum} `)) {
+                  const rest = ln.slice(String(stepNum).length + 1);
+                  return `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12.5" fill="#0f172a" x="${leftX}" y="${firstLineY}"><tspan font-weight="700">${stepNum}</tspan> ${escapeXml(rest)}</text>`;
+                }
+                return `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12.5" fill="#0f172a" x="${leftX}" y="${firstLineY + li * 16}">${escapeXml(ln)}</text>`;
+              })
               .join('') +
-            `<line stroke="#1d4ed8" stroke-width="1.8"${dashAttr} x1="${from}" y1="${y}" x2="${to}" y2="${y}"/>` +
-            `<path fill="none" stroke="#1d4ed8" stroke-width="1.8" d="M ${to} ${y} l ${-dir * 8} -5 M ${to} ${y} l ${-dir * 8} 5"/>` +
+            `<line stroke="#0f172a" stroke-width="1.4"${dashAttr} x1="${x1}" y1="${y}" x2="${x2 - dir * 5}" y2="${y}"/>` +
+            `<polygon points="${x2},${y} ${x2 - dir * 10},${y - 4.5} ${x2 - dir * 7},${y} ${x2 - dir * 10},${y + 4.5}" fill="#0f172a"/>` +
             `</g>`,
         );
-        curY = y + 24;
+        lastMessageY = y;
+        if (ev.activateTarget) openActivation(ev.to, y);
+        if (ev.deactivateSource) closeActivation(ev.from, y);
+        curY = y + 18;
       }
     }
 
-    const FOOTER_TOP = Math.max(HEADER_BOTTOM + 80, curY + 10);
-    const height = FOOTER_TOP + 86;
+    // Close any unclosed frames or activation bars gracefully
+    while (openFrames.length > 0) {
+      const f = openFrames.pop()!;
+      f.endY = Math.max(f.startY + 42, curY + 6);
+      completedFrames.push(f);
+      curY = f.endY + 14;
+    }
+    for (const [alias, stack] of activeStacks.entries()) {
+      while (stack.length > 0) {
+        const popped = stack.pop()!;
+        activationSpans.push({
+          alias,
+          startY: popped.startY,
+          endY: Math.max(popped.startY + 14, lastMessageY + 6),
+          depth: popped.depth,
+        });
+      }
+    }
+
+    const FOOTER_TOP = Math.max(HEADER_BOTTOM + 72, curY + 12);
+    const height = FOOTER_TOP + 88;
+
+    const drawDatabaseCylinder = (cx: number, topY: number, label: string) => {
+      const rx = 24;
+      const ry = 7.5;
+      const bodyTop = topY + 10;
+      const bodyBot = topY + 38;
+      return (
+        `<g>` +
+        `<path d="M ${cx - rx} ${bodyTop} L ${cx - rx} ${bodyBot} A ${rx} ${ry} 0 0 0 ${cx + rx} ${bodyBot} L ${cx + rx} ${bodyTop} Z" fill="#e2e8f0" stroke="#334155" stroke-width="1.4"/>` +
+        `<ellipse cx="${cx}" cy="${bodyTop}" rx="${rx}" ry="${ry}" fill="#f1f5f9" stroke="#334155" stroke-width="1.4"/>` +
+        svgText(label, cx, topY + 58, 'label', 124, 14, 2) +
+        `</g>`
+      );
+    };
 
     const renderParticipantNode = (p: { alias: string; label: string; type: string }, baseTopY: number) => {
       const x = positions.get(p.alias)!;
       if (p.type === 'actor') {
         return `<g>${drawStickActor(x, baseTopY + 26, 0.95)}${svgText(p.label, x, baseTopY + 58, 'label', 120, 14, 2)}</g>`;
       }
-      const fill = p.type === 'database' ? '#f0fdf4' : '#eef2ff';
-      const stroke = p.type === 'database' ? '#16a34a' : '#818cf8';
-      return `<g><rect fill="${fill}" stroke="${stroke}" stroke-width="1.4" x="${x - 68}" y="${baseTopY + 6}" width="136" height="44" rx="6"/>${svgText(p.label, x, baseTopY + 32, 'label', 122, 14, 2)}</g>`;
+      if (p.type === 'database') {
+        return drawDatabaseCylinder(x, baseTopY, p.label);
+      }
+      const boxW = Math.min(144, Math.max(106, p.label.length * 13 + 26));
+      return `<g><rect fill="#f1f5f9" stroke="#475569" stroke-width="1.4" x="${x - boxW / 2}" y="${baseTopY + 12}" width="${boxW}" height="38" rx="3"/>${svgText(p.label, x, baseTopY + 35, 'label', boxW - 14, 14, 2)}</g>`;
     };
+
+    // Combined Fragment frames (behind activation bars & arrows, with subtle top-branch tint & pentagon tab)
+    const frameBgParts: string[] = [];
+    const frameBorderParts: string[] = [];
+    for (const f of completedFrames) {
+      const inset = 16 + f.depth * 10;
+      const fx = inset;
+      const fw = width - inset * 2;
+      const fh = f.endY - f.startY;
+      const firstBandEndY = f.dividers.length > 0 ? f.dividers[0].y : f.endY;
+      // Subtle light-gray background on the primary branch (like reference image [回调情境])
+      frameBgParts.push(
+        `<rect x="${fx}" y="${f.startY}" width="${fw}" height="${Math.max(24, firstBandEndY - f.startY)}" fill="#f1f5f9" fill-opacity="0.72"/>`,
+      );
+      // Pentagon dog-ear tab
+      const tabW = Math.max(54, f.keyword.length * 9 + 24);
+      const tabH = 22;
+      const tabPath = `M ${fx} ${f.startY} L ${fx + tabW} ${f.startY} L ${fx + tabW} ${f.startY + tabH - 8} L ${fx + tabW - 8} ${f.startY + tabH} L ${fx} ${f.startY + tabH} Z`;
+      const condText = f.label ? `[${f.label.replace(/^\[|\]$/g, '')}]` : '';
+      const dividersSvg = f.dividers
+        .map((d) => {
+          const dCond = d.label ? `[${d.label.replace(/^\[|\]$/g, '')}]` : '';
+          return (
+            `<line x1="${fx}" y1="${d.y}" x2="${fx + fw}" y2="${d.y}" stroke="#0f172a" stroke-width="1.2" stroke-dasharray="4 3"/>` +
+            (dCond
+              ? `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="11.5" font-weight="700" fill="#0f172a" x="${fx + 8}" y="${d.y + 15}">${escapeXml(dCond)}</text>`
+              : '')
+          );
+        })
+        .join('');
+
+      frameBorderParts.push(
+        `<g>` +
+          `<rect x="${fx}" y="${f.startY}" width="${fw}" height="${fh}" fill="none" stroke="#0f172a" stroke-width="1.5"/>` +
+          `<path d="${tabPath}" fill="#e2e8f0" stroke="#0f172a" stroke-width="1.3"/>` +
+          `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="12" font-weight="700" fill="#0f172a" text-anchor="middle" x="${fx + (tabW - 6) / 2}" y="${f.startY + 15}">${escapeXml(f.keyword)}</text>` +
+          (condText
+            ? `<text font-family="Arial,'Microsoft YaHei',sans-serif" font-size="11.5" font-weight="700" fill="#0f172a" x="${fx + tabW + 12}" y="${f.startY + 15}">${escapeXml(condText)}</text>`
+            : '') +
+          dividersSvg +
+          `</g>`,
+      );
+    }
 
     const lifelines = participants
       .map((p) => {
         const x = positions.get(p.alias)!;
-        return `<line stroke="#94a3b8" stroke-dasharray="5 4" stroke-width="1.2" x1="${x}" y1="${HEADER_BOTTOM}" x2="${x}" y2="${FOOTER_TOP}"/>`;
+        return `<line stroke="#64748b" stroke-dasharray="5 4" stroke-width="1.15" x1="${x}" y1="${HEADER_BOTTOM}" x2="${x}" y2="${FOOTER_TOP}"/>`;
       })
       .join('');
+
+    const activationSvg = activationSpans
+      .map((sp) => {
+        const x = positions.get(sp.alias)! + sp.depth * 4;
+        return `<rect x="${x - 5}" y="${sp.startY}" width="10" height="${sp.endY - sp.startY}" fill="#ffffff" stroke="#0f172a" stroke-width="1.3"/>`;
+      })
+      .join('');
+
     const pTop = participants.map((p) => renderParticipantNode(p, 16 + TITLE_H)).join('');
     const pBottom = participants.map((p) => renderParticipantNode(p, FOOTER_TOP + 4)).join('');
 
@@ -576,12 +792,12 @@ export function renderDiagramToSvg(
 
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
       <style>
-        .actor-head{fill:#fff;stroke:#1e293b;stroke-width:1.6}
-        .actor-line{fill:none;stroke:#1e293b;stroke-width:2;stroke-linecap:round}
-        .label{font-family:Arial,'Microsoft YaHei',sans-serif;font-size:12px;font-weight:600;fill:#1e293b}
+        .actor-head{fill:#fff;stroke:#334155;stroke-width:1.6}
+        .actor-line{fill:none;stroke:#334155;stroke-width:1.8;stroke-linecap:round}
+        .label{font-family:Arial,'Microsoft YaHei',sans-serif;font-size:12.5px;font-weight:600;fill:#0f172a}
       </style>
       <rect width="100%" height="100%" fill="#ffffff"/>
-      ${titleEl}${lifelines}${pTop}${eventParts.join('')}${pBottom}
+      ${titleEl}${frameBgParts.join('')}${lifelines}${activationSvg}${frameBorderParts.join('')}${pTop}${msgParts.join('')}${pBottom}
     </svg>`;
     return { svg, width, height };
   }
@@ -722,7 +938,7 @@ function buildDiagramHtmlPayload(
 function computeDiagramPngHash(diagram: Pick<DiagramItemRecord, 'diagramSyntax' | 'diagramCode'>): string {
   return crypto
     .createHash('sha256')
-    .update(`v3|${diagram.diagramSyntax}|${stripMarkdownCodeFences(diagram.diagramCode)}`)
+    .update(`v4|${diagram.diagramSyntax}|${stripMarkdownCodeFences(diagram.diagramCode)}`)
     .digest('hex')
     .slice(0, 24);
 }

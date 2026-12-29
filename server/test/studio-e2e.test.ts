@@ -405,13 +405,20 @@ test('2. Requirement Doc (Doc1/Doc2), Diagram Validator, Embed-to-Word & Upstrea
       '@startuml',
       'title 业务功能项_1业务时序图',
       'actor "行业核心程序" as A1',
-      'participant "行业网关" as S1',
-      'participant "结果记录" as DB1',
-      '== 功能过程1，端口白名单鉴权请求处理 ==',
-      'A1 -> S1 : E 接收行业核心程序提交的CMPP20端口白名单鉴权请求',
-      'S1 -> S1 : R 读取登记端口白名单配置执行合法性校验',
-      'S1 -> DB1 : W 保存端口白名单鉴权处理结果记录',
-      'S1 --> A1 : X 返回端口白名单鉴权结果给行业核心程序',
+      'participant "端口白名单鉴权模块" as S1',
+      'database "白名单信息数据库" as DB1',
+      'A1 -> S1 : 发起端口白名单鉴权请求',
+      'activate S1',
+      'S1 -> DB1 : 查询登记端口白名单',
+      'DB1 --> S1 : 返回白名单记录',
+      'alt 鉴权通过',
+      'S1 -> DB1 : 保存鉴权通过记录',
+      'S1 --> A1 : 返回允许下发结果',
+      'else 鉴权拒绝',
+      'S1 -> DB1 : 保存拦截记录',
+      'S1 --> A1 : 返回拒绝下发原因',
+      'end',
+      'deactivate S1',
       '@enduml',
     ].join('\n');
     const savedSeq = picSaveDiagram(tmpWs, {
@@ -424,11 +431,13 @@ test('2. Requirement Doc (Doc1/Doc2), Diagram Validator, Embed-to-Word & Upstrea
     });
     assert.equal(savedSeq.status, 'PASS');
 
-    // Verify Java review-grade SVG rendering upgrades:
-    // 1) Sequence diagram renders yellow process divider banner, black step circle badges, bottom repeated participants, and zero '...' truncation!
+    // Verify UML 2.5 Standard Sequence SVG rendering upgrades:
+    // 1) Database cylinder (<ellipse .../>), Activation bar (width="10"), Combined Fragment alt/else pentagon frame, solid arrowheads (<polygon), bottom repeated participants, and zero '...' truncation!
     const seqSvg = renderDiagramToSvg('plantuml-sequence', seqCode, { hideTitle: true });
-    assert.ok(seqSvg && seqSvg.svg.includes('#fef9c3'), '时序图应渲染功能过程黄色分组横幅');
-    assert.ok(seqSvg!.svg.includes('fill="#0f172a"'), '时序图应渲染黑底白字圆圈步骤序号');
+    assert.ok(seqSvg && seqSvg.svg.includes('<ellipse'), '时序图 database 参与者应渲染标准 UML 圆柱体图标');
+    assert.ok(seqSvg!.svg.includes('width="10"'), '时序图 activate/deactivate 应渲染生命线激活条');
+    assert.ok(seqSvg!.svg.includes('[鉴权通过]') && seqSvg!.svg.includes('[鉴权拒绝]'), '时序图 alt/else 应渲染标准 UML 组合片段外框与分支条件');
+    assert.ok(seqSvg!.svg.includes('<polygon'), '时序图应渲染标准实心三角箭头');
     assert.ok(!seqSvg!.svg.includes('…'), '时序图精简消息不应被截断为省略号');
     assert.ok((seqSvg!.svg.match(/行业核心程序/g) || []).length >= 2, '时序图底部应重复渲染参与者框');
 
