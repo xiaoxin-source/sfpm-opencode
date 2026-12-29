@@ -22,6 +22,7 @@ import {
   type WorkspaceAssetsSummary,
 } from './api';
 import { renderOfflineDiagramSvg } from './diagram-svg';
+import SvgIcon from './components/SvgIcon.vue';
 
 const health = ref<HealthResponse | null>(null);
 const models = ref<ModelProfileDto[]>([]);
@@ -36,6 +37,20 @@ const globalTokenUsage = ref<TokenUsageSummary>({
 });
 const currentConv = ref<ConversationDetail | null>(null);
 const selectedModelId = ref<string>('');
+const showModelMenu = ref(false);
+const modelMenuEl = ref<HTMLElement | null>(null);
+const selectedModelObj = computed(
+  () => models.value.find((m) => m.id === selectedModelId.value) || models.value[0] || null,
+);
+function selectModelFromMenu(id: string) {
+  selectedModelId.value = id;
+  showModelMenu.value = false;
+}
+function handleGlobalDocClick(e: MouseEvent) {
+  if (showModelMenu.value && modelMenuEl.value && !modelMenuEl.value.contains(e.target as Node)) {
+    showModelMenu.value = false;
+  }
+}
 // Track streaming/running state per conversation ID so single-tab multi-session switching never collides
 const streamingConvIds = ref<Record<string, boolean>>({});
 const activeSseConvIds = new Set<string>();
@@ -250,34 +265,40 @@ const quickPromptChips = computed(() => {
     (a) => a.artifactType === 'diagram-bundle' || a.fileName.endsWith('.html'),
   );
 
-  const chips: Array<{ label: string; prompt: string }> = [
+  const chips: Array<{ icon: string; label: string; prompt: string }> = [
     {
-      label: '📊 COSMIC 生成',
+      icon: 'table',
+      label: 'COSMIC 度量',
       prompt: '请帮我把这个 Excel 进行 COSMIC 生成（默认按第 2-7 列生成）',
     },
     {
-      label: '📘 生成需求文档',
+      icon: 'file-text',
+      label: '生成需求文档',
       prompt: '我想生成需求规格说明书，请检查当前会话文件并向我确认生成字段与模板配置',
     },
     {
-      label: '🎨 生成架构图 / UML',
+      icon: 'network',
+      label: '架构图 / UML',
       prompt: '请帮我生成系统功能架构图、业务用例图和时序图，先向我确认画图范围',
     },
   ];
   if (hasCosmic) {
     chips.push({
-      label: '🔍 查重并合并功能过程',
+      icon: 'search',
+      label: '查重合并功能过程',
       prompt: '请帮我审查当前 COSMIC 结果表，找出高度重复的功能过程与同义数据组，给出精简合并建议并导出新版',
     });
   }
   if (hasDiagrams && hasReqDoc) {
     chips.push({
-      label: '📎 全部图嵌入最新 Word',
+      icon: 'layers',
+      label: '全部图嵌入最新 Word',
       prompt: '请将当前工作区全部确认好的架构图和 UML 图高清嵌入最新需求规格说明书，导出含图终版 Word',
     });
   } else if (hasCosmic || hasReqDoc) {
     chips.push({
-      label: '✏️ 局部修改并重导',
+      icon: 'pencil',
+      label: '局部修改并重导',
       prompt: '请对刚才生成结果的指定模块做局部修改（我将补充具体行号/章节）并重新导出新版文件：',
     });
   }
@@ -462,6 +483,42 @@ function formatTime(iso: string): string {
   return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(
     d.getHours(),
   ).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function formatRelativeTime(iso: string): string {
+  if (!iso) return '';
+  const ts = new Date(iso).getTime();
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return `${diffDay}d`;
+  const d = new Date(iso);
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function formatCompactTokens(n?: number): string {
+  const val = Number(n || 0);
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
+  if (val >= 10_000) return `${(val / 1_000).toFixed(1)}K`;
+  return val.toLocaleString();
+}
+
+function getConversationTooltip(c: ConversationSummary): string {
+  const parts: string[] = [c.title, `更新于 ${formatTime(c.updatedAt)}`];
+  const stages: string[] = [];
+  if (c.stages?.cosmic) stages.push('COSMIC');
+  if (c.stages?.reqDoc) stages.push('需求文档');
+  if (c.stages?.diagrams) stages.push('架构图/UML');
+  if (stages.length) parts.push(`已产出: ${stages.join(' / ')}`);
+  if (c.totalTokenUsage?.totalTokens) {
+    parts.push(`消耗: ${c.totalTokenUsage.totalTokens.toLocaleString()} tokens`);
+  }
+  return parts.join(' · ');
 }
 
 function formatBytes(bytes: number): string {
@@ -1479,10 +1536,10 @@ async function handleSaveModel() {
     await loadModels();
     selectedModelId.value = res.model.id;
     editingModel.value.id = res.model.id;
-    modelTestStatus.value = '✅ 模型配置已保存';
+    modelTestStatus.value = '模型配置已保存';
     refreshHealth();
   } catch (err) {
-    modelTestStatus.value = `❌ 保存失败：${err instanceof Error ? err.message : String(err)}`;
+    modelTestStatus.value = `保存失败：${err instanceof Error ? err.message : String(err)}`;
   }
 }
 
@@ -1508,15 +1565,15 @@ async function handleTestModel() {
     });
     if (res.ok) {
       if (res.supportsTools) {
-        modelTestStatus.value = `✅ 连通正常 (${res.latencyMs} ms) · 已验证支持 Function Calling 工具调用（OpenCode 编排就绪）`;
+        modelTestStatus.value = `连通正常 (${res.latencyMs} ms) · 已验证支持 Function Calling 工具调用`;
       } else {
-        modelTestStatus.value = `⚠️ 基础对话连通 (${res.latencyMs} ms)，但工具调用检测异常：${res.toolsWarning || '可能不支持 Function Calling'}`;
+        modelTestStatus.value = `基础对话连通 (${res.latencyMs} ms)，但工具调用检测异常：${res.toolsWarning || '可能不支持 Function Calling'}`;
       }
     } else {
-      modelTestStatus.value = `❌ 连通失败 (${res.latencyMs} ms): ${res.error}`;
+      modelTestStatus.value = `连通失败 (${res.latencyMs} ms): ${res.error}`;
     }
   } catch (err) {
-    modelTestStatus.value = `❌ 请求异常: ${err instanceof Error ? err.message : String(err)}`;
+    modelTestStatus.value = `请求异常: ${err instanceof Error ? err.message : String(err)}`;
   } finally {
     modelTesting.value = false;
   }
@@ -1551,6 +1608,7 @@ async function openArtifactPreview(artifact: GeneratedArtifact) {
 }
 
 onMounted(async () => {
+  document.addEventListener('click', handleGlobalDocClick);
   await Promise.all([loadModels(), loadConversations(), refreshHealth()]);
   if (conversations.value.length > 0) {
     await selectConversation(conversations.value[0].id);
@@ -1560,42 +1618,56 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  document.removeEventListener('click', handleGlobalDocClick);
   stopBackgroundPoll();
 });
 </script>
 
 <template>
   <div class="studio-layout">
-    <!-- Left Sidebar -->
+    <!-- Left Sidebar (Antigravity / Claude Minimal Light Style) -->
     <aside class="sidebar" :class="{ collapsed: sidebarCollapsed }">
-      <div class="sidebar-brand">
-        <div class="brand-title">
-          <span>SFPM × OpenCode</span>
-          <span class="brand-badge">Suite v2</span>
+      <div class="sidebar-top">
+        <div class="sidebar-brand">
+          <div class="brand-mark" aria-hidden="true">S</div>
+          <span class="brand-name">SFPM</span>
+          <span class="brand-tag">Studio</span>
         </div>
-        <div class="brand-sub">COSMIC · 需求文档 · 架构图全链路智能体</div>
+        <button
+          type="button"
+          class="icon-btn"
+          title="收起侧栏"
+          @click="toggleSidebar"
+        >
+          <SvgIcon name="panel-left" :size="16" />
+        </button>
       </div>
 
-      <button class="new-chat-btn" @click="handleNewConversation">
-        <span>＋ 新建智能交付会话</span>
+      <button type="button" class="new-chat-btn" @click="handleNewConversation">
+        <SvgIcon name="plus" :size="15" />
+        <span>新建会话</span>
       </button>
 
       <div class="sidebar-search-wrap">
+        <SvgIcon name="search" :size="14" class="sidebar-search-icon" />
         <input
           v-model="convSearchQuery"
           type="text"
           class="sidebar-search-input"
-          placeholder="🔍 搜索会话名称或阶段..."
+          placeholder="搜索会话..."
         />
         <button
           v-if="convSearchQuery"
+          type="button"
           class="sidebar-search-clear"
           title="清空搜索"
           @click="convSearchQuery = ''"
         >
-          ✕
+          <SvgIcon name="x" :size="13" />
         </button>
       </div>
+
+      <div class="sidebar-section-label">会话列表</div>
 
       <div class="conv-list">
         <div
@@ -1603,71 +1675,71 @@ onUnmounted(() => {
           :key="c.id"
           class="conv-item"
           :class="{ active: currentConv?.id === c.id, pinned: c.pinned }"
+          :title="getConversationTooltip(c)"
           @click="selectConversation(c.id)"
         >
-          <div class="conv-item-main">
-            <input
-              v-if="renamingConvId === c.id"
-              v-model="renameDraft"
-              type="text"
-              class="conv-rename-input"
-              maxlength="120"
-              @click.stop
-              @keydown.enter.prevent="commitSidebarRename(c.id)"
-              @keydown.esc.prevent="cancelSidebarRename"
-              @blur="commitSidebarRename(c.id)"
-            />
+          <input
+            v-if="renamingConvId === c.id"
+            v-model="renameDraft"
+            type="text"
+            class="conv-rename-input"
+            maxlength="120"
+            @click.stop
+            @keydown.enter.prevent="commitSidebarRename(c.id)"
+            @keydown.esc.prevent="cancelSidebarRename"
+            @blur="commitSidebarRename(c.id)"
+          />
+          <template v-else>
             <div
-              v-else
-              class="conv-item-title-row"
-              title="双击可重命名会话"
+              class="conv-item-left"
               @dblclick.stop="startSidebarRename(c, $event)"
             >
-              <span v-if="c.pinned" class="conv-pin-tag" title="已置顶">📌</span>
-              <div class="conv-item-title">{{ c.title }}</div>
+              <SvgIcon v-if="c.pinned" name="pin" :size="12" class="conv-pin-icon" />
+              <span class="conv-item-title">{{ c.title }}</span>
             </div>
 
-            <div class="conv-item-meta">
-              <span v-if="c.isRunning || streamingConvIds[c.id]" class="pulsing" style="color: #60a5fa">● 编排中</span>
-              <span v-else>{{ formatTime(c.updatedAt) }}</span>
-              <span class="conv-token-badge" title="该对话累计消耗 Token">
-                🪙 {{ (c.totalTokenUsage?.totalTokens || 0).toLocaleString() }}
+            <div class="conv-item-right">
+              <span
+                v-if="c.stages && (c.stages.cosmic || c.stages.reqDoc || c.stages.diagrams)"
+                class="stage-dots"
+                aria-hidden="true"
+              >
+                <span v-if="c.stages.cosmic" class="stage-dot dot-cosmic" title="COSMIC"></span>
+                <span v-if="c.stages.reqDoc" class="stage-dot dot-req" title="需求文档"></span>
+                <span v-if="c.stages.diagrams" class="stage-dot dot-diag" title="架构图/UML"></span>
               </span>
-              <span v-if="c.artifactCount > 0">📦{{ c.artifactCount }}</span>
+              <span v-if="c.isRunning || streamingConvIds[c.id]" class="conv-running-tag">
+                <span class="live-dot"></span>
+              </span>
+              <span v-else class="conv-item-time">{{ formatRelativeTime(c.updatedAt) }}</span>
             </div>
-
-            <div
-              v-if="c.stages && (c.stages.cosmic || c.stages.reqDoc || c.stages.diagrams)"
-              class="conv-stages-row"
-            >
-              <span v-if="c.stages.cosmic" class="stage-pill stage-cosmic">COSMIC</span>
-              <span v-if="c.stages.reqDoc" class="stage-pill stage-req">需求文档</span>
-              <span v-if="c.stages.diagrams" class="stage-pill stage-diag">架构图</span>
-            </div>
-          </div>
+          </template>
 
           <div class="conv-item-actions" @click.stop>
             <button
+              type="button"
               class="conv-act-btn"
               :class="{ 'pin-active': c.pinned }"
               :title="c.pinned ? '取消置顶' : '置顶会话'"
               @click="togglePinConversation(c, $event)"
             >
-              📌
+              <SvgIcon name="pin" :size="13" />
             </button>
             <button
+              type="button"
               class="conv-act-btn"
               title="重命名会话"
               @click="startSidebarRename(c, $event)"
             >
-              ✎
+              <SvgIcon name="pencil" :size="13" />
             </button>
             <button
+              type="button"
               class="conv-act-btn danger"
               title="删除对话"
               @click="handleDeleteConversation(c.id, $event)"
             >
-              ✕
+              <SvgIcon name="trash" :size="13" />
             </button>
           </div>
         </div>
@@ -1678,43 +1750,48 @@ onUnmounted(() => {
       </div>
 
       <div class="sidebar-footer">
-        <div class="global-token-box">
-          <div style="display: flex; justify-content: space-between; font-weight: 600">
-            <span>🪙 全部对话总消耗</span>
-            <span style="color: #93c5fd">{{ (globalTokenUsage.totalTokens || 0).toLocaleString() }} tokens</span>
-          </div>
-          <div class="global-token-row">
-            <span>输入 {{ (globalTokenUsage.promptTokens || 0).toLocaleString() }}</span>
-            <span>输出 {{ (globalTokenUsage.completionTokens || 0).toLocaleString() }}</span>
-            <span>请求 {{ globalTokenUsage.requestCount || 0 }} 次</span>
-          </div>
+        <div
+          class="sidebar-foot-row"
+          :title="`累计输入 ${(globalTokenUsage.promptTokens || 0).toLocaleString()} · 输出 ${(globalTokenUsage.completionTokens || 0).toLocaleString()} · 共 ${globalTokenUsage.requestCount || 0} 次请求`"
+          @click="currentConv && (showTokenModal = true)"
+        >
+          <span class="foot-left">
+            <SvgIcon name="activity" :size="14" />
+            <span>累计用量</span>
+          </span>
+          <span class="foot-right tabular">{{ formatCompactTokens(globalTokenUsage.totalTokens) }}</span>
         </div>
 
-        <div class="runtime-pill" @click="showRuntimeModal = true">
-          <div>
+        <div class="sidebar-foot-row" @click="showRuntimeModal = true">
+          <span class="foot-left">
             <span
               class="status-dot"
               :class="health?.opencode?.healthy ? 'online' : 'offline'"
             ></span>
             <span>
-              OpenCode {{ health?.opencode?.healthy ? `v${health?.opencode?.version || '在线'}` : '未连接' }}
+              OpenCode {{ health?.opencode?.healthy ? `v${health?.opencode?.version || ''}` : '未连接' }}
             </span>
-          </div>
-          <span style="font-size: 11px; color: #93c5fd">7 Agents ▸</span>
+          </span>
+          <span class="foot-right">
+            <span>7 Agents</span>
+            <SvgIcon name="chevron-right" :size="13" />
+          </span>
         </div>
       </div>
     </aside>
 
-    <!-- Main Chat Area -->
+    <!-- Main Chat Workspace -->
     <main class="main-area">
       <header class="topbar">
         <div class="topbar-left">
           <button
-            class="btn sidebar-toggle-btn"
-            :title="sidebarCollapsed ? '展开左侧会话栏' : '收起左侧会话栏'"
+            v-if="sidebarCollapsed"
+            type="button"
+            class="icon-btn"
+            title="展开左侧会话栏"
             @click="toggleSidebar"
           >
-            {{ sidebarCollapsed ? '☰' : '◧' }}
+            <SvgIcon name="panel-left" :size="16" />
           </button>
 
           <div class="conv-heading-wrap">
@@ -1731,91 +1808,84 @@ onUnmounted(() => {
             <template v-else>
               <div
                 class="conv-heading editable"
-                title="点击或双击重命名当前会话"
+                title="双击重命名当前会话"
                 @dblclick="startTopTitleRename"
               >
-                {{ currentConv?.title || '新 SFPM 智能交付会话' }}
+                {{ currentConv?.title || '新会话' }}
               </div>
               <button
                 v-if="currentConv"
+                type="button"
                 class="topbar-edit-btn"
                 title="重命名当前会话"
                 @click="startTopTitleRename"
               >
-                ✎
+                <SvgIcon name="pencil" :size="13" />
               </button>
             </template>
-          </div>
-          <div
-            v-if="currentConv"
-            class="token-chip"
-            title="点击查看本对话逐轮 Token 消耗明细"
-            @click="showTokenModal = true"
-          >
-            <span>
-              🪙 本对话 Token:
-              <strong>{{ (currentConv.totalTokenUsage?.totalTokens || 0).toLocaleString() }}</strong>
-            </span>
-            <span class="token-chip-sub">
-              输入 {{ (currentConv.totalTokenUsage?.promptTokens || 0).toLocaleString() }} · 输出
-              {{ (currentConv.totalTokenUsage?.completionTokens || 0).toLocaleString() }}
-              <template v-if="currentConv.totalTokenUsage?.cacheReadTokens">
-                · 缓存 {{ currentConv.totalTokenUsage.cacheReadTokens.toLocaleString() }}
-              </template>
-              · {{ currentConv.totalTokenUsage?.requestCount || 0 }} 次 ▸
-            </span>
           </div>
         </div>
 
         <div class="topbar-right">
-          <button class="btn" title="查看本会话已上传的文件与各阶段产出物" @click="openAssetsDrawer">
-            📁 会话资产 ({{ totalSessionAssetsCount }})
+          <button
+            v-if="currentConv"
+            type="button"
+            class="topbar-pill-btn tabular"
+            :title="`本对话 Token 明细 · 输入 ${(currentConv.totalTokenUsage?.promptTokens || 0).toLocaleString()} · 输出 ${(currentConv.totalTokenUsage?.completionTokens || 0).toLocaleString()} · ${currentConv.totalTokenUsage?.requestCount || 0} 次调用`"
+            @click="showTokenModal = true"
+          >
+            <SvgIcon name="activity" :size="14" />
+            <span>{{ formatCompactTokens(currentConv.totalTokenUsage?.totalTokens) }} tokens</span>
           </button>
-          <select v-model="selectedModelId" class="model-select" title="选择当前对话使用的模型">
-            <option v-for="m in models" :key="m.id" :value="m.id">
-              🤖 {{ m.name }} ({{ m.modelId }})
-            </option>
-          </select>
-          <button class="btn" @click="openModelModal()">⚙ 模型配置</button>
+
+          <button
+            type="button"
+            class="topbar-pill-btn"
+            title="查看本会话已上传的文件与各阶段产出物"
+            @click="openAssetsDrawer"
+          >
+            <SvgIcon name="folder" :size="14" />
+            <span>资产</span>
+            <span v-if="totalSessionAssetsCount > 0" class="count-pill tabular">{{ totalSessionAssetsCount }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="icon-btn"
+            title="模型与服务配置"
+            @click="openModelModal()"
+          >
+            <SvgIcon name="settings" :size="16" />
+          </button>
         </div>
       </header>
 
       <!-- Messages Scroll -->
       <div ref="chatScrollEl" class="chat-scroll" @scroll="handleChatScroll">
-        <div class="chat-container">
-          <!-- Empty Welcome State -->
-          <div v-if="!currentConv?.messages?.length" class="welcome-card">
-            <h2 class="welcome-title">欢迎使用 SFPM × OpenCode 全链路智能交付会话</h2>
-            <div class="welcome-desc">
-              同一会话同时支持 <strong>① COSMIC 功能点生成</strong>、<strong>② 需求规格说明书（Doc1/Doc2 Word）生成</strong> 与
-              <strong>③ 系统功能架构图 / 用例图 / 时序图生成与审图</strong>。既可<strong>单独发起任意一项任务</strong>（缺文件或需选字段时智能体会主动询问并给出推荐选项），也可<strong>在同会话内从 COSMIC 一路接力生成需求文档与含图终版 Word</strong>！
-            </div>
+        <div class="chat-container" :class="{ 'is-empty': !currentConv?.messages?.length }">
+          <!-- Minimalist Empty Welcome State -->
+          <div v-if="!currentConv?.messages?.length" class="welcome-stage">
+            <h1 class="welcome-title">准备开始哪项需求交付？</h1>
+            <p class="welcome-desc">
+              上传 Excel 需求清单或 Word 模板，在同一会话内完成 COSMIC 度量、需求文档与架构图交付。
+            </p>
 
-            <div class="agent-flow-grid">
-              <div class="agent-flow-box">
-                <div class="agent-flow-name">主控：sfpm-orchestrator</div>
-                <div class="agent-flow-text">主控协调器：跨阶段资产识别、缺件提醒、推荐参数确认、上下游变更同步联动</div>
-              </div>
-              <div class="agent-flow-box">
-                <div class="agent-flow-name">分队1：COSMIC 度量组</div>
-                <div class="agent-flow-text">architect + builder + reviewer：默认锁死 2~7 列原文，高精度拆解与多轮局部修订</div>
-              </div>
-              <div class="agent-flow-box">
-                <div class="agent-flow-name">分队2：需求文档撰写组</div>
-                <div class="agent-flow-text">req-architect + req-writer：支持 Doc1 综述+明细表 / Doc2 规约要素重写及章节局部改稿</div>
-              </div>
-              <div class="agent-flow-box">
-                <div class="agent-flow-name">分队3：架构与 UML 制图组</div>
-                <div class="agent-flow-text">diagram-designer：1280×720 架构图、PlantUML 用例图/时序图在线审图及一键嵌入 Word</div>
-              </div>
-            </div>
-
-            <div class="welcome-actions">
-              <button class="btn btn-primary" @click="triggerFileSelect('.xlsx,.xls')">
-                📊 上传 Excel 做 COSMIC 生成
-              </button>
+            <div class="welcome-entry-grid">
               <button
-                class="btn"
+                type="button"
+                class="welcome-entry-card"
+                @click="triggerFileSelect('.xlsx,.xls')"
+              >
+                <div class="entry-icon-wrap">
+                  <SvgIcon name="table" :size="18" />
+                </div>
+                <div class="entry-title">COSMIC 功能点度量</div>
+                <div class="entry-sub">上传需求 Excel，自动拆解功能过程与 CFP 点数</div>
+              </button>
+
+              <button
+                type="button"
+                class="welcome-entry-card"
                 @click="
                   triggerFileSelect(
                     '.xlsx,.xls,.docx',
@@ -1823,10 +1893,16 @@ onUnmounted(() => {
                   )
                 "
               >
-                📘 上传 Excel/模板 生成需求文档
+                <div class="entry-icon-wrap">
+                  <SvgIcon name="file-text" :size="18" />
+                </div>
+                <div class="entry-title">需求规格说明书</div>
+                <div class="entry-sub">自定义 Word 模板保真套打，支持 Doc1 / Doc2</div>
               </button>
+
               <button
-                class="btn"
+                type="button"
+                class="welcome-entry-card"
                 @click="
                   triggerFileSelect(
                     '.xlsx,.xls',
@@ -1834,12 +1910,18 @@ onUnmounted(() => {
                   )
                 "
               >
-                🎨 上传 Excel 生成架构图/UML
-              </button>
-              <button class="btn" @click="handleAttachSampleExcel">
-                ✨ 载入标准 14 列示例 Excel 体验全链路
+                <div class="entry-icon-wrap">
+                  <SvgIcon name="network" :size="18" />
+                </div>
+                <div class="entry-title">架构图与 UML 制图</div>
+                <div class="entry-sub">批量生成架构图、用例图与标准 UML 2.5 时序图</div>
               </button>
             </div>
+
+            <button type="button" class="welcome-sample-link" @click="handleAttachSampleExcel">
+              <SvgIcon name="sparkle" :size="14" />
+              <span>载入标准 14 列示例 Excel 体验全链路</span>
+            </button>
           </div>
 
           <!-- Conversation Messages -->
@@ -1851,16 +1933,15 @@ onUnmounted(() => {
           >
             <div class="msg-bubble">
               <div v-if="msg.role === 'assistant'" class="msg-header">
-                <span>
-                  <strong>OpenCode · sfpm-orchestrator</strong>
-                  <span v-if="msg.modelDisplayName"> · {{ msg.modelDisplayName }}</span>
+                <span class="msg-author">
+                  <span class="author-mark" aria-hidden="true">S</span>
+                  <strong>SFPM</strong>
+                  <span v-if="msg.modelDisplayName" class="author-model">{{ msg.modelDisplayName }}</span>
                 </span>
-                <span>
-                  <span v-if="msg.status === 'streaming'" class="pulsing" style="color: #2563eb">
-                    ● 正在思考与编排...
-                  </span>
-                  <span v-else-if="msg.tokenUsage?.totalTokens">
-                    {{ msg.tokenUsage.totalTokens.toLocaleString() }} tokens
+                <span class="msg-status-meta">
+                  <span v-if="msg.status === 'streaming'" class="streaming-badge">
+                    <span class="live-dot"></span>
+                    <span>编排与生成中</span>
                   </span>
                 </span>
               </div>
@@ -1868,22 +1949,29 @@ onUnmounted(() => {
               <!-- User Attachments -->
               <div v-if="msg.attachments?.length" class="user-attachments">
                 <div v-for="att in msg.attachments" :key="att.id" class="file-chip">
-                  <span>{{ att.fileKind === 'docx-template' ? '📝' : '📊' }} {{ att.originalName }}</span>
-                  <span style="opacity: 0.8">({{ formatBytes(att.sizeBytes) }})</span>
+                  <SvgIcon :name="att.fileKind === 'docx-template' ? 'file-text' : 'table'" :size="13" />
+                  <span>{{ att.originalName }}</span>
+                  <span class="file-chip-size">{{ formatBytes(att.sizeBytes) }}</span>
                 </div>
               </div>
 
               <!-- OpenCode Agent & MCP Tool Orchestration Trace -->
               <div v-if="msg.role === 'assistant' && msg.traces?.length" class="trace-panel">
                 <div class="trace-summary" @click="toggleTrace(msg.id)">
-                  <span>
-                    ⚡ OpenCode 智能体编排轨迹（{{ msg.traces.length }} 步操作
-                    <template v-if="msg.traces.some((t) => t.kind === 'subagent')">
-                      · 含 {{ msg.traces.filter((t) => t.kind === 'subagent').length }} 次子智能体委派
-                    </template>
-                    ）
+                  <span class="trace-summary-left">
+                    <SvgIcon name="terminal" :size="13" />
+                    <span>
+                      执行步骤（{{ msg.traces.length }} 步
+                      <template v-if="msg.traces.some((t) => t.kind === 'subagent')">
+                        · {{ msg.traces.filter((t) => t.kind === 'subagent').length }} 次子任务
+                      </template>
+                      ）
+                    </span>
                   </span>
-                  <span>{{ isTraceExpanded(msg.id, msg.status) ? '收起 ▴' : '展开详情 ▾' }}</span>
+                  <span class="trace-toggle-text">
+                    <span>{{ isTraceExpanded(msg.id, msg.status) ? '收起' : '展开' }}</span>
+                    <SvgIcon :name="isTraceExpanded(msg.id, msg.status) ? 'chevron-up' : 'chevron-down'" :size="13" />
+                  </span>
                 </div>
 
                 <div v-if="isTraceExpanded(msg.id, msg.status)" class="trace-list">
@@ -1894,13 +1982,13 @@ onUnmounted(() => {
                     :class="tr.status"
                   >
                     <div class="trace-item-head">
-                      <span>
-                        <span v-if="tr.status === 'running'" class="pulsing">⏳ </span>
-                        <span v-else-if="tr.status === 'completed'">✅ </span>
-                        <span v-else>❌ </span>
-                        {{ tr.title }}
+                      <span class="trace-item-title">
+                        <SvgIcon v-if="tr.status === 'running'" name="loader" :size="13" class="spin" />
+                        <SvgIcon v-else-if="tr.status === 'completed'" name="check-circle" :size="13" class="icon-ok" />
+                        <SvgIcon v-else name="x-circle" :size="13" class="icon-err" />
+                        <span>{{ tr.title }}</span>
                       </span>
-                      <span v-if="tr.finishedAt" style="color: #64748b; font-weight: 400">
+                      <span v-if="tr.finishedAt" class="trace-duration tabular">
                         {{ ((tr.finishedAt - tr.startedAt) / 1000).toFixed(1) }}s
                       </span>
                     </div>
@@ -1915,32 +2003,33 @@ onUnmounted(() => {
               </div>
 
               <!-- Message Content -->
-              <div v-if="msg.role === 'user'" style="white-space: pre-wrap">{{ msg.content }}</div>
+              <div v-if="msg.role === 'user'" class="user-msg-text">{{ msg.content }}</div>
               <div
                 v-else
                 class="markdown-body"
-                v-html="renderMarkdown(msg.content || (msg.status === 'streaming' ? '正在调度工具与智能体处理中…' : ''))"
+                v-html="renderMarkdown(msg.content || (msg.status === 'streaming' ? '正在调度工具与处理中…' : ''))"
               ></div>
 
-              <!-- Live Batch Generation Progress Bar (shown right below assistant text while running) -->
+              <!-- Live Batch Generation Progress Bar -->
               <div v-if="getActiveBatchProgress(msg)" class="live-progress-card">
                 <div class="live-progress-head">
                   <span class="live-progress-title">
-                    <span class="pulsing">⚡</span>
-                    {{
-                      getActiveBatchProgress(msg)!.phase.startsWith('retry_round_')
-                        ? `${getActiveBatchProgress(msg)!.taskTitle || 'COSMIC 并发批量生成'}失败重试中`
-                        : `${getActiveBatchProgress(msg)!.taskTitle || 'COSMIC 并发批量生成'}中`
-                    }}
+                    <SvgIcon name="loader" :size="14" class="spin" />
+                    <span>
+                      {{
+                        getActiveBatchProgress(msg)!.phase.startsWith('retry_round_')
+                          ? `${getActiveBatchProgress(msg)!.taskTitle || 'COSMIC 并发批量生成'}失败重试中`
+                          : `${getActiveBatchProgress(msg)!.taskTitle || 'COSMIC 并发批量生成'}中`
+                      }}
+                    </span>
                   </span>
-                  <span class="live-progress-pct">
+                  <span class="live-progress-pct tabular">
                     {{
                       Math.max(
                         getActiveBatchProgress(msg)!.completedPercent,
                         getActiveBatchProgress(msg)!.streamingPercent,
                       )
-                    }}%
-                    · 已耗时 {{ getActiveBatchProgress(msg)!.elapsedSec }}s
+                    }}% · {{ getActiveBatchProgress(msg)!.elapsedSec }}s
                   </span>
                 </div>
                 <div class="live-progress-track">
@@ -1953,9 +2042,9 @@ onUnmounted(() => {
                     :style="{ width: getActiveBatchProgress(msg)!.completedPercent + '%' }"
                   ></div>
                 </div>
-                <div class="live-progress-meta">
+                <div class="live-progress-meta tabular">
                   <span>
-                    已校验完成
+                    已校验
                     <strong>{{ getActiveBatchProgress(msg)!.completedRows }}/{{ getActiveBatchProgress(msg)!.totalRows }}</strong>
                     {{ getActiveBatchProgress(msg)!.unitLabel || '行' }}
                   </span>
@@ -1969,7 +2058,7 @@ onUnmounted(() => {
                     <strong>{{ getActiveBatchProgress(msg)!.completedBatches }}/{{ getActiveBatchProgress(msg)!.totalBatches }}</strong>
                   </span>
                   <span v-if="getActiveBatchProgress(msg)!.inFlightBatches > 0">
-                    并发进行中 <strong>{{ getActiveBatchProgress(msg)!.inFlightBatches }}</strong> 路
+                    并发 <strong>{{ getActiveBatchProgress(msg)!.inFlightBatches }}</strong> 路
                   </span>
                   <span v-if="getActiveBatchProgress(msg)!.streamingChars > 0">
                     已输出 <strong>{{ getActiveBatchProgress(msg)!.streamingChars.toLocaleString() }}</strong> 字
@@ -1986,42 +2075,48 @@ onUnmounted(() => {
                 v-else-if="msg.role === 'assistant' && msg.status === 'streaming' && getActiveRunningTrace(msg)"
                 class="live-running-hint"
               >
-                <span class="pulsing">⏳</span>
+                <SvgIcon name="loader" :size="13" class="spin" />
                 <span>正在执行：{{ getActiveRunningTrace(msg)!.title }}</span>
               </div>
 
               <div
                 v-if="msg.error && msg.status === 'error'"
-                style="margin-top: 10px; color: #dc2626; font-size: 13px"
+                class="msg-error-banner"
               >
-                ⚠️ {{ msg.error }}
+                <SvgIcon name="alert" :size="14" />
+                <span>{{ msg.error }}</span>
               </div>
 
-              <!-- Interactive Option Confirmation Card (Slot-Filling, Visual ReqDoc Config Form & Shortcuts) -->
+              <!-- Interactive Option Confirmation Card -->
               <div v-if="msg.optionCard" class="option-card">
-                <div class="option-card-title">✨ {{ msg.optionCard.title }}</div>
+                <div class="option-card-title">
+                  <SvgIcon name="sliders" :size="14" />
+                  <span>{{ msg.optionCard.title }}</span>
+                </div>
                 <div v-if="msg.optionCard.description" class="option-card-desc">
                   {{ msg.optionCard.description }}
                 </div>
 
-                <!-- Inline Visual Requirement Doc Config Form (matches SFPM table-header config UX) -->
+                <!-- Inline Visual Requirement Doc Config Form -->
                 <div v-if="msg.optionCard.reqDocForm" class="reqform-box">
                   <div
                     v-if="isStaleConfigCard(msg.optionCard.id, 'reqDocForm')"
-                    style="font-size: 12px; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 7px; padding: 6px 10px; margin-bottom: 10px"
+                    class="stale-inline-hint"
                   >
                     提示：这是较早的历史配置表单，对话下方已有更新的配置卡片，建议优先在最新表单中操作。
                   </div>
                   <div class="reqform-meta-bar">
                     <span class="reqform-badge">
-                      📊 数据源：<strong>{{ msg.optionCard.reqDocForm.excelFileName }}</strong>
+                      <SvgIcon name="table" :size="13" />
+                      <span>数据源：<strong>{{ msg.optionCard.reqDocForm.excelFileName }}</strong>
                       <template v-if="msg.optionCard.reqDocForm.isFromSessionCosmic">
                         （本会话 COSMIC v{{ msg.optionCard.reqDocForm.sourceCosmicVersion }}）
                       </template>
-                      · {{ msg.optionCard.reqDocForm.totalRows }} 行
+                      · {{ msg.optionCard.reqDocForm.totalRows }} 行</span>
                     </span>
                     <span class="reqform-badge">
-                      📄 模板：
+                      <SvgIcon name="file-text" :size="13" />
+                      <span>模板：
                       <strong v-if="msg.optionCard.reqDocForm.hasUploadedTemplate && !getReqFormDraft(msg.optionCard).useBuiltinTemplate">
                         {{
                           msg.optionCard.reqDocForm.selectedTemplatePath
@@ -2029,14 +2124,14 @@ onUnmounted(() => {
                             : '已上传模板'
                         }}
                       </strong>
-                      <strong v-else>系统内置标准模板</strong>
+                      <strong v-else>系统内置标准模板</strong></span>
                       <button
                         type="button"
                         class="reqform-link-btn"
                         :disabled="isStreaming"
                         @click="triggerFileSelect('.docx', '')"
                       >
-                        📎 {{ msg.optionCard.reqDocForm.hasUploadedTemplate ? '更换模板' : '上传自定义模板' }}
+                        {{ msg.optionCard.reqDocForm.hasUploadedTemplate ? '更换模板' : '上传自定义模板' }}
                       </button>
                       <button
                         v-if="msg.optionCard.reqDocForm.hasUploadedTemplate"
@@ -2099,7 +2194,7 @@ onUnmounted(() => {
                           title="删除该标题级别"
                           @click="removeReqFormLevel(msg.optionCard, lvIdx)"
                         >
-                          🗑
+                          <SvgIcon name="trash" :size="13" />
                         </button>
                       </div>
 
@@ -2239,11 +2334,14 @@ onUnmounted(() => {
                       :disabled="isStreaming || isUploading"
                       @click="submitReqDocConfigForm(msg.optionCard)"
                     >
-                      {{
-                        submittedCardIds[msg.optionCard.id]
-                          ? '✓ 已提交此配置（调整后可再次生成）'
-                          : '🚀 按以上配置立即生成需求文档'
-                      }}
+                      <SvgIcon :name="submittedCardIds[msg.optionCard.id] ? 'check' : 'arrow-right'" :size="14" />
+                      <span>
+                        {{
+                          submittedCardIds[msg.optionCard.id]
+                            ? '已提交此配置（调整后可再次生成）'
+                            : '按以上配置立即生成需求文档'
+                        }}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -2252,20 +2350,22 @@ onUnmounted(() => {
                 <div v-if="msg.optionCard.diagramForm" class="reqform-box">
                   <div
                     v-if="isStaleConfigCard(msg.optionCard.id, 'diagramForm')"
-                    style="font-size: 12px; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 7px; padding: 6px 10px; margin-bottom: 10px"
+                    class="stale-inline-hint"
                   >
                     提示：这是较早的历史画图配置表单，对话下方已有更新的配置卡片，建议优先在最新表单中操作。
                   </div>
                   <div class="reqform-meta-bar">
                     <span class="reqform-badge">
-                      📊 数据源：<strong>{{ msg.optionCard.diagramForm.excelFileName }}</strong>
+                      <SvgIcon name="table" :size="13" />
+                      <span>数据源：<strong>{{ msg.optionCard.diagramForm.excelFileName }}</strong>
                       <template v-if="msg.optionCard.diagramForm.isFromSessionCosmic">
                         （本会话 COSMIC v{{ msg.optionCard.diagramForm.sourceCosmicVersion }}）
                       </template>
-                      · {{ msg.optionCard.diagramForm.totalRows }} 行
+                      · {{ msg.optionCard.diagramForm.totalRows }} 行</span>
                     </span>
                     <span v-if="msg.optionCard.diagramForm.hasRequirementDoc" class="reqform-badge">
-                      📘 已检测到需求文档：<strong>{{ msg.optionCard.diagramForm.latestRequirementDocName }}</strong>
+                      <SvgIcon name="file-text" :size="13" />
+                      <span>已检测到需求文档：<strong>{{ msg.optionCard.diagramForm.latestRequirementDocName }}</strong></span>
                     </span>
                   </div>
 
@@ -2279,7 +2379,8 @@ onUnmounted(() => {
                         :class="{ active: getDiagramFormDraft(msg.optionCard).includeArchitecture }"
                         @click="getDiagramFormDraft(msg.optionCard).includeArchitecture = !getDiagramFormDraft(msg.optionCard).includeArchitecture"
                       >
-                        {{ getDiagramFormDraft(msg.optionCard).includeArchitecture ? '☑' : '☐' }} 系统功能架构图
+                        <SvgIcon v-if="getDiagramFormDraft(msg.optionCard).includeArchitecture" name="check" :size="12" />
+                        <span>系统功能架构图</span>
                       </button>
                       <button
                         type="button"
@@ -2287,7 +2388,8 @@ onUnmounted(() => {
                         :class="{ active: getDiagramFormDraft(msg.optionCard).includeUseCase }"
                         @click="getDiagramFormDraft(msg.optionCard).includeUseCase = !getDiagramFormDraft(msg.optionCard).includeUseCase"
                       >
-                        {{ getDiagramFormDraft(msg.optionCard).includeUseCase ? '☑' : '☐' }} 业务用例图 (PlantUML)
+                        <SvgIcon v-if="getDiagramFormDraft(msg.optionCard).includeUseCase" name="check" :size="12" />
+                        <span>业务用例图 (PlantUML)</span>
                       </button>
                       <button
                         type="button"
@@ -2295,14 +2397,15 @@ onUnmounted(() => {
                         :class="{ active: getDiagramFormDraft(msg.optionCard).includeSequence }"
                         @click="getDiagramFormDraft(msg.optionCard).includeSequence = !getDiagramFormDraft(msg.optionCard).includeSequence"
                       >
-                        {{ getDiagramFormDraft(msg.optionCard).includeSequence ? '☑' : '☐' }} 业务时序图 (PlantUML)
+                        <SvgIcon v-if="getDiagramFormDraft(msg.optionCard).includeSequence" name="check" :size="12" />
+                        <span>业务时序图 (PlantUML)</span>
                       </button>
                     </div>
                   </div>
 
                   <!-- 1. Architecture Diagram Detailed Config -->
                   <div v-if="getDiagramFormDraft(msg.optionCard).includeArchitecture" class="reqform-section diag-subpanel">
-                    <div class="reqform-label">① 系统功能架构图配置</div>
+                    <div class="reqform-label">1. 系统功能架构图配置</div>
                     <div class="reqform-mode-row" style="margin-bottom: 10px">
                       <button
                         type="button"
@@ -2334,7 +2437,8 @@ onUnmounted(() => {
                         :class="{ active: getDiagramFormDraft(msg.optionCard).architectureFields.includes(h) }"
                         @click="toggleDiagramDraftField(getDiagramFormDraft(msg.optionCard).architectureFields, h, true)"
                       >
-                        {{ getDiagramFormDraft(msg.optionCard).architectureFields.includes(h) ? '☑' : '☐' }} {{ h }}
+                        <SvgIcon v-if="getDiagramFormDraft(msg.optionCard).architectureFields.includes(h)" name="check" :size="12" />
+                        <span>{{ h }}</span>
                       </button>
                     </div>
                     <div class="reqform-field">
@@ -2350,7 +2454,7 @@ onUnmounted(() => {
 
                   <!-- 2. Use-Case Diagram Detailed Config -->
                   <div v-if="getDiagramFormDraft(msg.optionCard).includeUseCase" class="reqform-section diag-subpanel">
-                    <div class="reqform-label">② 业务用例图配置 (PlantUML)</div>
+                    <div class="reqform-label">2. 业务用例图配置 (PlantUML)</div>
                     <div class="reqform-grid-2" style="margin-bottom: 10px">
                       <div class="reqform-field">
                         <label class="reqform-hint">用例图切图模块列：</label>
@@ -2379,7 +2483,8 @@ onUnmounted(() => {
                         :class="{ active: getDiagramFormDraft(msg.optionCard).useCaseReferenceFields.includes(h) }"
                         @click="toggleDiagramDraftField(getDiagramFormDraft(msg.optionCard).useCaseReferenceFields, h)"
                       >
-                        {{ getDiagramFormDraft(msg.optionCard).useCaseReferenceFields.includes(h) ? '☑' : '☐' }} {{ h }}
+                        <SvgIcon v-if="getDiagramFormDraft(msg.optionCard).useCaseReferenceFields.includes(h)" name="check" :size="12" />
+                        <span>{{ h }}</span>
                       </button>
                     </div>
                     <div class="reqform-field">
@@ -2395,7 +2500,7 @@ onUnmounted(() => {
 
                   <!-- 3. Sequence Diagram Detailed Config -->
                   <div v-if="getDiagramFormDraft(msg.optionCard).includeSequence" class="reqform-section diag-subpanel">
-                    <div class="reqform-label">③ 业务时序图配置 (PlantUML)</div>
+                    <div class="reqform-label">3. 业务时序图配置 (PlantUML)</div>
                     <div class="reqform-grid-2" style="margin-bottom: 10px">
                       <div class="reqform-field">
                         <label class="reqform-hint">时序图切图模块列：</label>
@@ -2424,7 +2529,8 @@ onUnmounted(() => {
                         :class="{ active: getDiagramFormDraft(msg.optionCard).sequenceReferenceFields.includes(h) }"
                         @click="toggleDiagramDraftField(getDiagramFormDraft(msg.optionCard).sequenceReferenceFields, h)"
                       >
-                        {{ getDiagramFormDraft(msg.optionCard).sequenceReferenceFields.includes(h) ? '☑' : '☐' }} {{ h }}
+                        <SvgIcon v-if="getDiagramFormDraft(msg.optionCard).sequenceReferenceFields.includes(h)" name="check" :size="12" />
+                        <span>{{ h }}</span>
                       </button>
                     </div>
                     <div class="reqform-field">
@@ -2564,15 +2670,17 @@ onUnmounted(() => {
                     <button
                       type="button"
                       class="btn btn-primary"
-                      style="background: #0284c7; border-color: #0284c7"
                       :disabled="isStreaming || isUploading"
                       @click="submitDiagramConfigForm(msg.optionCard)"
                     >
-                      {{
-                        submittedCardIds[msg.optionCard.id]
-                          ? '✓ 已提交此配置（调整后可再次生成）'
-                          : '🎨 按以上配置立即生成架构图/UML'
-                      }}
+                      <SvgIcon :name="submittedCardIds[msg.optionCard.id] ? 'check' : 'arrow-right'" :size="14" />
+                      <span>
+                        {{
+                          submittedCardIds[msg.optionCard.id]
+                            ? '已提交此配置（调整后可再次生成）'
+                            : '按以上配置立即生成架构图 / UML'
+                        }}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -2601,27 +2709,29 @@ onUnmounted(() => {
                 >
                   <div class="artifact-top">
                     <div class="artifact-title">
-                      <span>📗 {{ art.fileName }}</span>
+                      <span class="artifact-icon-badge"><SvgIcon name="table" :size="15" /></span>
+                      <span>{{ art.fileName }}</span>
                       <span class="badge-ver">COSMIC v{{ art.version }}</span>
                       <span v-if="art.stats.validationPassed" class="badge-pass">
-                        ✓ COSMIC 强校验通过
+                        <SvgIcon name="check" :size="11" />
+                        <span>校验通过</span>
                       </span>
                     </div>
-                    <span v-if="art.note" style="font-size: 12px; color: #475569">{{ art.note }}</span>
+                    <span v-if="art.note" class="artifact-note">{{ art.note }}</span>
                   </div>
 
-                  <div class="artifact-stats">
+                  <div class="artifact-stats tabular">
                     <div class="stat-box">
-                      输入需求: <strong>{{ art.stats.inputRowCount }}</strong> 条
+                      输入需求 <strong>{{ art.stats.inputRowCount }}</strong> 条
                     </div>
                     <div class="stat-box">
-                      功能过程: <strong>{{ art.stats.functionalProcessCount }}</strong> 个
+                      功能过程 <strong>{{ art.stats.functionalProcessCount }}</strong> 个
                     </div>
                     <div class="stat-box">
-                      总功能点数: <strong>{{ art.stats.totalCfp }} CFP</strong>
+                      总规模 <strong>{{ art.stats.totalCfp }} CFP</strong>
                     </div>
                     <div class="stat-box">
-                      移动分布:
+                      分布
                       <strong>
                         E:{{ art.stats.moveCounts.E }} / R:{{ art.stats.moveCounts.R }} / W:{{
                           art.stats.moveCounts.W
@@ -2637,17 +2747,19 @@ onUnmounted(() => {
                       :href="studioApi.getArtifactDownloadUrl(currentConv!.id, art.id)"
                       style="text-decoration: none"
                     >
-                      ⬇ 下载 Excel
+                      <SvgIcon name="download" :size="13" />
+                      <span>下载 Excel</span>
                     </a>
                     <button class="btn btn-sm" @click="openArtifactPreview(art)">
-                      👁 在线预览拆分表
+                      <SvgIcon name="eye" :size="13" />
+                      <span>在线预览</span>
                     </button>
                     <button class="btn btn-sm" @click="askRevisionOnArtifact(art)">
-                      💬 提修改意见
+                      <SvgIcon name="message" :size="13" />
+                      <span>提修改意见</span>
                     </button>
                     <button
-                      class="btn btn-sm"
-                      style="border-color: #6366f1; color: #4338ca"
+                      class="btn btn-sm btn-ghost-link"
                       :disabled="isStreaming"
                       @click="
                         applyQuickPrompt(
@@ -2656,11 +2768,11 @@ onUnmounted(() => {
                         )
                       "
                     >
-                      📘 接力生成需求文档 ▸
+                      <span>接力生成需求文档</span>
+                      <SvgIcon name="arrow-right" :size="12" />
                     </button>
                     <button
-                      class="btn btn-sm"
-                      style="border-color: #0284c7; color: #0369a1"
+                      class="btn btn-sm btn-ghost-link"
                       :disabled="isStreaming"
                       @click="
                         applyQuickPrompt(
@@ -2669,7 +2781,8 @@ onUnmounted(() => {
                         )
                       "
                     >
-                      🎨 接力生成架构图 ▸
+                      <span>接力生成架构图</span>
+                      <SvgIcon name="arrow-right" :size="12" />
                     </button>
                   </div>
                 </div>
@@ -2680,29 +2793,31 @@ onUnmounted(() => {
                   class="artifact-card docx-card"
                 >
                   <div class="artifact-top">
-                    <div class="artifact-title" style="color: #312e81">
-                      <span>📘 {{ art.fileName }}</span>
+                    <div class="artifact-title">
+                      <span class="artifact-icon-badge"><SvgIcon name="file-text" :size="15" /></span>
+                      <span>{{ art.fileName }}</span>
                       <span class="badge-ver">Word v{{ art.version }}</span>
                       <span class="badge-ver">{{ art.docStats.docMode.toUpperCase() }}</span>
                       <span v-if="art.docStats.validationPassed" class="badge-pass">
-                        ✓ 章节规约校验通过
+                        <SvgIcon name="check" :size="11" />
+                        <span>校验通过</span>
                       </span>
                     </div>
-                    <span v-if="art.note" style="font-size: 12px; color: #475569">{{ art.note }}</span>
+                    <span v-if="art.note" class="artifact-note">{{ art.note }}</span>
                   </div>
 
-                  <div class="artifact-stats">
+                  <div class="artifact-stats tabular">
                     <div class="stat-box">
-                      章节总数: <strong>{{ art.docStats.totalSections }}</strong> 节
+                      章节 <strong>{{ art.docStats.totalSections }}</strong> 节
                     </div>
                     <div class="stat-box">
-                      正文总字数: <strong>{{ art.docStats.totalWords.toLocaleString() }}</strong> 字
+                      正文 <strong>{{ art.docStats.totalWords.toLocaleString() }}</strong> 字
                     </div>
                     <div class="stat-box">
-                      已嵌设计图: <strong>{{ art.docStats.embeddedDiagramCount }}</strong> 张
+                      嵌图 <strong>{{ art.docStats.embeddedDiagramCount }}</strong> 张
                     </div>
                     <div class="stat-box">
-                      所用模板: <strong>{{ art.docStats.templateUsed }}</strong>
+                      模板 <strong>{{ art.docStats.templateUsed }}</strong>
                     </div>
                   </div>
 
@@ -2710,19 +2825,21 @@ onUnmounted(() => {
                     <a
                       class="btn btn-primary btn-sm"
                       :href="studioApi.getArtifactDownloadUrl(currentConv!.id, art.id)"
-                      style="text-decoration: none; background: #4f46e5; border-color: #4f46e5"
+                      style="text-decoration: none"
                     >
-                      ⬇ 下载 Word (.docx)
+                      <SvgIcon name="download" :size="13" />
+                      <span>下载 Word (.docx)</span>
                     </a>
                     <button class="btn btn-sm" @click="openArtifactPreview(art)">
-                      👁 在线预览章节与表格
+                      <SvgIcon name="eye" :size="13" />
+                      <span>在线预览</span>
                     </button>
                     <button class="btn btn-sm" @click="askRevisionOnArtifact(art)">
-                      💬 修改某章节内容
+                      <SvgIcon name="message" :size="13" />
+                      <span>修改章节</span>
                     </button>
                     <button
-                      class="btn btn-sm"
-                      style="border-color: #0284c7; color: #0369a1"
+                      class="btn btn-sm btn-ghost-link"
                       :disabled="isStreaming"
                       @click="
                         applyQuickPrompt(
@@ -2731,7 +2848,8 @@ onUnmounted(() => {
                         )
                       "
                     >
-                      🎨 继续生成架构图/UML ▸
+                      <span>继续生成架构图 / UML</span>
+                      <SvgIcon name="arrow-right" :size="12" />
                     </button>
                   </div>
                 </div>
@@ -2742,15 +2860,19 @@ onUnmounted(() => {
                   class="artifact-card diagram-card"
                 >
                   <div class="artifact-top">
-                    <div class="artifact-title" style="color: #0c4a6e">
-                      <span>🎨 系统架构与 UML 在线审图台（共 {{ art.diagramStats.totalDiagrams }} 张）</span>
+                    <div class="artifact-title">
+                      <span class="artifact-icon-badge"><SvgIcon name="network" :size="15" /></span>
+                      <span>系统架构与 UML 审图台（共 {{ art.diagramStats.totalDiagrams }} 张）</span>
                       <span class="badge-ver">图集 v{{ art.version }}</span>
-                      <span class="badge-pass">✓ 语法与防溢出强校验通过</span>
+                      <span class="badge-pass">
+                        <SvgIcon name="check" :size="11" />
+                        <span>语法校验通过</span>
+                      </span>
                     </div>
-                    <span v-if="art.note" style="font-size: 12px; color: #475569">{{ art.note }}</span>
+                    <span v-if="art.note" class="artifact-note">{{ art.note }}</span>
                   </div>
 
-                  <!-- Diagram Filter & Pagination Bar (when > 6 diagrams to keep browser smooth) -->
+                  <!-- Diagram Filter & Pagination Bar -->
                   <div
                     v-if="art.diagramStats.totalDiagrams > 6 || art.diagramStats.items.length > 6"
                     class="diagram-toolbar"
@@ -2816,15 +2938,17 @@ onUnmounted(() => {
                         v-if="art.diagramStats.totalDiagrams > art.diagramStats.items.length"
                         type="button"
                         class="btn btn-sm"
-                        style="border-color: #0284c7; color: #0369a1"
                         :disabled="getDiagramFilterState(art.id).loadingAll"
                         @click="loadAllDiagramsForArtifact(art)"
                       >
-                        {{
-                          getDiagramFilterState(art.id).loadingAll
-                            ? '加载中...'
-                            : `📦 加载全部 ${art.diagramStats.totalDiagrams} 张`
-                        }}
+                        <SvgIcon name="layers" :size="13" />
+                        <span>
+                          {{
+                            getDiagramFilterState(art.id).loadingAll
+                              ? '加载中...'
+                              : `加载全部 ${art.diagramStats.totalDiagrams} 张`
+                          }}
+                        </span>
                       </button>
                       <template v-if="getDiagramTotalPages(art) > 1">
                         <button
@@ -2836,7 +2960,7 @@ onUnmounted(() => {
                           上一页
                         </button>
                         <span class="diagram-page-info">
-                          第 {{ getDiagramFilterState(art.id).page }} / {{ getDiagramTotalPages(art) }} 页
+                          {{ getDiagramFilterState(art.id).page }} / {{ getDiagramTotalPages(art) }}
                         </span>
                         <button
                           type="button"
@@ -2857,33 +2981,36 @@ onUnmounted(() => {
                       class="diagram-item-box"
                     >
                       <div class="diagram-item-header">
-                        <div>
-                          <strong style="font-size: 13.5px; color: #0f172a">
-                            [{{
+                        <div class="diagram-item-title-wrap">
+                          <span class="diagram-kind-tag">
+                            {{
                               diag.kind === 'ARCHITECTURE'
                                 ? '功能架构图'
                                 : diag.kind === 'SEQUENCE'
                                   ? '业务时序图'
                                   : '业务用例图'
-                            }}]
-                            {{ diag.title }}
-                          </strong>
-                          <span style="font-size: 11.5px; color: #64748b; margin-left: 8px">
-                            ID: <code>{{ diag.diagramId }}</code> · v{{ diag.revisionNo }}
+                            }}
+                          </span>
+                          <strong class="diagram-item-name">{{ diag.title }}</strong>
+                          <span class="diagram-item-id tabular">
+                            <code>{{ diag.diagramId }}</code> · v{{ diag.revisionNo }}
                           </span>
                         </div>
-                        <div style="display: flex; gap: 6px">
+                        <div class="diagram-item-btns">
                           <button class="btn btn-sm" @click="fullscreenDiagram = diag">
-                            🔍 放大审图
+                            <SvgIcon name="maximize" :size="13" />
+                            <span>放大</span>
                           </button>
                           <button
                             class="btn btn-sm"
                             @click="toggleDiagramCode(`${art.id}_${diag.diagramId}`)"
                           >
-                            {{ showCodeForDiagram[`${art.id}_${diag.diagramId}`] ? '查看渲染图' : '查看源码' }}
+                            <SvgIcon name="code" :size="13" />
+                            <span>{{ showCodeForDiagram[`${art.id}_${diag.diagramId}`] ? '渲染图' : '源码' }}</span>
                           </button>
                           <button class="btn btn-sm" @click="askDiagramRevision(diag)">
-                            💬 改这张图
+                            <SvgIcon name="message" :size="13" />
+                            <span>改图</span>
                           </button>
                         </div>
                       </div>
@@ -2891,15 +3018,7 @@ onUnmounted(() => {
                       <!-- Source Code View -->
                       <pre
                         v-if="showCodeForDiagram[`${art.id}_${diag.diagramId}`]"
-                        style="
-                          max-height: 280px;
-                          overflow: auto;
-                          background: #0f172a;
-                          color: #e2e8f0;
-                          padding: 12px;
-                          border-radius: 8px;
-                          font-size: 12px;
-                        "
+                        class="diagram-code-pre"
                       >{{ diag.diagramCode }}</pre>
 
                       <!-- Visual Render View -->
@@ -2924,14 +3043,14 @@ onUnmounted(() => {
                     <a
                       class="btn btn-primary btn-sm"
                       :href="studioApi.getArtifactDownloadUrl(currentConv!.id, art.id)"
-                      style="text-decoration: none; background: #0284c7; border-color: #0284c7"
+                      style="text-decoration: none"
                     >
-                      ⬇ 下载离线完整图集 (.html)
+                      <SvgIcon name="download" :size="13" />
+                      <span>下载离线图集 (.html)</span>
                     </a>
                     <button
                       v-if="currentConv?.artifacts?.some((a) => a.artifactType === 'requirement-docx')"
-                      class="btn btn-sm"
-                      style="border-color: #4f46e5; color: #4338ca"
+                      class="btn btn-sm btn-ghost-link"
                       :disabled="isStreaming"
                       @click="
                         applyQuickPrompt(
@@ -2940,70 +3059,69 @@ onUnmounted(() => {
                         )
                       "
                     >
-                      📄 一键将全部图嵌入需求文档导出含图版 Word
+                      <SvgIcon name="file-text" :size="13" />
+                      <span>将全部图嵌入需求文档导出终版 Word</span>
                     </button>
                   </div>
                 </div>
               </template>
 
-              <!-- Per-Turn Token Usage Footer inside Assistant Bubble -->
-              <div
-                v-if="msg.role === 'assistant' && (msg.tokenUsage?.totalTokens || msg.tokenUsage?.requestCount)"
-                class="msg-token-bar"
-              >
-                <span class="msg-token-pill">
-                  🪙 本轮总计: <strong>{{ (msg.tokenUsage?.totalTokens || 0).toLocaleString() }}</strong> tokens
-                </span>
-                <span class="msg-token-pill">
-                  输入(Prompt): {{ (msg.tokenUsage?.promptTokens || 0).toLocaleString() }}
-                </span>
-                <span class="msg-token-pill">
-                  输出(Completion): {{ (msg.tokenUsage?.completionTokens || 0).toLocaleString() }}
-                </span>
-                <span v-if="msg.tokenUsage?.cacheReadTokens" class="msg-token-pill" style="color: #16a34a">
-                  缓存命中: {{ msg.tokenUsage.cacheReadTokens.toLocaleString() }}
-                </span>
-                <span v-if="msg.tokenUsage?.reasoningTokens" class="msg-token-pill">
-                  思考推理: {{ msg.tokenUsage.reasoningTokens.toLocaleString() }}
-                </span>
-                <span class="msg-token-pill">
-                  LLM 调用: {{ msg.tokenUsage?.requestCount || 0 }} 次{{ msg.tokenUsage?.estimated ? ' (估算)' : '' }}
-                </span>
-              </div>
-
-              <!-- Quick Message Actions: Copy / Retry / Regenerate -->
+              <!-- Unified Subtle Message Footer (Token Summary + Copy / Retry / Regenerate) -->
               <div
                 v-if="msg.role === 'user' || (msg.role === 'assistant' && msg.status !== 'streaming')"
-                class="msg-actions-row"
+                class="msg-footer-bar"
               >
                 <button
-                  v-if="msg.content"
+                  v-if="msg.role === 'assistant' && (msg.tokenUsage?.totalTokens || msg.tokenUsage?.requestCount)"
                   type="button"
-                  class="msg-act-chip"
-                  @click="copyMessageText(msg.id, msg.content)"
+                  class="msg-token-inline tabular"
+                  :title="`输入 ${(msg.tokenUsage?.promptTokens || 0).toLocaleString()} · 输出 ${(msg.tokenUsage?.completionTokens || 0).toLocaleString()}${msg.tokenUsage?.cacheReadTokens ? ` · 缓存命中 ${msg.tokenUsage.cacheReadTokens.toLocaleString()}` : ''} · 调用 ${msg.tokenUsage?.requestCount || 0} 次`"
+                  @click="showTokenModal = true"
                 >
-                  {{ copiedMsgId === msg.id ? '✓ 已复制' : '📋 复制' }}
+                  <span>{{ (msg.tokenUsage?.totalTokens || 0).toLocaleString() }} tokens</span>
+                  <span class="dot-sep">·</span>
+                  <span>{{ msg.tokenUsage?.requestCount || 0 }} 次调用</span>
+                  <template v-if="msg.tokenUsage?.cacheReadTokens">
+                    <span class="dot-sep">·</span>
+                    <span class="cache-hit-text">缓存 {{ formatCompactTokens(msg.tokenUsage.cacheReadTokens) }}</span>
+                  </template>
                 </button>
-                <button
-                  v-if="msg.role === 'user'"
-                  type="button"
-                  class="msg-act-chip"
-                  :disabled="isStreaming"
-                  title="重新发送这条消息"
-                  @click="retryUserMessage(msg)"
-                >
-                  ↻ 重试本轮
-                </button>
-                <button
-                  v-else
-                  type="button"
-                  class="msg-act-chip"
-                  :disabled="isStreaming"
-                  title="使用当前选中的模型重新生成本轮回复"
-                  @click="regenerateAssistantMessage(msg)"
-                >
-                  ↻ 重新生成
-                </button>
+                <span v-else></span>
+
+                <div class="msg-actions-group">
+                  <button
+                    v-if="msg.content"
+                    type="button"
+                    class="msg-act-btn"
+                    :title="copiedMsgId === msg.id ? '已复制' : '复制内容'"
+                    @click="copyMessageText(msg.id, msg.content)"
+                  >
+                    <SvgIcon :name="copiedMsgId === msg.id ? 'check' : 'copy'" :size="13" />
+                    <span>{{ copiedMsgId === msg.id ? '已复制' : '复制' }}</span>
+                  </button>
+                  <button
+                    v-if="msg.role === 'user'"
+                    type="button"
+                    class="msg-act-btn"
+                    :disabled="isStreaming"
+                    title="重新发送这条消息"
+                    @click="retryUserMessage(msg)"
+                  >
+                    <SvgIcon name="rotate-ccw" :size="13" />
+                    <span>重试</span>
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="msg-act-btn"
+                    :disabled="isStreaming"
+                    title="使用当前选中的模型重新生成本轮回复"
+                    @click="regenerateAssistantMessage(msg)"
+                  >
+                    <SvgIcon name="rotate-ccw" :size="13" />
+                    <span>重新生成</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -3015,14 +3133,28 @@ onUnmounted(() => {
         v-if="showScrollBottomBtn"
         type="button"
         class="scroll-bottom-btn"
+        title="回到底部"
         @click="scrollToBottom(true)"
       >
-        <span v-if="isStreaming" class="pulsing">●</span>
-        <span>↓ 回到底部</span>
+        <span v-if="isStreaming" class="live-dot"></span>
+        <SvgIcon name="arrow-down" :size="15" />
       </button>
 
-      <!-- Bottom Chat Composer -->
+      <!-- Floating Unified Chat Composer (Claude / Antigravity Style) -->
       <div class="composer-wrap">
+        <div v-if="currentConv?.messages?.length" class="quick-strip">
+          <button
+            v-for="chip in quickPromptChips"
+            :key="chip.label"
+            type="button"
+            class="prompt-chip"
+            @click="applyQuickPrompt(chip.prompt)"
+          >
+            <SvgIcon :name="chip.icon" :size="12" />
+            <span>{{ chip.label }}</span>
+          </button>
+        </div>
+
         <div
           class="composer-box"
           :class="{ dragging: isDragging }"
@@ -3030,25 +3162,14 @@ onUnmounted(() => {
           @dragleave.prevent="isDragging = false"
           @drop.prevent="handleDrop"
         >
-          <div class="quick-strip">
-            <span class="quick-strip-label">快捷指令：</span>
-            <span
-              v-for="chip in quickPromptChips"
-              :key="chip.label"
-              class="prompt-chip"
-              @click="applyQuickPrompt(chip.prompt)"
-            >
-              {{ chip.label }}
-            </span>
-          </div>
-
           <div v-if="pendingAttachments.length > 0" class="pending-files">
             <div v-for="att in pendingAttachments" :key="att.id" class="pending-pill">
-              <span>
-                {{ att.fileKind === 'docx-template' ? '📝 Word模板:' : '📊 Excel:' }}
-                {{ att.originalName }} ({{ formatBytes(att.sizeBytes) }})
-              </span>
-              <button title="移除附件" @click="removePendingAttachment(att.id)">✕</button>
+              <SvgIcon :name="att.fileKind === 'docx-template' ? 'file-text' : 'table'" :size="13" />
+              <span>{{ att.originalName }}</span>
+              <span class="pending-size">{{ formatBytes(att.sizeBytes) }}</span>
+              <button type="button" title="移除附件" @click="removePendingAttachment(att.id)">
+                <SvgIcon name="x" :size="12" />
+              </button>
             </div>
           </div>
 
@@ -3056,12 +3177,12 @@ onUnmounted(() => {
             ref="textareaEl"
             v-model="inputText"
             class="composer-textarea"
-            placeholder="上传或拖拽 Excel (.xlsx) / Word模板 (.docx) 到此处；可做 COSMIC 拆分、生成需求规格说明书、画架构图/用例图/时序图，或对任一产出物提修改意见..."
+            placeholder="输入需求指令，或拖拽 Excel (.xlsx) / Word 模板 (.docx) 到此处..."
             @keydown="handleKeydown"
           ></textarea>
 
           <div class="composer-toolbar">
-            <div class="quick-prompts">
+            <div class="composer-tools-left">
               <input
                 ref="fileInputEl"
                 type="file"
@@ -3071,26 +3192,87 @@ onUnmounted(() => {
                 @change="handleFileInputChange"
               />
               <button
-                class="btn btn-sm"
+                type="button"
+                class="composer-tool-btn"
                 :disabled="isUploading || isStreaming"
+                title="上传 Excel 或 Word 模板 (.xlsx / .docx)"
                 @click="triggerFileSelect('.xlsx,.xls,.docx')"
               >
-                {{ isUploading ? '上传中...' : '📎 上传 Excel / Word模板' }}
+                <SvgIcon name="paperclip" :size="15" />
+                <span>{{ isUploading ? '上传中...' : '上传文件' }}</span>
               </button>
-              <span style="font-size: 11.5px; color: #94a3b8">Enter 发送 · Shift+Enter 换行 · 支持拖拽上传</span>
+
+              <!-- Custom Model Popover Selector (replaces native <select>) -->
+              <div ref="modelMenuEl" class="model-picker">
+                <button
+                  type="button"
+                  class="composer-tool-btn model-picker-trigger"
+                  title="切换当前对话模型"
+                  @click.stop="showModelMenu = !showModelMenu"
+                >
+                  <SvgIcon name="cpu" :size="14" />
+                  <span class="model-picker-label">{{ selectedModelObj?.name || '选择模型' }}</span>
+                  <SvgIcon name="chevron-down" :size="13" />
+                </button>
+
+                <div v-if="showModelMenu" class="model-popover">
+                  <div class="model-popover-head">选择对话模型</div>
+                  <div class="model-popover-list">
+                    <button
+                      v-for="m in models"
+                      :key="m.id"
+                      type="button"
+                      class="model-popover-item"
+                      :class="{ selected: m.id === selectedModelId }"
+                      @click="selectModelFromMenu(m.id)"
+                    >
+                      <div class="model-item-text">
+                        <div class="model-item-name">
+                          <span>{{ m.name }}</span>
+                          <span v-if="m.isDefault" class="model-default-tag">默认</span>
+                        </div>
+                        <div class="model-item-id">{{ m.modelId }}</div>
+                      </div>
+                      <SvgIcon v-if="m.id === selectedModelId" name="check" :size="14" class="model-check-icon" />
+                    </button>
+                  </div>
+                  <div class="model-popover-foot">
+                    <button
+                      type="button"
+                      class="model-popover-manage"
+                      @click="
+                        showModelMenu = false;
+                        openModelModal();
+                      "
+                    >
+                      <SvgIcon name="settings" :size="13" />
+                      <span>管理与配置模型...</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
 
-            <div>
-              <button v-if="isStreaming" class="btn btn-danger" @click="handleAbort">
-                ⏹ 停止生成
+            <div class="composer-tools-right">
+              <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
+              <button
+                v-if="isStreaming"
+                type="button"
+                class="composer-send-btn stop"
+                title="停止生成"
+                @click="handleAbort"
+              >
+                <SvgIcon name="stop" :size="14" />
               </button>
               <button
                 v-else
-                class="btn btn-primary"
+                type="button"
+                class="composer-send-btn"
+                title="发送消息"
                 :disabled="isUploading || (!inputText.trim() && pendingAttachments.length === 0)"
                 @click="handleSend"
               >
-                {{ isUploading ? '上传中...' : '发送 ↵' }}
+                <SvgIcon name="arrow-up" :size="16" :stroke-width="2" />
               </button>
             </div>
           </div>
@@ -3102,8 +3284,13 @@ onUnmounted(() => {
     <div v-if="showAssetsModal" class="modal-backdrop" @click.self="showAssetsModal = false">
       <div class="modal-card wide" style="max-width: 860px">
         <div class="modal-header">
-          <span>📁 本会话工作区文件资产与上下游接力台账</span>
-          <button class="btn btn-sm" @click="showAssetsModal = false">关闭</button>
+          <span class="modal-title-row">
+            <SvgIcon name="folder" :size="16" />
+            <span>本会话工作区文件资产与上下游台账</span>
+          </span>
+          <button class="icon-btn" title="关闭" @click="showAssetsModal = false">
+            <SvgIcon name="x" :size="16" />
+          </button>
         </div>
         <div class="modal-body">
           <div
@@ -3111,10 +3298,11 @@ onUnmounted(() => {
             :key="wIdx"
             class="stale-alert"
           >
-            ⚠️ {{ warn }}
+            <SvgIcon name="alert" :size="15" />
+            <span>{{ warn }}</span>
             <button
               class="btn btn-sm"
-              style="margin-left: 10px"
+              style="margin-left: auto"
               @click="
                 showAssetsModal = false;
                 applyQuickPrompt('上游 COSMIC 数据已更新，请帮我同步更新刚才的需求规格说明书和相关图表', true);
@@ -3126,7 +3314,7 @@ onUnmounted(() => {
 
           <div class="asset-group">
             <div class="asset-group-title">
-              1. 已上传源文件（Excel 数据表 {{ workspaceAssets?.uploadedExcels.length || 0 }} 份 · Word 模板
+              1. 已上传源文件（Excel {{ workspaceAssets?.uploadedExcels.length || 0 }} 份 · Word 模板
               {{ workspaceAssets?.uploadedWordTemplates.length || 0 }} 份）
             </div>
             <div style="display: flex; gap: 8px; flex-wrap: wrap">
@@ -3135,31 +3323,36 @@ onUnmounted(() => {
                 :key="f.relativePath"
                 class="msg-token-pill"
               >
-                📊 {{ cleanDisplayFileName(f.fileName) }} ({{ formatBytes(f.sizeBytes) }})
+                <SvgIcon name="table" :size="12" />
+                <span>{{ cleanDisplayFileName(f.fileName) }} ({{ formatBytes(f.sizeBytes) }})</span>
               </span>
               <span
                 v-for="f in workspaceAssets?.uploadedWordTemplates || []"
                 :key="f.relativePath"
                 class="msg-token-pill"
               >
-                📝 {{ cleanDisplayFileName(f.fileName) }} ({{ formatBytes(f.sizeBytes) }})
+                <SvgIcon name="file-text" :size="12" />
+                <span>{{ cleanDisplayFileName(f.fileName) }} ({{ formatBytes(f.sizeBytes) }})</span>
               </span>
               <span
                 v-if="!workspaceAssets?.uploadedExcels.length && !workspaceAssets?.uploadedWordTemplates.length"
-                style="color: #64748b; font-size: 12.5px"
+                class="muted-empty"
               >
                 暂无上传文件
               </span>
             </div>
-            <div style="margin-top: 10px; display: flex; gap: 8px">
+            <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap">
               <button class="btn btn-sm" @click="showAssetsModal = false; triggerFileSelect('.xlsx,.xls')">
-                ＋ 上传 Excel
+                <SvgIcon name="plus" :size="13" />
+                <span>上传 Excel</span>
               </button>
               <button class="btn btn-sm" @click="showAssetsModal = false; triggerFileSelect('.docx')">
-                ＋ 上传 Word 模板 (.docx)
+                <SvgIcon name="plus" :size="13" />
+                <span>上传 Word 模板 (.docx)</span>
               </button>
               <a class="btn btn-sm" href="/api/sample-docx" style="text-decoration: none">
-                ⬇ 下载标准 Word 模板示例
+                <SvgIcon name="download" :size="13" />
+                <span>下载标准 Word 模板示例</span>
               </a>
             </div>
           </div>
@@ -3168,16 +3361,17 @@ onUnmounted(() => {
             <div class="asset-group-title">
               2. 已生成的 COSMIC 结果表（{{ workspaceAssets?.generatedCosmicExcels.length || 0 }} 个版本）
             </div>
-            <div v-for="c in workspaceAssets?.generatedCosmicExcels || []" :key="c.id" style="font-size: 13px; margin-bottom: 6px">
-              📗 <strong>v{{ c.version }}</strong> · {{ c.fileName }}（{{ c.totalCfp }} CFP）
+            <div v-for="c in workspaceAssets?.generatedCosmicExcels || []" :key="c.id" class="asset-file-row">
+              <SvgIcon name="table" :size="14" />
+              <span><strong>v{{ c.version }}</strong> · {{ c.fileName }}（{{ c.totalCfp }} CFP）</span>
               <a
                 :href="studioApi.getArtifactDownloadUrl(currentConv!.id, c.id)"
-                style="margin-left: 10px; color: #2563eb"
+                class="asset-download-link"
               >
                 下载
               </a>
             </div>
-            <div v-if="!workspaceAssets?.generatedCosmicExcels.length" style="color: #64748b; font-size: 12.5px">
+            <div v-if="!workspaceAssets?.generatedCosmicExcels.length" class="muted-empty">
               尚未生成 COSMIC 结果
             </div>
           </div>
@@ -3186,17 +3380,18 @@ onUnmounted(() => {
             <div class="asset-group-title">
               3. 已生成的需求规格说明书 Word（{{ workspaceAssets?.generatedRequirementDocs.length || 0 }} 个版本）
             </div>
-            <div v-for="d in workspaceAssets?.generatedRequirementDocs || []" :key="d.id" style="font-size: 13px; margin-bottom: 6px">
-              📘 <strong>v{{ d.version }}</strong> · {{ d.fileName }}（{{ d.docStats?.totalSections }} 节 · 嵌图
-              {{ d.docStats?.embeddedDiagramCount }} 张）
+            <div v-for="d in workspaceAssets?.generatedRequirementDocs || []" :key="d.id" class="asset-file-row">
+              <SvgIcon name="file-text" :size="14" />
+              <span><strong>v{{ d.version }}</strong> · {{ d.fileName }}（{{ d.docStats?.totalSections }} 节 · 嵌图
+              {{ d.docStats?.embeddedDiagramCount }} 张）</span>
               <a
                 :href="studioApi.getArtifactDownloadUrl(currentConv!.id, d.id)"
-                style="margin-left: 10px; color: #2563eb"
+                class="asset-download-link"
               >
                 下载
               </a>
             </div>
-            <div v-if="!workspaceAssets?.generatedRequirementDocs.length" style="color: #64748b; font-size: 12.5px">
+            <div v-if="!workspaceAssets?.generatedRequirementDocs.length" class="muted-empty">
               尚未生成需求文档
             </div>
           </div>
@@ -3275,16 +3470,17 @@ onUnmounted(() => {
 
               <div style="display: flex; gap: 6px; flex-wrap: wrap">
                 <span v-for="dg in assetsDiagPaged" :key="dg.diagramId" class="msg-token-pill">
-                  🎨 [{{ dg.diagramId }}] {{ dg.title }} (v{{ dg.revisionNo }})
+                  <SvgIcon name="network" :size="12" />
+                  <span>[{{ dg.diagramId }}] {{ dg.title }} (v{{ dg.revisionNo }})</span>
                 </span>
-                <span v-if="assetsDiagPaged.length === 0" style="color: #64748b; font-size: 12.5px">
+                <span v-if="assetsDiagPaged.length === 0" class="muted-empty">
                   无匹配的设计图
                 </span>
               </div>
 
               <div
                 v-if="assetsDiagTotalPages > 1"
-                style="display: flex; align-items: center; justify-content: space-between; margin-top: 10px; font-size: 12px; color: #475569"
+                class="assets-pager-row tabular"
               >
                 <span>共 {{ assetsDiagFiltered.length }} 张 · 第 {{ Math.min(assetsDiagPage, assetsDiagTotalPages) }} / {{ assetsDiagTotalPages }} 页（每页 {{ ASSETS_DIAG_PAGE_SIZE }} 张）</span>
                 <div style="display: flex; gap: 6px">
@@ -3308,7 +3504,7 @@ onUnmounted(() => {
               </div>
             </template>
 
-            <span v-if="assetsDiagCounts.total === 0" style="color: #64748b; font-size: 12.5px">
+            <span v-if="assetsDiagCounts.total === 0" class="muted-empty">
               尚未生成设计图
             </span>
           </div>
@@ -3320,31 +3516,37 @@ onUnmounted(() => {
     <div v-if="showModelModal" class="modal-backdrop" @click.self="showModelModal = false">
       <div class="modal-card">
         <div class="modal-header">
-          <span>⚙ 模型配置与管理（支持 OpenAI 兼容接口）</span>
-          <button class="btn btn-sm" @click="showModelModal = false">关闭</button>
+          <span class="modal-title-row">
+            <SvgIcon name="settings" :size="16" />
+            <span>模型配置与管理（OpenAI 兼容接口）</span>
+          </span>
+          <button class="icon-btn" title="关闭" @click="showModelModal = false">
+            <SvgIcon name="x" :size="16" />
+          </button>
         </div>
         <div class="modal-body">
           <div style="margin-bottom: 16px">
             <div
               style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px"
             >
-              <strong style="font-size: 13.5px">已配置的模型列表</strong>
-              <button class="btn btn-sm" @click="resetNewModelForm">＋ 新增模型</button>
+              <strong style="font-size: 13px">已配置的模型列表</strong>
+              <button class="btn btn-sm" @click="resetNewModelForm">
+                <SvgIcon name="plus" :size="13" />
+                <span>新增模型</span>
+              </button>
             </div>
             <div style="display: flex; flex-wrap: wrap; gap: 8px">
-              <div
+              <button
                 v-for="m in models"
                 :key="m.id"
-                class="btn btn-sm"
-                :style="{
-                  borderColor: editingModel.id === m.id ? '#2563eb' : '',
-                  background: editingModel.id === m.id ? '#eff6ff' : '',
-                }"
+                type="button"
+                class="reqform-chip"
+                :class="{ active: editingModel.id === m.id }"
                 @click="openModelModal(m)"
               >
                 <span>{{ m.name }} ({{ m.modelId }})</span>
-                <span v-if="m.isDefault" style="color: #2563eb; font-weight: 700">[默认]</span>
-              </div>
+                <span v-if="m.isDefault" style="opacity: 0.8">[默认]</span>
+              </button>
             </div>
           </div>
 
@@ -3375,16 +3577,13 @@ onUnmounted(() => {
                 设为新建对话的默认模型
               </label>
             </div>
-            <div class="form-field full" style="border-top: 1px solid #e2e8f0; padding-top: 12px">
+            <div class="form-field full" style="border-top: 1px solid var(--border); padding-top: 12px">
               <label>本地 OpenCode Serve 地址</label>
               <input v-model="opencodeUrlInput" placeholder="http://127.0.0.1:4096" />
             </div>
           </div>
 
-          <div
-            v-if="modelTestStatus"
-            style="margin-top: 12px; padding: 8px 12px; border-radius: 8px; background: #f8fafc; font-size: 13px"
-          >
+          <div v-if="modelTestStatus" class="model-test-status">
             {{ modelTestStatus }}
           </div>
 
@@ -3398,9 +3597,10 @@ onUnmounted(() => {
                 删除此模型
               </button>
             </div>
-            <div style="display: flex; gap: 10px">
+            <div style="display: flex; gap: 8px">
               <button class="btn" :disabled="modelTesting" @click="handleTestModel">
-                {{ modelTesting ? '测试中...' : '🔌 测试连通性' }}
+                <SvgIcon name="plug" :size="14" />
+                <span>{{ modelTesting ? '测试中...' : '测试连通性' }}</span>
               </button>
               <button class="btn btn-primary" @click="handleSaveModel">保存配置</button>
             </div>
@@ -3413,24 +3613,29 @@ onUnmounted(() => {
     <div v-if="showRuntimeModal" class="modal-backdrop" @click.self="showRuntimeModal = false">
       <div class="modal-card">
         <div class="modal-header">
-          <span>🧠 OpenCode 运行态与 7 智能体全链路编排拓扑</span>
-          <button class="btn btn-sm" @click="showRuntimeModal = false">关闭</button>
+          <span class="modal-title-row">
+            <SvgIcon name="cpu" :size="16" />
+            <span>OpenCode 运行态与编排拓扑</span>
+          </span>
+          <button class="icon-btn" title="关闭" @click="showRuntimeModal = false">
+            <SvgIcon name="x" :size="16" />
+          </button>
         </div>
-        <div class="modal-body" style="font-size: 13.5px; line-height: 1.6">
-          <div style="margin-bottom: 14px">
+        <div class="modal-body" style="font-size: 13.5px; line-height: 1.65">
+          <div style="margin-bottom: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
             <strong>OpenCode Serve 状态：</strong>
-            <span v-if="health?.opencode?.healthy" style="color: #16a34a; font-weight: 700">
+            <span v-if="health?.opencode?.healthy" style="color: var(--success); font-weight: 600">
               在线 (v{{ health.opencode.version }})
             </span>
-            <span v-else style="color: #dc2626; font-weight: 700">
+            <span v-else style="color: var(--danger); font-weight: 600">
               离线 ({{ health?.opencode?.error || '请运行 start-opencode-serve.ps1 启动 :4096' }})
             </span>
-            <button class="btn btn-sm" style="margin-left: 10px" @click="refreshHealth">刷新状态</button>
+            <button class="btn btn-sm" @click="refreshHealth">刷新状态</button>
           </div>
 
           <div style="margin-bottom: 14px">
             <strong>已注入的自定义 Agents（1 主控 + 3 支专业分队）：</strong>
-            <ul>
+            <ul class="runtime-ul">
               <li v-for="ag in health?.opencode?.agents || []" :key="ag.name">
                 <code>{{ ag.name }}</code> ({{ ag.mode }}) — {{ ag.description }}
               </li>
@@ -3439,7 +3644,7 @@ onUnmounted(() => {
 
           <div style="margin-bottom: 14px">
             <strong>已挂载的 MCP Server：</strong>
-            <ul>
+            <ul class="runtime-ul">
               <li v-for="(st, name) in health?.opencode?.mcpServers || {}" :key="name">
                 <code>{{ name }}</code> — 状态: <strong>{{ st.status }}</strong>
               </li>
@@ -3447,8 +3652,8 @@ onUnmounted(() => {
           </div>
 
           <div>
-            <strong>已加载的 3 大领域 Skills：</strong>
-            <ul>
+            <strong>已加载的领域 Skills：</strong>
+            <ul class="runtime-ul">
               <li v-for="sk in health?.opencode?.skills || []" :key="sk.name">
                 <code>{{ sk.name }}</code> — {{ sk.description }}
               </li>
@@ -3462,14 +3667,19 @@ onUnmounted(() => {
     <div v-if="showTokenModal && currentConv" class="modal-backdrop" @click.self="showTokenModal = false">
       <div class="modal-card wide" style="max-width: 900px">
         <div class="modal-header">
-          <span>🪙 本对话 Token 消耗统计明细 — {{ currentConv.title }}</span>
-          <button class="btn btn-sm" @click="showTokenModal = false">关闭</button>
+          <span class="modal-title-row">
+            <SvgIcon name="activity" :size="16" />
+            <span>Token 消耗明细 — {{ currentConv.title }}</span>
+          </span>
+          <button class="icon-btn" title="关闭" @click="showTokenModal = false">
+            <SvgIcon name="x" :size="16" />
+          </button>
         </div>
         <div class="modal-body">
-          <div class="token-kpi-grid">
+          <div class="token-kpi-grid tabular">
             <div class="token-kpi-card">
               <div class="token-kpi-label">本对话总消耗 (Total)</div>
-              <div class="token-kpi-val" style="color: #2563eb">
+              <div class="token-kpi-val">
                 {{ (currentConv.totalTokenUsage?.totalTokens || 0).toLocaleString() }}
               </div>
             </div>
@@ -3486,7 +3696,7 @@ onUnmounted(() => {
               </div>
             </div>
             <div class="token-kpi-card">
-              <div class="token-kpi-label">缓存命中 / LLM 请求次数</div>
+              <div class="token-kpi-label">缓存命中 / LLM 调用次数</div>
               <div class="token-kpi-val" style="font-size: 17px">
                 {{ (currentConv.totalTokenUsage?.cacheReadTokens || 0).toLocaleString() }} /
                 {{ currentConv.totalTokenUsage?.requestCount || 0 }} 次
@@ -3495,7 +3705,7 @@ onUnmounted(() => {
           </div>
 
           <div class="preview-table-wrap">
-            <table class="preview-table">
+            <table class="preview-table tabular">
               <thead>
                 <tr>
                   <th style="min-width: 64px">轮次</th>
@@ -3510,7 +3720,7 @@ onUnmounted(() => {
               </thead>
               <tbody>
                 <tr v-if="!turnTokenRows.length">
-                  <td colspan="8" style="text-align: center; color: #64748b; padding: 20px">
+                  <td colspan="8" style="text-align: center; color: var(--text-muted); padding: 20px">
                     当前对话尚未产生大模型调用
                   </td>
                 </tr>
@@ -3537,25 +3747,30 @@ onUnmounted(() => {
     <div v-if="showPreviewModal" class="modal-backdrop" @click.self="showPreviewModal = false">
       <div class="modal-card wide">
         <div class="modal-header">
-          <span v-if="previewExcelData">
-            📊 Excel 在线预览：{{ previewExcelData.artifact.fileName }}（共 {{ previewExcelData.totalRows }} 行）
+          <span v-if="previewExcelData" class="modal-title-row">
+            <SvgIcon name="table" :size="16" />
+            <span>Excel 在线预览：{{ previewExcelData.artifact.fileName }}（共 {{ previewExcelData.totalRows }} 行）</span>
           </span>
-          <span v-else-if="previewDocData">
-            📘 Word 章节与表格预览：{{ previewDocData.artifact.fileName }}（共
-            {{ previewDocData.totalSections }} 节）
+          <span v-else-if="previewDocData" class="modal-title-row">
+            <SvgIcon name="file-text" :size="16" />
+            <span>Word 章节与表格预览：{{ previewDocData.artifact.fileName }}（共 {{ previewDocData.totalSections }} 节）</span>
           </span>
           <span v-else>在线预览</span>
-          <div style="display: flex; gap: 10px; align-items: center">
+          <div style="display: flex; gap: 8px; align-items: center">
             <input
               v-model="previewFilter"
               placeholder="输入关键词筛选..."
-              style="height: 30px; padding: 0 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12.5px"
+              class="modal-search-input"
             />
-            <button class="btn btn-sm" @click="showPreviewModal = false">关闭</button>
+            <button class="icon-btn" title="关闭" @click="showPreviewModal = false">
+              <SvgIcon name="x" :size="16" />
+            </button>
           </div>
         </div>
         <div class="modal-body">
-          <div v-if="previewLoading" style="padding: 30px; text-align: center">正在加载预览数据...</div>
+          <div v-if="previewLoading" style="padding: 30px; text-align: center; color: var(--text-muted)">
+            正在加载预览数据...
+          </div>
 
           <!-- Excel Table Preview -->
           <div v-else-if="previewExcelData" class="preview-table-wrap">
@@ -3568,7 +3783,7 @@ onUnmounted(() => {
               </thead>
               <tbody>
                 <tr v-for="(row, idx) in filteredPreviewRows" :key="idx">
-                  <td>{{ idx + 1 }}</td>
+                  <td class="tabular">{{ idx + 1 }}</td>
                   <td v-for="h in previewExcelData.headers" :key="h">{{ row[h] }}</td>
                 </tr>
               </tbody>
@@ -3579,7 +3794,7 @@ onUnmounted(() => {
           <div v-else-if="previewDocData" style="max-height: 68vh; overflow-y: auto">
             <div v-for="sec in filteredDocSections" :key="sec.sectionId" class="doc-section-card">
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px">
-                <strong :style="{ fontSize: `${Math.max(14, 19 - sec.level)}px`, color: '#1e3a8a' }">
+                <strong :style="{ fontSize: `${Math.max(14, 18 - sec.level)}px`, color: 'var(--text-primary)' }">
                   {{ sec.numberLabel }} {{ sec.title }}
                 </strong>
                 <button
@@ -3589,12 +3804,13 @@ onUnmounted(() => {
                     applyQuickPrompt(`请修改需求文档第 ${sec.numberLabel} 节《${sec.title}》（${sec.sectionId}）：`);
                   "
                 >
-                  💬 修改本节
+                  <SvgIcon name="message" :size="13" />
+                  <span>修改本节</span>
                 </button>
               </div>
               <div
                 v-if="sec.content"
-                style="white-space: pre-wrap; font-size: 13.5px; line-height: 1.65; color: #1e293b; margin-bottom: 10px"
+                style="white-space: pre-wrap; font-size: 13.5px; line-height: 1.7; color: var(--text-secondary); margin-bottom: 10px"
               >
                 {{ sec.content }}
               </div>
@@ -3622,12 +3838,11 @@ onUnmounted(() => {
     <div v-if="fullscreenDiagram" class="modal-backdrop" @click.self="fullscreenDiagram = null">
       <div class="modal-card wide" style="max-width: 1340px">
         <div class="modal-header">
-          <span>
-            🔍 全屏审图：[{{ fullscreenDiagram.diagramId }}] {{ fullscreenDiagram.title }} (v{{
-              fullscreenDiagram.revisionNo
-            }})
+          <span class="modal-title-row">
+            <SvgIcon name="maximize" :size="16" />
+            <span>全屏审图：[{{ fullscreenDiagram.diagramId }}] {{ fullscreenDiagram.title }} (v{{ fullscreenDiagram.revisionNo }})</span>
           </span>
-          <div style="display: flex; gap: 10px">
+          <div style="display: flex; gap: 8px; align-items: center">
             <button
               class="btn btn-primary btn-sm"
               @click="
@@ -3635,21 +3850,24 @@ onUnmounted(() => {
                 fullscreenDiagram = null;
               "
             >
-              💬 针对此图提修改意见
+              <SvgIcon name="message" :size="13" />
+              <span>针对此图提修改意见</span>
             </button>
-            <button class="btn btn-sm" @click="fullscreenDiagram = null">关闭</button>
+            <button class="icon-btn" title="关闭" @click="fullscreenDiagram = null">
+              <SvgIcon name="x" :size="16" />
+            </button>
           </div>
         </div>
-        <div class="modal-body" style="background: #f8fafc; text-align: center; overflow: auto">
+        <div class="modal-body" style="background: var(--bg-subtle); text-align: center; overflow: auto">
           <iframe
             v-if="fullscreenDiagram.diagramSyntax === 'html'"
-            style="width: 1280px; height: 720px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff"
+            style="width: 1280px; height: 720px; border: 1px solid var(--border); border-radius: 8px; background: #fff"
             sandbox="allow-same-origin"
             :srcdoc="fullscreenDiagram.diagramCode"
           ></iframe>
           <div
             v-else
-            style="background: #fff; padding: 16px; border-radius: 8px; display: inline-block; min-width: 80%"
+            style="background: #fff; padding: 16px; border-radius: 8px; border: 1px solid var(--border); display: inline-block; min-width: 80%"
             v-html="renderOfflineDiagramSvg(fullscreenDiagram.diagramSyntax, fullscreenDiagram.diagramCode)"
           ></div>
         </div>
