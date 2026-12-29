@@ -738,6 +738,7 @@ interface ReqFormDraft {
   useBuiltinTemplate: boolean;
   levels: ReqFormLevelDraft[];
   displayHeaders: string[];
+  includeDiagrams: boolean;
 }
 
 const reqFormDrafts = ref<Record<string, ReqFormDraft>>({});
@@ -764,6 +765,7 @@ function getReqFormDraft(card: InteractiveOptionCard): ReqFormDraft {
         wordCount: spec.targetWordCount || 250,
       })),
       displayHeaders: [...(spec.displayHeaders || [])],
+      includeDiagrams: Boolean(spec.includeDiagrams),
     };
   }
   return reqFormDrafts.value[card.id];
@@ -832,6 +834,7 @@ async function submitReqDocConfigForm(card: InteractiveOptionCard) {
       : 'builtin';
 
   const leafWords = levelWordCounts[String(generateLevels[generateLevels.length - 1])] || spec.targetWordCount || 250;
+  const includeDiagrams = Boolean((spec.activeDiagramCount || 0) > 0 && draft.includeDiagrams);
   const configPayload = {
     excelPath: spec.excelPath,
     templatePath,
@@ -843,6 +846,7 @@ async function submitReqDocConfigForm(card: InteractiveOptionCard) {
     levelWordCounts,
     displayHeaders: draft.docMode === 'doc1' ? [...draft.displayHeaders] : [],
     targetWordCount: leafWords,
+    includeDiagrams,
   };
 
   const levelSummary = draft.levels
@@ -859,6 +863,7 @@ async function submitReqDocConfigForm(card: InteractiveOptionCard) {
     `- 文档模式：${draft.docMode.toUpperCase()}\n` +
     `- 标题与生成开关：${levelSummary}\n` +
     `- 末级展示字段：${draft.displayHeaders.join('、') || '无'}\n` +
+    `- 嵌入已有图表：${includeDiagrams ? `是（嵌入本会话已有 ${spec.activeDiagramCount} 张架构图/UML）` : '否（仅导出纯需求规格说明书 Word）'}\n` +
     `\`\`\`json\n${JSON.stringify(configPayload)}\n\`\`\``;
 
   await handleSend();
@@ -2079,6 +2084,31 @@ onUnmounted(() => {
                     </div>
                   </div>
 
+                  <!-- Optional Embed Existing Diagrams Toggle (only shown when session already has diagrams, default OFF) -->
+                  <div
+                    v-if="(msg.optionCard.reqDocForm.activeDiagramCount || 0) > 0"
+                    class="reqform-toggle-card"
+                    :class="{ enabled: getReqFormDraft(msg.optionCard).includeDiagrams }"
+                  >
+                    <div
+                      class="reqform-toggle-row"
+                      @click="getReqFormDraft(msg.optionCard).includeDiagrams = !getReqFormDraft(msg.optionCard).includeDiagrams"
+                    >
+                      <span class="reqform-toggle-title">
+                        同时嵌入本会话已有的 {{ msg.optionCard.reqDocForm.activeDiagramCount }} 张架构图/UML（默认关，导出纯需求文档）
+                      </span>
+                      <span
+                        class="reqform-switch"
+                        :class="{ on: getReqFormDraft(msg.optionCard).includeDiagrams }"
+                      >
+                        <span class="reqform-switch-label">
+                          {{ getReqFormDraft(msg.optionCard).includeDiagrams ? '开' : '关' }}
+                        </span>
+                        <span class="reqform-switch-dot"></span>
+                      </span>
+                    </div>
+                  </div>
+
                   <div class="reqform-submit-row">
                     <button
                       type="button"
@@ -2394,6 +2424,31 @@ onUnmounted(() => {
                           placeholder="输入目标章节标题，如：总体架构设计"
                         />
                       </div>
+                    </div>
+                  </div>
+
+                  <!-- Optional Embed Existing Diagrams Toggle (only shown when session already has diagrams, default OFF) -->
+                  <div
+                    v-if="(msg.optionCard.reqDocForm.activeDiagramCount || 0) > 0"
+                    class="reqform-toggle-card"
+                    :class="{ enabled: getReqFormDraft(msg.optionCard).includeDiagrams }"
+                  >
+                    <div
+                      class="reqform-toggle-row"
+                      @click="getReqFormDraft(msg.optionCard).includeDiagrams = !getReqFormDraft(msg.optionCard).includeDiagrams"
+                    >
+                      <span class="reqform-toggle-title">
+                        同时嵌入本会话已有的 {{ msg.optionCard.reqDocForm.activeDiagramCount }} 张架构图/UML（默认关，导出纯需求文档）
+                      </span>
+                      <span
+                        class="reqform-switch"
+                        :class="{ on: getReqFormDraft(msg.optionCard).includeDiagrams }"
+                      >
+                        <span class="reqform-switch-label">
+                          {{ getReqFormDraft(msg.optionCard).includeDiagrams ? '开' : '关' }}
+                        </span>
+                        <span class="reqform-switch-dot"></span>
+                      </span>
                     </div>
                   </div>
 

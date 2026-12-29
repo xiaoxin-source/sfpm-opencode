@@ -673,8 +673,8 @@ server.tool(
     includeDiagrams: z
       .boolean()
       .optional()
-      .default(true)
-      .describe('若当前工作区已有架构图/UML图，是否自动嵌入 Word 文档中，默认 true'),
+      .default(false)
+      .describe('是否将当前工作区已有架构图/UML图嵌入 Word 文档中，默认 false（纯需求文档）；仅当用户在表单勾选嵌入或明确要求生成含图版时传 true'),
     architectureInsertMode: z
       .enum(['TOP', 'CHAPTER'])
       .optional()

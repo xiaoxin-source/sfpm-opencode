@@ -77,7 +77,7 @@
 3. **撰写全书章节正文**：
    - 当 `generateSectionCount >= 4`（或 `totalBatches >= 2`）时：**严禁循环委派几十次 `req-writer` 子智能体！** 直接调用 **1 次** `req_batch_generate`（默认 6 路 SSE 流式并发 + 静态前缀命中 Prefix Cache + 逐节强校验与失败重跑 + 前端实时进度条）一步完成全书撰写与校验！
    - 当 `generateSectionCount <= 3`（仅 1-3 节小文档）时：可加载 `requirement-doc` 技能撰写或直接调用 `req_batch_generate`；
-4. 调用全书 `req_validate` 确认 `status === "PASS"`，再调用 `req_export_docx` 生成 `.docx` 文件！
+4. 调用全书 `req_validate` 确认 `status === "PASS"`，再调用 `req_export_docx` 生成 `.docx` 文件（**默认 `includeDiagrams: false` 输出纯需求文档**；仅当用户在表单里明确勾选了 `includeDiagrams: true` 或口头要求嵌入已有图表时，才传 `includeDiagrams: true`）！
 5. 回复用户章节统计摘要，并主动提示：“需求文档已生成！您可以直接下载或在线预览，也可以对任意章节提修改意见，或者继续让我为您**生成系统功能架构图、用例图、时序图并嵌回文档**。”
 
 ### 第三步：需求文档多轮局部改稿

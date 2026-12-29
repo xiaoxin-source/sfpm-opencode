@@ -199,6 +199,7 @@ export function presentUserOptions(
   if (params.includeReqDocConfigForm) {
     try {
       const rec = reqInspectAndRecommend(workspaceDir, { excelPath: params.excelPath });
+      const assets = workspaceListAssets(workspaceDir);
       const defaultGenLevels =
         rec.recommendedConfig.titleHeaders.length > 0 ? [rec.recommendedConfig.titleHeaders.length] : [1];
       reqDocForm = {
@@ -216,6 +217,8 @@ export function presentUserOptions(
         generateHeaders: rec.recommendedConfig.generateHeaders,
         displayHeaders: rec.recommendedConfig.displayHeaders,
         targetWordCount: rec.recommendedConfig.targetWordCount,
+        activeDiagramCount: assets.activeDiagrams.length,
+        includeDiagrams: false,
       };
     } catch {
       // Non-fatal: fall back to standard option buttons if no Excel exists yet
@@ -1591,10 +1594,10 @@ export async function reqExportDocx(
     }
   }
 
-  // Load diagrams if includeDiagrams !== false (async concurrent PNG batch rendering + content-hash PNG cache + live progress)
+  // Load diagrams ONLY when explicitly requested (`includeDiagrams === true`), so standalone requirement doc generation always outputs a clean text document unless user opts in
   const diagramsPath = path.join(stateDir, 'diagrams.json');
   const allDiagrams: DiagramItemRecord[] =
-    params.includeDiagrams !== false && fs.existsSync(diagramsPath)
+    params.includeDiagrams === true && fs.existsSync(diagramsPath)
       ? ((JSON.parse(fs.readFileSync(diagramsPath, 'utf8')) as { diagrams?: DiagramItemRecord[] }).diagrams ?? [])
       : [];
 

@@ -108,6 +108,8 @@ export interface ReqDocConfigFormSpec {
   generateHeaders: string[];
   displayHeaders: string[];
   targetWordCount: number;
+  activeDiagramCount?: number;
+  includeDiagrams?: boolean;
 }
 
 export interface DiagramConfigFormSpec {
