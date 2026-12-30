@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { SkillManager } from './skill-manager.js';
 import type {
   ConversationRecord,
   GeneratedArtifact,
@@ -33,6 +34,7 @@ export class StudioStore {
   public readonly workspacesDir: string;
   public readonly opencodeDepsSeedDir: string;
   public readonly assetsDir: string;
+  public readonly skillManager: SkillManager;
   private readonly settingsPath: string;
   private readonly modelsPath: string;
   private readonly conversationsPath: string;
@@ -56,6 +58,7 @@ export class StudioStore {
     this.settings = this.loadSettings();
     this.models = this.loadModels();
     this.conversations = this.loadConversations();
+    this.skillManager = new SkillManager(this.dataDir, this.assetsDir);
   }
 
   private loadSettings(): StudioSettings {
@@ -536,13 +539,14 @@ export class StudioStore {
       fs.copyFileSync(agentsMdSrc, path.join(wsDir, 'AGENTS.md'));
     }
 
-    for (const skillName of ['cosmic-methodology', 'requirement-doc', 'picture-general']) {
-      const skillSrc = path.join(this.assetsDir, 'skills', skillName, 'SKILL.md');
-      if (fs.existsSync(skillSrc)) {
-        const destDir = path.join(wsDir, '.opencode', 'skills', skillName);
-        fs.mkdirSync(destDir, { recursive: true });
-        fs.copyFileSync(skillSrc, path.join(destDir, 'SKILL.md'));
-      }
+    const { signature: skillsSig } = this.skillManager.syncEnabledSkillsToWorkspace(wsDir);
+    const skillsSigPath = path.join(stateDir, 'skills_signature.txt');
+    const prevDiskSkillsSig = fs.existsSync(skillsSigPath)
+      ? fs.readFileSync(skillsSigPath, 'utf8').trim()
+      : '';
+    const skillsChanged = prevDiskSkillsSig !== '' && prevDiskSkillsSig !== skillsSig;
+    if (prevDiskSkillsSig !== skillsSig) {
+      fs.writeFileSync(skillsSigPath, skillsSig, 'utf8');
     }
 
     this.seedWorkspaceOpencodeDeps(wsDir);
@@ -652,7 +656,7 @@ export class StudioStore {
       ? crypto.createHash('sha256').update(fs.readFileSync(cfgPath, 'utf8')).digest('hex')
       : '';
 
-    const configChanged = existingDiskSig !== '' && existingDiskSig !== sig;
+    const configChanged = (existingDiskSig !== '' && existingDiskSig !== sig) || skillsChanged;
     if (existingDiskSig !== sig || prevSig !== sig) {
       fs.writeFileSync(cfgPath, configStr, 'utf8');
       this.workspaceConfigSignatures.set(convId, sig);

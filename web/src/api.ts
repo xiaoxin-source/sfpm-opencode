@@ -285,6 +285,84 @@ export interface HealthResponse {
   };
 }
 
+export type SkillCategory = 'requirement' | 'engineering' | 'quality' | 'office' | 'custom';
+export type SkillSource = 'builtin' | 'recommended' | 'custom' | 'imported';
+export type SkillSafetyLevel = 'safe' | 'caution' | 'warning';
+
+export interface SkillSafetyReport {
+  level: SkillSafetyLevel;
+  findings: string[];
+  fileCount: number;
+  hasScripts: boolean;
+}
+
+export interface SkillCompanionFile {
+  relativePath: string;
+  sizeBytes: number;
+}
+
+export interface SkillRecordSummary {
+  slug: string;
+  displayName: string;
+  description: string;
+  category: SkillCategory;
+  tags: string[];
+  icon: string;
+  source: SkillSource;
+  builtIn: boolean;
+  enabled: boolean;
+  version: string;
+  safety: SkillSafetyReport;
+  companionFiles: SkillCompanionFile[];
+  samplePrompt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SkillRecordDetail extends SkillRecordSummary {
+  content: string;
+  body: string;
+}
+
+export interface RecommendedSkillItem {
+  slug: string;
+  displayName: string;
+  description: string;
+  category: SkillCategory;
+  tags: string[];
+  icon: string;
+  version: string;
+  samplePrompt: string;
+  installed: boolean;
+  content: string;
+  body: string;
+  safety: SkillSafetyReport;
+}
+
+export interface ParsedSkillUploadPreview {
+  slug: string;
+  displayName: string;
+  description: string;
+  category: SkillCategory;
+  tags: string[];
+  content: string;
+  body: string;
+  companionFiles: Array<{ relativePath: string; sizeBytes: number; base64?: string }>;
+  safety: SkillSafetyReport;
+  existsAlready: boolean;
+  isBuiltInConflict: boolean;
+}
+
+export interface AiSkillDraft {
+  slug: string;
+  displayName: string;
+  description: string;
+  category: SkillCategory;
+  tags: string[];
+  samplePrompt: string;
+  body: string;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -439,6 +517,81 @@ export const studioApi = {
 
   getArtifactDownloadUrl: (convId: string, artifactId: string) =>
     `/api/conversations/${encodeURIComponent(convId)}/artifacts/${encodeURIComponent(artifactId)}/download`,
+
+  // ==================== Skill Library APIs ====================
+  listSkills: () =>
+    requestJson<{ installed: SkillRecordSummary[]; recommended: RecommendedSkillItem[] }>('/api/skills'),
+
+  getSkillDetail: (slug: string) =>
+    requestJson<{ skill: SkillRecordDetail }>(`/api/skills/${encodeURIComponent(slug)}`),
+
+  saveSkill: (input: {
+    slug?: string;
+    displayName: string;
+    description: string;
+    category?: SkillCategory;
+    tags?: string[];
+    icon?: string;
+    version?: string;
+    samplePrompt?: string;
+    body?: string;
+    content?: string;
+    source?: 'custom' | 'imported' | 'recommended';
+    enabled?: boolean;
+    companionFiles?: Array<{ relativePath: string; base64?: string; text?: string }>;
+  }) =>
+    requestJson<{ skill: SkillRecordDetail }>('/api/skills', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  toggleSkill: (slug: string, enabled: boolean) =>
+    requestJson<{ skill: SkillRecordSummary }>(`/api/skills/${encodeURIComponent(slug)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  deleteSkill: (slug: string) =>
+    requestJson<{ ok: boolean }>(`/api/skills/${encodeURIComponent(slug)}`, {
+      method: 'DELETE',
+    }),
+
+  duplicateSkill: (slug: string, displayName?: string) =>
+    requestJson<{ skill: SkillRecordDetail }>(`/api/skills/${encodeURIComponent(slug)}/duplicate`, {
+      method: 'POST',
+      body: JSON.stringify(displayName ? { displayName } : {}),
+    }),
+
+  installRecommendedSkill: (slug: string) =>
+    requestJson<{ skill: SkillRecordDetail }>(
+      `/api/skills/recommended/${encodeURIComponent(slug)}/install`,
+      { method: 'POST', body: '{}' },
+    ),
+
+  async uploadSkillPreview(file: File): Promise<ParsedSkillUploadPreview> {
+    const buf = await file.arrayBuffer();
+    const res = await fetch('/api/skills/upload-preview', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name),
+      },
+      body: buf,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as any)?.error || `解析技能包失败 (HTTP ${res.status})`);
+    }
+    return (data as { preview: ParsedSkillUploadPreview }).preview;
+  },
+
+  draftSkillWithAi: (input: { requirement: string; category?: string; modelId?: string }) =>
+    requestJson<{ draft: AiSkillDraft }>('/api/skills/ai-draft', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  getSkillExportUrl: (slug: string) => `/api/skills/${encodeURIComponent(slug)}/export`,
 };
 
 export async function streamChatTurn(params: {

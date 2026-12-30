@@ -14,7 +14,9 @@ import {
   type InteractiveOptionCard,
   type InteractiveOptionItem,
   type ModelProfileDto,
+  type RecommendedSkillItem,
   type ReqDocConfigFormSpec,
+  type SkillRecordSummary,
   type TokenUsageSummary,
   type TraceEventItem,
   type TraceProgressInfo,
@@ -22,6 +24,7 @@ import {
   type WorkspaceAssetsSummary,
 } from './api';
 import { renderOfflineDiagramSvg } from './diagram-svg';
+import SkillsWorkspace from './components/SkillsWorkspace.vue';
 import SvgIcon from './components/SvgIcon.vue';
 
 const health = ref<HealthResponse | null>(null);
@@ -39,6 +42,13 @@ const currentConv = ref<ConversationDetail | null>(null);
 const selectedModelId = ref<string>('');
 const showModelMenu = ref(false);
 const modelMenuEl = ref<HTMLElement | null>(null);
+const activeMainView = ref<'chat' | 'skills'>('chat');
+const installedSkills = ref<SkillRecordSummary[]>([]);
+const recommendedSkills = ref<RecommendedSkillItem[]>([]);
+const skillsLoading = ref(false);
+const showSkillMenu = ref(false);
+const skillMenuEl = ref<HTMLElement | null>(null);
+const enabledSkillsCount = computed(() => installedSkills.value.filter((s) => s.enabled).length);
 const selectedModelObj = computed(
   () => models.value.find((m) => m.id === selectedModelId.value) || models.value[0] || null,
 );
@@ -49,6 +59,9 @@ function selectModelFromMenu(id: string) {
 function handleGlobalDocClick(e: MouseEvent) {
   if (showModelMenu.value && modelMenuEl.value && !modelMenuEl.value.contains(e.target as Node)) {
     showModelMenu.value = false;
+  }
+  if (showSkillMenu.value && skillMenuEl.value && !skillMenuEl.value.contains(e.target as Node)) {
+    showSkillMenu.value = false;
   }
 }
 // Track streaming/running state per conversation ID so single-tab multi-session switching never collides
@@ -565,6 +578,44 @@ async function loadConversations() {
   }
 }
 
+async function loadSkills() {
+  skillsLoading.value = true;
+  try {
+    const res = await studioApi.listSkills();
+    installedSkills.value = res.installed;
+    recommendedSkills.value = res.recommended;
+  } catch {
+    // Non-fatal
+  } finally {
+    skillsLoading.value = false;
+  }
+}
+
+function openSkillsView() {
+  activeMainView.value = 'skills';
+  showSkillMenu.value = false;
+  void loadSkills();
+}
+
+async function handleQuickToggleSkill(skill: SkillRecordSummary) {
+  const next = !skill.enabled;
+  try {
+    await studioApi.toggleSkill(skill.slug, next);
+    skill.enabled = next;
+    void loadSkills();
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err));
+  }
+}
+
+function handleTrySkillFromCenter(prompt: string) {
+  activeMainView.value = 'chat';
+  inputText.value = prompt;
+  nextTick(() => {
+    textareaEl.value?.focus();
+  });
+}
+
 function stopBackgroundPoll() {
   if (backgroundPollTimer) {
     clearInterval(backgroundPollTimer);
@@ -605,6 +656,7 @@ function startBackgroundPoll(convId: string) {
 let selectConversationSeq = 0;
 
 async function selectConversation(id: string) {
+  activeMainView.value = 'chat';
   const reqSeq = ++selectConversationSeq;
   stopBackgroundPoll();
   const res = await studioApi.getConversation(id);
@@ -625,6 +677,7 @@ async function selectConversation(id: string) {
 }
 
 async function handleNewConversation() {
+  activeMainView.value = 'chat';
   stopBackgroundPoll();
   const res = await studioApi.createConversation(selectedModelId.value);
   await loadConversations();
@@ -1609,7 +1662,7 @@ async function openArtifactPreview(artifact: GeneratedArtifact) {
 
 onMounted(async () => {
   document.addEventListener('click', handleGlobalDocClick);
-  await Promise.all([loadModels(), loadConversations(), refreshHealth()]);
+  await Promise.all([loadModels(), loadConversations(), loadSkills(), refreshHealth()]);
   if (conversations.value.length > 0) {
     await selectConversation(conversations.value[0].id);
   } else {
@@ -1647,6 +1700,23 @@ onUnmounted(() => {
         <SvgIcon name="plus" :size="15" />
         <span>新建会话</span>
       </button>
+
+      <div class="sidebar-workspace-nav">
+        <button
+          type="button"
+          class="sidebar-nav-btn"
+          :class="{ active: activeMainView === 'skills' }"
+          @click="openSkillsView"
+        >
+          <span class="sidebar-nav-left">
+            <SvgIcon name="book" :size="15" />
+            <span>技能库</span>
+          </span>
+          <span class="sidebar-nav-badge tabular" title="当前已启用技能数">
+            {{ enabledSkillsCount }}
+          </span>
+        </button>
+      </div>
 
       <div class="sidebar-search-wrap">
         <SvgIcon name="search" :size="14" class="sidebar-search-icon" />
@@ -1780,8 +1850,22 @@ onUnmounted(() => {
       </div>
     </aside>
 
-    <!-- Main Chat Workspace -->
+    <!-- Main Workspace (Chat or WorkBuddy-Style Skills Center) -->
     <main class="main-area">
+      <SkillsWorkspace
+        v-if="activeMainView === 'skills'"
+        :installed="installedSkills"
+        :recommended="recommendedSkills"
+        :loading="skillsLoading"
+        :sidebar-collapsed="sidebarCollapsed"
+        :selected-model-id="selectedModelId"
+        @back-to-chat="activeMainView = 'chat'"
+        @toggle-sidebar="toggleSidebar"
+        @refresh="loadSkills"
+        @try-skill="handleTrySkillFromCenter"
+      />
+
+      <template v-else>
       <header class="topbar">
         <div class="topbar-left">
           <button
@@ -3251,6 +3335,54 @@ onUnmounted(() => {
                   </div>
                 </div>
               </div>
+              <!-- Quick Skills Popover (WorkBuddy-style toggle from chat bar) -->
+              <div ref="skillMenuEl" class="model-picker">
+                <button
+                  type="button"
+                  class="composer-tool-btn"
+                  title="查看并快捷启停已安装技能"
+                  @click.stop="
+                    showSkillMenu = !showSkillMenu;
+                    showModelMenu = false;
+                  "
+                >
+                  <SvgIcon name="book" :size="14" />
+                  <span>技能</span>
+                  <span class="skill-composer-count tabular">{{ enabledSkillsCount }}</span>
+                </button>
+
+                <div v-if="showSkillMenu" class="model-popover skill-quick-popover">
+                  <div class="model-popover-head">
+                    <span>已安装技能（{{ enabledSkillsCount }}/{{ installedSkills.length }} 已启用）</span>
+                  </div>
+                  <div class="model-popover-list">
+                    <div
+                      v-for="sk in installedSkills"
+                      :key="sk.slug"
+                      class="skill-quick-row"
+                      @click="handleQuickToggleSkill(sk)"
+                    >
+                      <div class="skill-quick-info">
+                        <div class="skill-quick-name">{{ sk.displayName }}</div>
+                        <div class="skill-quick-slug">{{ sk.slug }}</div>
+                      </div>
+                      <span class="skill-switch mini" :class="{ on: sk.enabled }">
+                        <span class="skill-switch-thumb"></span>
+                      </span>
+                    </div>
+                  </div>
+                  <div class="model-popover-foot">
+                    <button
+                      type="button"
+                      class="model-popover-manage"
+                      @click="openSkillsView"
+                    >
+                      <SvgIcon name="book" :size="13" />
+                      <span>进入技能库管理与添加...</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
 
             <div class="composer-tools-right">
@@ -3278,6 +3410,7 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
+      </template>
     </main>
 
     <!-- Workspace Assets & Lineage Drawer Modal -->
@@ -3652,7 +3785,20 @@ onUnmounted(() => {
           </div>
 
           <div>
-            <strong>已加载的领域 Skills：</strong>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+              <strong>已加载的领域 Skills（当前启用 {{ enabledSkillsCount }} 项）：</strong>
+              <button
+                type="button"
+                class="btn btn-sm"
+                @click="
+                  showRuntimeModal = false;
+                  openSkillsView();
+                "
+              >
+                <SvgIcon name="book" :size="13" />
+                <span>管理技能库</span>
+              </button>
+            </div>
             <ul class="runtime-ul">
               <li v-for="sk in health?.opencode?.skills || []" :key="sk.name">
                 <code>{{ sk.name }}</code> — {{ sk.description }}

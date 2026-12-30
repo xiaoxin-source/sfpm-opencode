@@ -5,9 +5,11 @@ import path from 'node:path';
 import { createOfficialSampleExcel, previewArtifactRows, validateUploadedExcelBuffer } from './cosmic-engine.js';
 import {
   OpenCodeBridgeClient,
+  buildUpstreamChatCompletionsUrl,
   forwardModelProxyRequest,
   testModelConnectivity,
 } from './opencode-bridge.js';
+import { normalizeSkillCategory, slugifySkillName } from './skill-manager.js';
 import {
   createSampleRequirementTemplateDocx,
   extractDocxTemplateParagraphs,
@@ -193,7 +195,10 @@ export function createStudioServer(params: {
       // ==================== 2. Health & OpenCode Runtime Status ====================
       if (method === 'GET' && pathname === '/api/health') {
         const probeConvId = store.listConversations()[0]?.id || '_runtime_probe';
-        const { workspaceDir } = store.prepareWorkspace(probeConvId, serverBaseUrl);
+        const { workspaceDir, configChanged } = store.prepareWorkspace(probeConvId, serverBaseUrl);
+        if (configChanged) {
+          await bridge.disposeWorkspaceInstance(store.getSettings(), workspaceDir);
+        }
         const runtime = await bridge.inspectRuntime(store.getSettings(), workspaceDir);
         sendJson(res, 200, {
           ok: true,
@@ -204,6 +209,281 @@ export function createStudioServer(params: {
           opencode: runtime,
         });
         return;
+      }
+
+      // ==================== 2.5 Skill Library Management (WorkBuddy-style) ====================
+      if (method === 'GET' && pathname === '/api/skills') {
+        sendJson(res, 200, {
+          installed: store.skillManager.listInstalledSkills(),
+          recommended: store.skillManager.listRecommendedSkills(),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/skills') {
+        const body = JSON.parse((await readRawBody(req)).toString('utf8')) as {
+          slug?: string;
+          displayName: string;
+          description: string;
+          category?: string;
+          tags?: string[];
+          icon?: string;
+          version?: string;
+          samplePrompt?: string;
+          body?: string;
+          content?: string;
+          source?: 'custom' | 'imported' | 'recommended';
+          enabled?: boolean;
+          companionFiles?: Array<{ relativePath: string; base64?: string; text?: string }>;
+        };
+        const companionBuffers = Array.isArray(body.companionFiles)
+          ? body.companionFiles.map((f) => ({
+              relativePath: f.relativePath,
+              data: f.base64 ? Buffer.from(f.base64, 'base64') : String(f.text || ''),
+            }))
+          : undefined;
+        const skill = store.skillManager.upsertCustomSkill({
+          slug: body.slug,
+          displayName: body.displayName,
+          description: body.description,
+          category: body.category ? normalizeSkillCategory(body.category) : undefined,
+          tags: body.tags,
+          icon: body.icon,
+          version: body.version,
+          samplePrompt: body.samplePrompt,
+          body: body.body,
+          content: body.content,
+          source: body.source,
+          enabled: body.enabled,
+          companionFiles: companionBuffers,
+        });
+        sendJson(res, 200, { skill });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/skills/upload-preview') {
+        const rawNameHeader = String(req.headers['x-file-name'] || 'skill.zip');
+        const originalName = decodeURIComponent(rawNameHeader);
+        const buf = await readRawBody(req, 20 * 1024 * 1024);
+        const preview = store.skillManager.parseUploadPackage(originalName, buf);
+        sendJson(res, 200, { preview });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/skills/ai-draft') {
+        const body = JSON.parse((await readRawBody(req)).toString('utf8')) as {
+          requirement?: string;
+          category?: string;
+          modelId?: string;
+        };
+        const requirement = String(body.requirement || '').trim();
+        if (!requirement) {
+          sendJson(res, 400, { error: '请先输入想创建的技能用途或工作流描述' });
+          return;
+        }
+        const model = store.getModel(body.modelId);
+        if (!model || !model.baseUrl || !model.modelId) {
+          sendJson(res, 400, { error: '请先在右上角「模型配置」中配置可用的大模型后再使用 AI 生成技能' });
+          return;
+        }
+
+        const systemPrompt = [
+          '你是专业的 AI Skill 规范设计师。请根据用户描述的业务场景与工作流，生成一份标准 OpenCode / WorkBuddy 风格的 SKILL.md 草案。',
+          '请严格只输出一个合法 JSON 对象，不要包含额外说明文字，字段如下：',
+          '{',
+          '  "slug": "小写英文短横线唯一标识，如 acceptance-test-report",',
+          '  "displayName": "简洁专业的中文技能名称（6-18字）",',
+          '  "description": "清晰描述何时触发该技能及核心价值（40-120字，供 AI 自动匹配使用）",',
+          '  "category": "requirement | engineering | quality | office | custom 五选一",',
+          '  "tags": ["标签1", "标签2", "标签3"],',
+          '  "samplePrompt": "一句可直接发送给 AI 试用此技能的自然语言示例指令",',
+          '  "body": "完整的 Markdown 正文（不含 YAML frontmatter），包含 # 标题、## 适用场景、## 执行步骤、## 输出规范、## 质量红线 等实用章节"',
+          '}',
+        ].join('\n');
+
+        const userPrompt = `业务分类偏好：${body.category || '自动判断'}\n用户需求描述：\n${requirement}`;
+        const url = buildUpstreamChatCompletionsUrl(model.baseUrl);
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+        };
+        if (model.apiKey) {
+          headers.Authorization = `Bearer ${model.apiKey}`;
+        }
+
+        const llmRes = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: model.modelId,
+            temperature: 0.4,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt },
+            ],
+          }),
+          signal: AbortSignal.timeout(90_000),
+        });
+        const rawText = await llmRes.text();
+        if (!llmRes.ok) {
+          sendJson(res, 502, {
+            error: `AI 生成技能草案失败（模型返回 HTTP ${llmRes.status}），请检查模型配置或稍后重试`,
+          });
+          return;
+        }
+        let contentText = '';
+        try {
+          const parsedResp = JSON.parse(rawText) as {
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          contentText = parsedResp.choices?.[0]?.message?.content || '';
+        } catch {
+          contentText = rawText;
+        }
+
+        const jsonMatch =
+          contentText.match(/```json\s*([\s\S]*?)```/i) ||
+          contentText.match(/```\s*([\s\S]*?)```/i) ||
+          contentText.match(/(\{[\s\S]*\})/);
+        const candidateStr = (jsonMatch ? jsonMatch[1] : contentText).trim();
+        let parsedDraft: Record<string, unknown> = {};
+        try {
+          parsedDraft = JSON.parse(candidateStr) as Record<string, unknown>;
+        } catch {
+          // Graceful fallback: use raw markdown body
+          parsedDraft = {
+            slug: slugifySkillName(requirement.slice(0, 24)),
+            displayName: requirement.slice(0, 18),
+            description: `当用户需要${requirement.slice(0, 80)}时触发此技能。`,
+            category: normalizeSkillCategory(body.category),
+            tags: ['AI 生成'],
+            samplePrompt: `请应用此技能协助处理：${requirement.slice(0, 48)}`,
+            body: contentText.trim() || `# ${requirement.slice(0, 18)}\n\n## 适用场景\n${requirement}`,
+          };
+        }
+
+        const displayName = String(parsedDraft.displayName || requirement.slice(0, 18)).trim();
+        const slug = slugifySkillName(String(parsedDraft.slug || displayName));
+        const description = String(
+          parsedDraft.description || `当用户需要${displayName}相关任务时自动触发此技能。`,
+        ).trim();
+        const category = normalizeSkillCategory(
+          String(parsedDraft.category || body.category || 'custom'),
+        );
+        const tags = Array.isArray(parsedDraft.tags)
+          ? parsedDraft.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 6)
+          : ['自定义'];
+        const samplePrompt = String(
+          parsedDraft.samplePrompt || `请使用「${displayName}」技能协助完成当前任务。`,
+        ).trim();
+        const bodyMd = String(parsedDraft.body || `# ${displayName}\n\n## 适用场景\n${description}`).trim();
+
+        sendJson(res, 200, {
+          draft: {
+            slug,
+            displayName,
+            description,
+            category,
+            tags,
+            samplePrompt,
+            body: bodyMd,
+          },
+        });
+        return;
+      }
+
+      const installRecMatch = pathname.match(/^\/api\/skills\/recommended\/([^/]+)\/install$/);
+      if (method === 'POST' && installRecMatch) {
+        const slug = decodeURIComponent(installRecMatch[1]);
+        const skill = store.skillManager.installRecommendedSkill(slug);
+        sendJson(res, 200, { skill });
+        return;
+      }
+
+      const duplicateSkillMatch = pathname.match(/^\/api\/skills\/([^/]+)\/duplicate$/);
+      if (method === 'POST' && duplicateSkillMatch) {
+        const slug = decodeURIComponent(duplicateSkillMatch[1]);
+        const raw = (await readRawBody(req)).toString('utf8');
+        const body = raw.trim() ? (JSON.parse(raw) as { displayName?: string }) : {};
+        const skill = store.skillManager.duplicateSkill(slug, body.displayName);
+        sendJson(res, 200, { skill });
+        return;
+      }
+
+      const exportSkillMatch = pathname.match(/^\/api\/skills\/([^/]+)\/export$/);
+      if (method === 'GET' && exportSkillMatch) {
+        const slug = decodeURIComponent(exportSkillMatch[1]);
+        const { fileName, buffer } = store.skillManager.exportSkillAsZip(slug);
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+        );
+        res.end(buffer);
+        return;
+      }
+
+      const singleSkillMatch = pathname.match(/^\/api\/skills\/([^/]+)$/);
+      if (singleSkillMatch) {
+        const slug = decodeURIComponent(singleSkillMatch[1]);
+        if (method === 'GET') {
+          const skill = store.skillManager.getSkillDetail(slug);
+          if (!skill) {
+            sendJson(res, 404, { error: '未找到该技能' });
+            return;
+          }
+          sendJson(res, 200, { skill });
+          return;
+        }
+        if (method === 'PATCH') {
+          const body = JSON.parse((await readRawBody(req)).toString('utf8')) as {
+            enabled?: boolean;
+            displayName?: string;
+            description?: string;
+            category?: string;
+            tags?: string[];
+            icon?: string;
+            samplePrompt?: string;
+            body?: string;
+          };
+          if (
+            typeof body.enabled === 'boolean' &&
+            body.displayName === undefined &&
+            body.description === undefined &&
+            body.body === undefined
+          ) {
+            const skill = store.skillManager.toggleSkill(slug, body.enabled);
+            sendJson(res, 200, { skill });
+            return;
+          }
+          const existing = store.skillManager.getSkillDetail(slug);
+          if (!existing) {
+            sendJson(res, 404, { error: '未找到该技能' });
+            return;
+          }
+          const updated = store.skillManager.upsertCustomSkill({
+            slug,
+            displayName: body.displayName ?? existing.displayName,
+            description: body.description ?? existing.description,
+            category: body.category ? normalizeSkillCategory(body.category) : existing.category,
+            tags: body.tags ?? existing.tags,
+            icon: body.icon ?? existing.icon,
+            samplePrompt: body.samplePrompt ?? existing.samplePrompt,
+            body: body.body ?? existing.body,
+            enabled: body.enabled ?? existing.enabled,
+          });
+          sendJson(res, 200, { skill: updated });
+          return;
+        }
+        if (method === 'DELETE') {
+          const ok = store.skillManager.deleteSkill(slug);
+          if (!ok) {
+            sendJson(res, 404, { error: '未找到该技能' });
+            return;
+          }
+          sendJson(res, 200, { ok: true });
+          return;
+        }
       }
 
       // ==================== 3. Settings & Model Management ====================
