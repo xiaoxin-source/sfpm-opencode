@@ -8,13 +8,14 @@ const props = defineProps<{
   sidebarCollapsed: boolean;
   currentConv: ConversationDetail | null;
   totalSessionAssetsCount: number;
+  workspacePaneOpen: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'toggle-sidebar'): void;
   (e: 'rename-title', title: string): void;
   (e: 'open-token-modal'): void;
-  (e: 'open-assets-modal'): void;
+  (e: 'toggle-workspace-pane'): void;
   (e: 'open-model-modal'): void;
 }>();
 
@@ -106,11 +107,12 @@ function commitTopTitleRename() {
       <button
         type="button"
         class="topbar-pill-btn"
-        title="查看本会话已上传的文件与各阶段产出物"
-        @click="emit('open-assets-modal')"
+        :class="{ active: workspacePaneOpen }"
+        :title="workspacePaneOpen ? '收起右侧分屏产物区' : '展开右侧分屏产物区（文档预览 / 审图台 / 资产台账）'"
+        @click="emit('toggle-workspace-pane')"
       >
-        <SvgIcon name="folder" :size="14" />
-        <span>资产</span>
+        <SvgIcon name="panel-right" :size="14" />
+        <span>产物区</span>
         <span v-if="totalSessionAssetsCount > 0" class="count-pill tabular">{{ totalSessionAssetsCount }}</span>
       </button>
 

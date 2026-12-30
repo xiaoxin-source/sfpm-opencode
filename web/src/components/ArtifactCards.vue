@@ -407,9 +407,13 @@ async function loadAllDiagramsForArtifact(art: GeneratedArtifact) {
               </span>
             </div>
             <div class="diagram-item-btns">
-              <button class="btn btn-sm" @click="emit('fullscreen-diagram', diag)">
-                <SvgIcon name="maximize" :size="13" />
-                <span>放大</span>
+              <button
+                class="btn btn-sm"
+                title="在右侧分屏审图台查看大图"
+                @click="emit('fullscreen-diagram', diag)"
+              >
+                <SvgIcon name="panel-right" :size="13" />
+                <span>分屏看图</span>
               </button>
               <button
                 class="btn btn-sm"
@@ -458,6 +462,15 @@ async function loadAllDiagramsForArtifact(art: GeneratedArtifact) {
           <SvgIcon name="download" :size="13" />
           <span>下载离线图集 (.html)</span>
         </a>
+        <button
+          v-if="getDiagramStats(art)!.items.length > 0"
+          type="button"
+          class="btn btn-sm"
+          @click="emit('fullscreen-diagram', getDiagramStats(art)!.items[0])"
+        >
+          <SvgIcon name="panel-right" :size="13" />
+          <span>在右侧审图台浏览</span>
+        </button>
         <button
           v-if="hasRequirementDoc"
           class="btn btn-sm btn-ghost-link"

@@ -19,21 +19,20 @@ import {
   type UploadedAttachment,
   type WorkspaceAssetsSummary,
 } from './api';
-import ArtifactPreviewModal, {
-  type PreviewDocData,
-  type PreviewExcelData,
-} from './components/ArtifactPreviewModal.vue';
-import AssetsModal from './components/AssetsModal.vue';
 import ChatComposer, { type QuickPromptChip } from './components/ChatComposer.vue';
 import ChatMessageList from './components/ChatMessageList.vue';
 import ChatTopbar from './components/ChatTopbar.vue';
-import FullscreenDiagramModal from './components/FullscreenDiagramModal.vue';
 import ModelConfigModal from './components/ModelConfigModal.vue';
 import RuntimeModal from './components/RuntimeModal.vue';
 import SkillsWorkspace from './components/SkillsWorkspace.vue';
 import StudioSidebar from './components/StudioSidebar.vue';
 import SvgIcon from './components/SvgIcon.vue';
 import TokenUsageModal from './components/TokenUsageModal.vue';
+import WorkspaceSplitPane, {
+  type PreviewDocData,
+  type PreviewExcelData,
+  type WorkspacePaneTab,
+} from './components/WorkspaceSplitPane.vue';
 
 // Core workspace data
 const health = ref<HealthResponse | null>(null);
@@ -90,18 +89,61 @@ const sidebarCollapsed = ref(
   typeof window !== 'undefined' && window.localStorage.getItem('sfpm_sidebar_collapsed') === '1',
 );
 
-// Modal states
+// Settings & diagnostic modal states
 const showModelModal = ref(false);
 const showRuntimeModal = ref(false);
 const showTokenModal = ref(false);
-const showAssetsModal = ref(false);
-const workspaceAssets = ref<WorkspaceAssetsSummary | null>(null);
 
-const showPreviewModal = ref(false);
+// Right Split-Pane Artifact Workspace (OpenWork / Claude Artifacts style)
+const RIGHT_PANE_WIDTH_KEY = 'sfpm_right_pane_width';
+function loadSavedRightPaneWidth(): number {
+  try {
+    const n = Number(window.localStorage.getItem(RIGHT_PANE_WIDTH_KEY));
+    if (Number.isFinite(n) && n >= 380 && n <= 1200) return n;
+  } catch {
+    // Ignore storage error
+  }
+  return 560;
+}
+
+const rightPaneOpen = ref(false);
+const rightPaneTab = ref<WorkspacePaneTab>('assets');
+const rightPaneMaximized = ref(false);
+const rightPaneWidth = ref<number>(typeof window !== 'undefined' ? loadSavedRightPaneWidth() : 560);
+const isResizingRightPane = ref(false);
+
+const workspaceAssets = ref<WorkspaceAssetsSummary | null>(null);
+const assetsLoading = ref(false);
 const previewLoading = ref(false);
 const previewExcelData = ref<PreviewExcelData | null>(null);
 const previewDocData = ref<PreviewDocData | null>(null);
-const fullscreenDiagram = ref<DiagramArtifactEntry | null>(null);
+const activeDiagram = ref<DiagramArtifactEntry | null>(null);
+const loadedFullDiagrams = ref<DiagramArtifactEntry[]>([]);
+
+const allSessionDiagrams = computed<DiagramArtifactEntry[]>(() => {
+  const byId = new Map<string, DiagramArtifactEntry>();
+  const arts = currentConv.value?.artifacts || [];
+  for (const art of arts) {
+    if (art.artifactType === 'diagram-bundle' && art.diagramStats?.items?.length) {
+      for (const item of art.diagramStats.items) {
+        byId.set(item.diagramId, item);
+      }
+    }
+  }
+  for (const item of loadedFullDiagrams.value) {
+    byId.set(item.diagramId, item);
+  }
+  if (activeDiagram.value && !byId.has(activeDiagram.value.diagramId)) {
+    byId.set(activeDiagram.value.diagramId, activeDiagram.value);
+  }
+  const order: Record<string, number> = { ARCHITECTURE: 0, USE_CASE: 1, SEQUENCE: 2 };
+  return Array.from(byId.values()).sort((a, b) => {
+    const ka = order[a.kind] ?? 9;
+    const kb = order[b.kind] ?? 9;
+    if (ka !== kb) return ka - kb;
+    return a.diagramId.localeCompare(b.diagramId, 'zh-CN', { numeric: true });
+  });
+});
 
 const totalSessionAssetsCount = computed(() => {
   if (!currentConv.value) return 0;
@@ -328,6 +370,10 @@ async function selectConversation(id: string) {
   ) {
     selectedModelId.value = res.conversation.selectedModelId;
   }
+  resetRightPaneConversationData();
+  if (rightPaneOpen.value) {
+    void syncRightPaneForCurrentConversation();
+  }
   await scrollToBottom(true);
 }
 
@@ -339,6 +385,10 @@ async function handleNewConversation() {
   currentConv.value = res.conversation;
   pendingAttachments.value = [];
   inputText.value = '';
+  resetRightPaneConversationData();
+  if (rightPaneOpen.value) {
+    void refreshWorkspaceAssets();
+  }
 }
 
 async function handleRenameConversation(convId: string, nextTitle: string) {
@@ -717,6 +767,9 @@ async function sendPromptTurn(
         ) {
           currentConv.value.artifacts.push(artifact);
           scrollToBottom(true);
+          if (rightPaneOpen.value) {
+            void handleLiveArtifactArrived(artifact);
+          }
         }
       },
       onOptions: ({ optionCard }) => {
@@ -777,12 +830,110 @@ async function handleAbort() {
   await studioApi.abortTurn(currentConv.value.id);
 }
 
-// ==================== Modals & Previews ====================
+// ==================== Right Split-Pane Workspace & Modals ====================
+function resetRightPaneConversationData() {
+  previewExcelData.value = null;
+  previewDocData.value = null;
+  activeDiagram.value = null;
+  loadedFullDiagrams.value = [];
+  workspaceAssets.value = null;
+}
+
+async function refreshWorkspaceAssets() {
+  const convId = currentConv.value?.id;
+  if (!convId) return;
+  assetsLoading.value = true;
+  try {
+    const res = await studioApi.getWorkspaceAssets(convId);
+    if (currentConv.value?.id === convId) {
+      workspaceAssets.value = res.assets;
+    }
+  } catch {
+    // Non-fatal
+  } finally {
+    assetsLoading.value = false;
+  }
+}
+
+async function syncRightPaneForCurrentConversation() {
+  await refreshWorkspaceAssets();
+  const arts = currentConv.value?.artifacts || [];
+  if (rightPaneTab.value === 'preview') {
+    const latestDocOrExcel = [...arts]
+      .reverse()
+      .find(
+        (a) =>
+          !a.artifactType ||
+          a.artifactType === 'cosmic-excel' ||
+          a.artifactType === 'requirement-docx',
+      );
+    if (latestDocOrExcel) {
+      await openArtifactPreview(latestDocOrExcel);
+    }
+  } else if (rightPaneTab.value === 'diagram') {
+    if (allSessionDiagrams.value.length > 0) {
+      activeDiagram.value = allSessionDiagrams.value[0];
+    }
+  }
+}
+
+async function handleLiveArtifactArrived(artifact: GeneratedArtifact) {
+  void refreshWorkspaceAssets();
+  if (
+    (!artifact.artifactType ||
+      artifact.artifactType === 'cosmic-excel' ||
+      artifact.artifactType === 'requirement-docx') &&
+    rightPaneTab.value === 'preview'
+  ) {
+    await openArtifactPreview(artifact);
+  } else if (artifact.artifactType === 'diagram-bundle' && artifact.diagramStats?.items?.length) {
+    if (rightPaneTab.value === 'diagram') {
+      const prevId = activeDiagram.value?.diagramId;
+      const updatedMatch = prevId
+        ? artifact.diagramStats.items.find((d) => d.diagramId === prevId)
+        : null;
+      activeDiagram.value = updatedMatch || artifact.diagramStats.items[0];
+    }
+  }
+}
+
+async function toggleWorkspacePane() {
+  if (rightPaneOpen.value) {
+    rightPaneOpen.value = false;
+    rightPaneMaximized.value = false;
+    return;
+  }
+  await openAssetsDrawer();
+}
+
 async function openAssetsDrawer() {
-  const convId = await ensureConversation();
-  showAssetsModal.value = true;
-  const res = await studioApi.getWorkspaceAssets(convId);
-  workspaceAssets.value = res.assets;
+  await ensureConversation();
+  rightPaneOpen.value = true;
+  rightPaneTab.value = 'assets';
+  await refreshWorkspaceAssets();
+}
+
+async function handleRightPaneTabChange(tab: WorkspacePaneTab) {
+  rightPaneTab.value = tab;
+  if (tab === 'assets') {
+    await refreshWorkspaceAssets();
+  } else if (tab === 'preview' && !previewExcelData.value && !previewDocData.value) {
+    const latestDocOrExcel = [...(currentConv.value?.artifacts || [])]
+      .reverse()
+      .find(
+        (a) =>
+          !a.artifactType ||
+          a.artifactType === 'cosmic-excel' ||
+          a.artifactType === 'requirement-docx',
+      );
+    if (latestDocOrExcel) {
+      await openArtifactPreview(latestDocOrExcel);
+    }
+  } else if (tab === 'diagram' && !activeDiagram.value) {
+    if (allSessionDiagrams.value.length > 0) {
+      activeDiagram.value = allSessionDiagrams.value[0];
+    }
+  }
 }
 
 async function handleModelSaved(modelId: string) {
@@ -797,10 +948,12 @@ async function handleModelDeleted() {
 
 async function openArtifactPreview(artifact: GeneratedArtifact) {
   if (!currentConv.value) return;
-  showPreviewModal.value = true;
+  rightPaneOpen.value = true;
+  rightPaneTab.value = 'preview';
   previewLoading.value = true;
   previewExcelData.value = null;
   previewDocData.value = null;
+  void refreshWorkspaceAssets();
   try {
     const res = await studioApi.previewArtifact(currentConv.value.id, artifact.id, 200);
     if (res.docPreview) {
@@ -816,13 +969,85 @@ async function openArtifactPreview(artifact: GeneratedArtifact) {
     }
   } catch (err) {
     alert(err instanceof Error ? err.message : String(err));
-    showPreviewModal.value = false;
   } finally {
     previewLoading.value = false;
   }
 }
 
+function openDiagramInPane(diag: DiagramArtifactEntry) {
+  activeDiagram.value = diag;
+  rightPaneOpen.value = true;
+  rightPaneTab.value = 'diagram';
+  void refreshWorkspaceAssets();
+}
+
+async function openDiagramByIdInPane(diagramId: string) {
+  const existing = allSessionDiagrams.value.find((d) => d.diagramId === diagramId);
+  if (existing) {
+    openDiagramInPane(existing);
+    return;
+  }
+  const latestBundle = [...(currentConv.value?.artifacts || [])]
+    .reverse()
+    .find((a) => a.artifactType === 'diagram-bundle');
+  if (latestBundle && currentConv.value) {
+    try {
+      const res = await studioApi.previewArtifact(currentConv.value.id, latestBundle.id);
+      if (res.diagramPreview?.items?.length) {
+        loadedFullDiagrams.value = res.diagramPreview.items;
+        const matched = res.diagramPreview.items.find((d) => d.diagramId === diagramId);
+        if (matched) {
+          openDiagramInPane(matched);
+          return;
+        }
+      }
+    } catch (err) {
+      alert(`加载图表详情失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
+function startResizeRightPane(ev: MouseEvent) {
+  ev.preventDefault();
+  if (rightPaneMaximized.value) return;
+  isResizingRightPane.value = true;
+  const startX = ev.clientX;
+  const startWidth = rightPaneWidth.value;
+
+  const onMouseMove = (moveEv: MouseEvent) => {
+    const delta = startX - moveEv.clientX;
+    const maxW = Math.max(460, Math.floor(window.innerWidth * 0.72));
+    const nextW = Math.min(maxW, Math.max(380, startWidth + delta));
+    rightPaneWidth.value = nextW;
+  };
+
+  const onMouseUp = () => {
+    isResizingRightPane.value = false;
+    window.removeEventListener('mousemove', onMouseMove);
+    window.removeEventListener('mouseup', onMouseUp);
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+    try {
+      window.localStorage.setItem(RIGHT_PANE_WIDTH_KEY, String(rightPaneWidth.value));
+    } catch {
+      // Ignore storage error
+    }
+  };
+
+  document.body.style.cursor = 'col-resize';
+  document.body.style.userSelect = 'none';
+  window.addEventListener('mousemove', onMouseMove);
+  window.addEventListener('mouseup', onMouseUp);
+}
+
+function handleGlobalKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && rightPaneMaximized.value) {
+    rightPaneMaximized.value = false;
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', handleGlobalKeydown);
   await Promise.all([loadModels(), loadConversations(), loadSkills(), refreshHealth()]);
   if (conversations.value.length > 0) {
     await selectConversation(conversations.value[0].id);
@@ -832,6 +1057,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', handleGlobalKeydown);
   stopBackgroundPoll();
 });
 </script>
@@ -889,92 +1115,137 @@ onUnmounted(() => {
           :sidebar-collapsed="sidebarCollapsed"
           :current-conv="currentConv"
           :total-session-assets-count="totalSessionAssetsCount"
+          :workspace-pane-open="rightPaneOpen"
           @toggle-sidebar="toggleSidebar"
           @rename-title="(title) => currentConv && handleRenameConversation(currentConv.id, title)"
           @open-token-modal="showTokenModal = true"
-          @open-assets-modal="openAssetsDrawer"
+          @toggle-workspace-pane="toggleWorkspacePane"
           @open-model-modal="showModelModal = true"
         />
 
-        <!-- Messages Scroll -->
-        <div ref="chatScrollEl" class="chat-scroll" @scroll="handleChatScroll">
-          <ChatMessageList
-            :conv-id="currentConv?.id || ''"
-            :messages="currentConv?.messages || []"
-            :has-requirement-doc="hasRequirementDoc"
-            :is-streaming="isStreaming"
-            :is-uploading="isUploading"
-            :submitted-card-ids="submittedCardIds"
-            :template-sync-map="reqTemplateSyncMap"
-            @trigger-file-select="triggerFileSelect"
-            @attach-sample-excel="handleAttachSampleExcel"
-            @submit-form="handleSubmitConfigForm"
-            @option-click="handleOptionItemClick"
-            @preview-artifact="openArtifactPreview"
-            @ask-revision="askRevisionOnArtifact"
-            @quick-prompt="applyQuickPrompt"
-            @fullscreen-diagram="(d) => (fullscreenDiagram = d)"
-            @ask-diagram-revision="askDiagramRevision"
-            @open-token-modal="showTokenModal = true"
-            @retry-user-message="retryUserMessage"
-            @regenerate-assistant-message="regenerateAssistantMessage"
-          />
-        </div>
-
-        <!-- Floating Scroll-to-Bottom Button -->
-        <button
-          v-if="showScrollBottomBtn"
-          type="button"
-          class="scroll-bottom-btn"
-          title="回到底部"
-          @click="scrollToBottom(true)"
+        <!-- Split Workspace Body: Chat Pane (Left) + Resizable Artifact Workspace (Right) -->
+        <div
+          class="chat-split-body"
+          :class="{ 'split-open': rightPaneOpen, 'split-maximized': rightPaneOpen && rightPaneMaximized }"
         >
-          <span v-if="isStreaming" class="live-dot"></span>
-          <SvgIcon name="arrow-down" :size="15" />
-        </button>
+          <div
+            v-show="!(rightPaneOpen && rightPaneMaximized)"
+            class="chat-pane"
+          >
+            <!-- Messages Scroll -->
+            <div ref="chatScrollEl" class="chat-scroll" @scroll="handleChatScroll">
+              <ChatMessageList
+                :conv-id="currentConv?.id || ''"
+                :messages="currentConv?.messages || []"
+                :has-requirement-doc="hasRequirementDoc"
+                :is-streaming="isStreaming"
+                :is-uploading="isUploading"
+                :submitted-card-ids="submittedCardIds"
+                :template-sync-map="reqTemplateSyncMap"
+                @trigger-file-select="triggerFileSelect"
+                @attach-sample-excel="handleAttachSampleExcel"
+                @submit-form="handleSubmitConfigForm"
+                @option-click="handleOptionItemClick"
+                @preview-artifact="openArtifactPreview"
+                @ask-revision="askRevisionOnArtifact"
+                @quick-prompt="applyQuickPrompt"
+                @fullscreen-diagram="openDiagramInPane"
+                @ask-diagram-revision="askDiagramRevision"
+                @open-token-modal="showTokenModal = true"
+                @retry-user-message="retryUserMessage"
+                @regenerate-assistant-message="regenerateAssistantMessage"
+              />
+            </div>
 
-        <!-- Floating Unified Chat Composer -->
-        <ChatComposer
-          ref="composerRef"
-          v-model="inputText"
-          v-model:selected-model-id="selectedModelId"
-          :has-messages="Boolean(currentConv?.messages?.length)"
-          :quick-prompt-chips="quickPromptChips"
-          :selected-skills="selectedComposerSkills"
-          :pending-attachments="pendingAttachments"
-          :installed-skills="installedSkills"
-          :models="models"
-          :is-streaming="isStreaming"
-          :is-uploading="isUploading"
-          @apply-quick-prompt="(p) => applyQuickPrompt(p)"
-          @drop-files="(files) => uploadFiles(files)"
-          @trigger-file-select="(accept) => triggerFileSelect(accept)"
-          @toggle-skill="toggleComposerSkill"
-          @select-skill="selectComposerSkill"
-          @remove-skill="removeComposerSkill"
-          @remove-attachment="removePendingAttachment"
-          @open-skills-view="openSkillsView"
-          @open-model-modal="showModelModal = true"
-          @open-assets-modal="openAssetsDrawer"
-          @new-conversation="handleNewConversation"
-          @send="handleSend"
-          @abort="handleAbort"
-        />
+            <!-- Floating Scroll-to-Bottom Button -->
+            <button
+              v-if="showScrollBottomBtn"
+              type="button"
+              class="scroll-bottom-btn"
+              title="回到底部"
+              @click="scrollToBottom(true)"
+            >
+              <span v-if="isStreaming" class="live-dot"></span>
+              <SvgIcon name="arrow-down" :size="15" />
+            </button>
+
+            <!-- Floating Unified Chat Composer -->
+            <ChatComposer
+              ref="composerRef"
+              v-model="inputText"
+              v-model:selected-model-id="selectedModelId"
+              :has-messages="Boolean(currentConv?.messages?.length)"
+              :quick-prompt-chips="quickPromptChips"
+              :selected-skills="selectedComposerSkills"
+              :pending-attachments="pendingAttachments"
+              :installed-skills="installedSkills"
+              :models="models"
+              :is-streaming="isStreaming"
+              :is-uploading="isUploading"
+              @apply-quick-prompt="(p) => applyQuickPrompt(p)"
+              @drop-files="(files) => uploadFiles(files)"
+              @trigger-file-select="(accept) => triggerFileSelect(accept)"
+              @toggle-skill="toggleComposerSkill"
+              @select-skill="selectComposerSkill"
+              @remove-skill="removeComposerSkill"
+              @remove-attachment="removePendingAttachment"
+              @open-skills-view="openSkillsView"
+              @open-model-modal="showModelModal = true"
+              @open-assets-modal="openAssetsDrawer"
+              @new-conversation="handleNewConversation"
+              @send="handleSend"
+              @abort="handleAbort"
+            />
+          </div>
+
+          <!-- Draggable Split Resizer -->
+          <div
+            v-if="rightPaneOpen && !rightPaneMaximized"
+            class="split-resizer"
+            :class="{ active: isResizingRightPane }"
+            title="拖动调节右侧产物区宽度"
+            @mousedown="startResizeRightPane"
+          ></div>
+
+          <!-- Right Split-Pane Artifact Workspace -->
+          <WorkspaceSplitPane
+            v-if="rightPaneOpen"
+            :style="rightPaneMaximized ? undefined : { width: `${rightPaneWidth}px` }"
+            :conv-id="currentConv?.id || ''"
+            :active-tab="rightPaneTab"
+            :maximized="rightPaneMaximized"
+            :is-streaming="isStreaming"
+            :artifacts="currentConv?.artifacts || []"
+            :preview-loading="previewLoading"
+            :excel-data="previewExcelData"
+            :doc-data="previewDocData"
+            :active-diagram="activeDiagram"
+            :all-diagrams="allSessionDiagrams"
+            :assets="workspaceAssets"
+            :assets-loading="assetsLoading"
+            @update:active-tab="handleRightPaneTabChange"
+            @toggle-maximize="rightPaneMaximized = !rightPaneMaximized"
+            @close="
+              rightPaneOpen = false;
+              rightPaneMaximized = false;
+            "
+            @select-artifact-preview="openArtifactPreview"
+            @select-diagram="openDiagramInPane"
+            @select-diagram-by-id="openDiagramByIdInPane"
+            @ask-revision="askRevisionOnArtifact"
+            @ask-diagram-revision="askDiagramRevision"
+            @quick-prompt="(p, auto) => applyQuickPrompt(p, Boolean(auto))"
+            @trigger-file-select="(accept) => triggerFileSelect(accept)"
+            @refresh-assets="refreshWorkspaceAssets"
+          />
+
+          <!-- Drag shield prevents iframe from swallowing mousemove during split resize -->
+          <div v-if="isResizingRightPane" class="split-drag-shield"></div>
+        </div>
       </template>
     </main>
 
-    <!-- Modals -->
-    <AssetsModal
-      :visible="showAssetsModal"
-      :conv-id="currentConv?.id || ''"
-      :assets="workspaceAssets"
-      @close="showAssetsModal = false"
-      @trigger-file-select="(accept) => triggerFileSelect(accept)"
-      @sync-refresh="
-        applyQuickPrompt('上游 COSMIC 数据已更新，请帮我同步更新刚才的需求规格说明书和相关图表', true)
-      "
-    />
-
+    <!-- Modals (Settings & Diagnostics) -->
     <ModelConfigModal
       :visible="showModelModal"
       :models="models"
@@ -998,21 +1269,6 @@ onUnmounted(() => {
       :visible="showTokenModal"
       :conversation="currentConv"
       @close="showTokenModal = false"
-    />
-
-    <ArtifactPreviewModal
-      :visible="showPreviewModal"
-      :loading="previewLoading"
-      :excel-data="previewExcelData"
-      :doc-data="previewDocData"
-      @close="showPreviewModal = false"
-      @revise-section="(prompt) => applyQuickPrompt(prompt)"
-    />
-
-    <FullscreenDiagramModal
-      :diagram="fullscreenDiagram"
-      @close="fullscreenDiagram = null"
-      @ask-revision="askDiagramRevision"
     />
   </div>
 </template>

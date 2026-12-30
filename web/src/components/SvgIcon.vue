@@ -64,6 +64,10 @@ withDefaults(
       <rect width="18" height="18" x="3" y="3" rx="2" />
       <path d="M9 3v18" />
     </template>
+    <template v-else-if="name === 'panel-right'">
+      <rect width="18" height="18" x="3" y="3" rx="2" />
+      <path d="M15 3v18" />
+    </template>
 
     <!-- Folder / Assets -->
     <template v-else-if="name === 'folder'">
@@ -85,6 +89,9 @@ withDefaults(
     </template>
     <template v-else-if="name === 'chevron-right'">
       <path d="m9 18 6-6-6-6" />
+    </template>
+    <template v-else-if="name === 'chevron-left'">
+      <path d="m15 18-6-6 6-6" />
     </template>
 
     <!-- Paperclip / Attach -->
@@ -173,9 +180,12 @@ withDefaults(
       <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
     </template>
 
-    <!-- Maximize / Zoom -->
+    <!-- Maximize / Minimize -->
     <template v-else-if="name === 'maximize'">
       <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+    </template>
+    <template v-else-if="name === 'minimize'">
+      <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" />
     </template>
 
     <!-- Code -->

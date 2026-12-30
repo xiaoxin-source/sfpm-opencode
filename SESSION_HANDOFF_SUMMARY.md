@@ -71,13 +71,11 @@ G:\sfpm-opencode-studio\
 │       ├── components\ReqDocConfigForm.vue # 需求规格说明书内联可视化配置表单（模板/模式/层级开关/排版项）
 │       ├── components\DiagramConfigForm.vue # 架构图与 UML 制图内联配置表单（三图种/字段/嵌入位置）
 │       ├── components\ArtifactCards.vue # COSMIC Excel / 需求 Word / 架构与 UML 审图台（含筛选分页与源码切换）产物卡
-│       ├── components\ChatComposer.vue  # 悬浮输入栏（快捷指令条、拖拽上传、+ 级联技能菜单与胶囊标签、自定义模型菜单）
-│       ├── components\AssetsModal.vue   # 工作区文件资产与上下游台账弹窗
+│       ├── components\ChatComposer.vue  # 悬浮输入栏（快捷指令条、拖拽上传、/ 快捷技能与指令浮层、+ 级联技能菜单与胶囊标签、自定义模型菜单）
+│       ├── components\WorkspaceSplitPane.vue # 类 OpenWork 右侧可收起/拖宽/全宽分屏产物区（文档预览、自适应审图台、资产台账三标签页，支持流式产出自动刷新）
 │       ├── components\ModelConfigModal.vue # 模型 CRUD、连通性检测与 OpenCode 地址配置弹窗
 │       ├── components\RuntimeModal.vue  # OpenCode 运行态、Agents/MCP/Skills 拓扑巡检弹窗
 │       ├── components\TokenUsageModal.vue # 本对话 Token KPI 与逐轮消耗明细弹窗
-│       ├── components\ArtifactPreviewModal.vue # Excel 表格与 Word 结构化章节在线预览弹窗
-│       ├── components\FullscreenDiagramModal.vue # 单张图表全屏审图弹窗
 │       ├── components\SkillsWorkspace.vue  # WorkBuddy 风格全页技能库（已安装 + 推荐市场 + 搜索分类筛选 + 添加技能下拉）
 │       ├── components\SkillDetailModal.vue # 技能详情预览、手动/AI 自然语言创建编辑、ZIP/MD 拖拽上传与安全检查弹窗
 │       ├── App.vue                      # 顶层工作台协调壳（由 4,197 行精简至 ~1,009 行，仅保留状态协调与视图装配）
@@ -191,9 +189,9 @@ G:\sfpm-opencode-studio\
    * ⏳ **连接器（MCP）**：将 `opencode.json` 中的 `mcp` 配置抽为注册表与 CRUD API，前端新增「连接器」管理页（含外部 MCP 连通测试）并在对话框 `+` 菜单接入「连接器 >」；
    * ⏳ **单兵专家 / 专家团队**：将 `agent` 装配抽离为可视化「专家团队中心」（支持复制扩展售前/测试/评审专家团、会话级锁定专家团、子专家独立绑定模型），并在对话框 `+` 菜单接入「专家 >」。
 3. **阶段 3：分屏产物工作区与安全分级**
-   * 吸收 OpenWork 交互长板，将预览、资产与审图升级为右侧可收起分屏工作区（左聊右看）；
-   * 审图台支持直接编辑单张图表源码并实时预览保存；
-   * 外部写操作 MCP 支持在前端弹出轻量确认卡片（复用现有 `optionCard` 交互样式）。
+   * ✅ 吸收 OpenWork 交互长板，已将 Excel/Word 预览、审图与会话资产台账升级为右侧可收起/拖宽/一键全宽的分屏产物工作区（左聊右看、流式产出自动刷新、行级/节级/图级一键回填左侧输入框修订）；
+   * ⏳ 审图台支持直接编辑单张图表源码并实时预览保存；
+   * ⏳ 外部写操作 MCP 支持在前端弹出轻量确认卡片（复用现有 `optionCard` 交互样式）。
 4. **阶段 4：企业级协同与运维增强**
    * 对接公司统一登录（SSO / 飞书 / 企微 / LDAP）+ 轻量 RBAC + 用户级会话隔离；
    * 团队共享 Word 模板库、多版本指标对比（v1 → v2 CFP/功能过程/章节增减）、运行态弹窗扩展（按模型实时并发/排队数与旧会话共享目录联接迁移）。
