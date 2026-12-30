@@ -35,13 +35,43 @@ const emit = defineEmits<{
   (e: 'drop-files', files: File[]): void;
   (e: 'trigger-file-select', accept: string): void;
   (e: 'toggle-skill', skill: SkillRecordSummary): void;
+  (e: 'select-skill', skill: SkillRecordSummary): void;
   (e: 'remove-skill', slug: string): void;
   (e: 'remove-attachment', id: string): void;
   (e: 'open-skills-view'): void;
   (e: 'open-model-modal'): void;
+  (e: 'open-assets-modal'): void;
+  (e: 'new-conversation'): void;
   (e: 'send'): void;
   (e: 'abort'): void;
 }>();
+
+interface SlashCommandDef {
+  id: string;
+  label: string;
+  description: string;
+  icon: string;
+}
+
+const SLASH_COMMANDS: SlashCommandDef[] = [
+  { id: 'skills', label: '管理技能库', description: '打开全页技能中心，启停、创建或导入技能', icon: 'book' },
+  { id: 'new', label: '新建会话', description: '开启一段新的空白交付会话', icon: 'plus' },
+  { id: 'assets', label: '查看会话资产', description: '查看当前会话已上传文件与各阶段产出物', icon: 'folder' },
+  { id: 'model', label: '模型与服务配置', description: '管理并测试已配置的 OpenAI 兼容模型', icon: 'settings' },
+];
+
+const PINNED_SKILLS_STORAGE_KEY = 'sfpm_pinned_slash_skills';
+
+function loadPinnedSkillSlugs(): string[] {
+  try {
+    const raw = window.localStorage.getItem(PINNED_SKILLS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
 const isDragging = ref(false);
 const showModelMenu = ref(false);
@@ -49,6 +79,16 @@ const showPlusMenu = ref(false);
 const showSkillSubmenu = ref(false);
 const skillPickerQuery = ref('');
 
+// Slash ("/") command & skill popover state
+const slashOpen = ref(false);
+const slashQuery = ref('');
+const slashRange = ref<{ start: number; end: number } | null>(null);
+const slashActiveIdx = ref(0);
+const slashDismissedKey = ref('');
+const pinnedSkillSlugs = ref<string[]>(typeof window !== 'undefined' ? loadPinnedSkillSlugs() : []);
+
+const composerBoxEl = ref<HTMLElement | null>(null);
+const slashPopoverEl = ref<HTMLElement | null>(null);
 const textareaEl = ref<HTMLTextAreaElement | null>(null);
 const modelMenuEl = ref<HTMLElement | null>(null);
 const plusMenuEl = ref<HTMLElement | null>(null);
@@ -57,6 +97,39 @@ const skillSearchInputEl = ref<HTMLInputElement | null>(null);
 const enabledInstalledSkills = computed(() => props.installedSkills.filter((s) => s.enabled));
 const enabledSkillsCount = computed(() => enabledInstalledSkills.value.length);
 const disabledSkillsCount = computed(() => props.installedSkills.length - enabledInstalledSkills.value.length);
+
+const slashFilteredSkills = computed(() => {
+  const kw = slashQuery.value.trim().toLowerCase();
+  const pinnedSet = new Set(pinnedSkillSlugs.value);
+  const filtered = enabledInstalledSkills.value.filter((s) => {
+    if (!kw) return true;
+    return `${s.slug} ${s.displayName} ${s.description} ${(s.tags || []).join(' ')}`
+      .toLowerCase()
+      .includes(kw);
+  });
+  return [...filtered].sort((a, b) => {
+    const ap = pinnedSet.has(a.slug) ? 0 : 1;
+    const bp = pinnedSet.has(b.slug) ? 0 : 1;
+    return ap - bp;
+  });
+});
+
+const slashFilteredCommands = computed(() => {
+  const kw = slashQuery.value.trim().toLowerCase();
+  if (!kw) return SLASH_COMMANDS;
+  return SLASH_COMMANDS.filter((c) =>
+    `${c.id} ${c.label} ${c.description}`.toLowerCase().includes(kw),
+  );
+});
+
+type FlatSlashItem =
+  | { kind: 'skill'; skill: SkillRecordSummary }
+  | { kind: 'command'; command: SlashCommandDef };
+
+const flatSlashItems = computed<FlatSlashItem[]>(() => [
+  ...slashFilteredSkills.value.map((skill) => ({ kind: 'skill' as const, skill })),
+  ...slashFilteredCommands.value.map((command) => ({ kind: 'command' as const, command })),
+]);
 
 const filteredPickerSkills = computed(() => {
   const kw = skillPickerQuery.value.trim().toLowerCase();
@@ -76,9 +149,20 @@ function closePlusMenu() {
   skillPickerQuery.value = '';
 }
 
+function closeSlashMenu(rememberDismiss = false) {
+  if (rememberDismiss && slashRange.value) {
+    slashDismissedKey.value = `${slashRange.value.start}:${props.modelValue}`;
+  }
+  slashOpen.value = false;
+  slashRange.value = null;
+  slashQuery.value = '';
+  slashActiveIdx.value = 0;
+}
+
 function closeMenus() {
   showModelMenu.value = false;
   closePlusMenu();
+  closeSlashMenu(false);
 }
 
 function togglePlusMenu() {
@@ -86,10 +170,108 @@ function togglePlusMenu() {
     closePlusMenu();
   } else {
     showModelMenu.value = false;
+    closeSlashMenu(false);
     showPlusMenu.value = true;
     showSkillSubmenu.value = false;
     skillPickerQuery.value = '';
   }
+}
+
+function isSkillPinned(slug: string): boolean {
+  return pinnedSkillSlugs.value.includes(slug);
+}
+
+function togglePinSkill(slug: string) {
+  const idx = pinnedSkillSlugs.value.indexOf(slug);
+  if (idx >= 0) {
+    pinnedSkillSlugs.value.splice(idx, 1);
+  } else {
+    pinnedSkillSlugs.value.unshift(slug);
+  }
+  try {
+    window.localStorage.setItem(PINNED_SKILLS_STORAGE_KEY, JSON.stringify(pinnedSkillSlugs.value));
+  } catch {
+    // Ignore storage error
+  }
+}
+
+function syncSlashTrigger(valueOverride?: string) {
+  const el = textareaEl.value;
+  if (!el || props.isStreaming || props.isUploading) {
+    closeSlashMenu(false);
+    return;
+  }
+  const value = valueOverride !== undefined ? valueOverride : el.value;
+  const caret = el.selectionStart ?? value.length;
+  const beforeCaret = value.slice(0, caret);
+  const match = beforeCaret.match(/(?:^|\s)(\/[^\s/]*)$/);
+  if (!match) {
+    slashDismissedKey.value = '';
+    closeSlashMenu(false);
+    return;
+  }
+  const token = match[1];
+  const start = caret - token.length;
+  const key = `${start}:${value}`;
+  if (slashDismissedKey.value === key) {
+    return;
+  }
+  slashDismissedKey.value = '';
+  slashRange.value = { start, end: caret };
+  slashQuery.value = token.slice(1);
+  if (!slashOpen.value) {
+    showPlusMenu.value = false;
+    showSkillSubmenu.value = false;
+    showModelMenu.value = false;
+  }
+  slashOpen.value = true;
+  slashActiveIdx.value = 0;
+}
+
+function scrollActiveSlashItemIntoView() {
+  nextTick(() => {
+    const activeEl = slashPopoverEl.value?.querySelector<HTMLElement>('.slash-item.active');
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  });
+}
+
+function removeSlashTokenFromInput(): number {
+  const range = slashRange.value;
+  if (!range) return props.modelValue.length;
+  const raw = props.modelValue;
+  const before = raw.slice(0, range.start);
+  const after = raw.slice(range.end);
+  const nextVal = `${before}${after}`;
+  emit('update:modelValue', nextVal);
+  return before.length;
+}
+
+function applySlashItem(item: FlatSlashItem) {
+  const nextCaret = removeSlashTokenFromInput();
+  closeSlashMenu(false);
+
+  if (item.kind === 'skill') {
+    emit('select-skill', item.skill);
+    nextTick(() => {
+      if (textareaEl.value) {
+        textareaEl.value.focus();
+        textareaEl.value.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+    return;
+  }
+
+  const cmdId = item.command.id;
+  if (cmdId === 'skills') emit('open-skills-view');
+  else if (cmdId === 'new') emit('new-conversation');
+  else if (cmdId === 'assets') emit('open-assets-modal');
+  else if (cmdId === 'model') emit('open-model-modal');
+}
+
+function handleTextareaInput(ev: Event) {
+  const target = ev.target as HTMLTextAreaElement;
+  emit('update:modelValue', target.value);
+  syncSlashTrigger(target.value);
 }
 
 function openSkillSubmenu(focusSearch = false) {
@@ -126,6 +308,39 @@ function handleDrop(ev: DragEvent) {
 }
 
 function handleKeydown(ev: KeyboardEvent) {
+  if (slashOpen.value) {
+    const total = flatSlashItems.value.length;
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      if (total > 0) {
+        slashActiveIdx.value = (slashActiveIdx.value + 1) % total;
+        scrollActiveSlashItemIntoView();
+      }
+      return;
+    }
+    if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      if (total > 0) {
+        slashActiveIdx.value = (slashActiveIdx.value - 1 + total) % total;
+        scrollActiveSlashItemIntoView();
+      }
+      return;
+    }
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeSlashMenu(true);
+      return;
+    }
+    if ((ev.key === 'Enter' && !ev.shiftKey) || ev.key === 'Tab') {
+      if (total > 0) {
+        ev.preventDefault();
+        const chosen = flatSlashItems.value[slashActiveIdx.value] || flatSlashItems.value[0];
+        if (chosen) applySlashItem(chosen);
+        return;
+      }
+    }
+  }
+
   if (ev.key === 'Enter' && !ev.shiftKey) {
     ev.preventDefault();
     emit('send');
@@ -136,11 +351,15 @@ function handleKeydown(ev: KeyboardEvent) {
 }
 
 function handleGlobalDocClick(e: MouseEvent) {
-  if (showModelMenu.value && modelMenuEl.value && !modelMenuEl.value.contains(e.target as Node)) {
+  const target = e.target as Node;
+  if (showModelMenu.value && modelMenuEl.value && !modelMenuEl.value.contains(target)) {
     showModelMenu.value = false;
   }
-  if (showPlusMenu.value && plusMenuEl.value && !plusMenuEl.value.contains(e.target as Node)) {
+  if (showPlusMenu.value && plusMenuEl.value && !plusMenuEl.value.contains(target)) {
     closePlusMenu();
+  }
+  if (slashOpen.value && composerBoxEl.value && !composerBoxEl.value.contains(target)) {
+    closeSlashMenu(false);
   }
 }
 
@@ -177,12 +396,71 @@ onUnmounted(() => {
     </div>
 
     <div
+      ref="composerBoxEl"
       class="composer-box"
       :class="{ dragging: isDragging }"
       @dragover.prevent="isDragging = true"
       @dragleave.prevent="isDragging = false"
       @drop.prevent="handleDrop"
     >
+      <!-- WorkBuddy-style "/" Slash Skill & Command Popover -->
+      <div v-if="slashOpen" ref="slashPopoverEl" class="slash-popover" @mousedown.prevent>
+        <div class="slash-popover-scroll">
+          <template v-if="slashFilteredSkills.length > 0">
+            <div class="slash-section-title">技能 ({{ slashFilteredSkills.length }})</div>
+            <div
+              v-for="(sk, idx) in slashFilteredSkills"
+              :key="sk.slug"
+              class="slash-item"
+              :class="{ active: slashActiveIdx === idx, selected: isSkillSelected(sk.slug) }"
+              @mouseenter="slashActiveIdx = idx"
+              @click="applySlashItem({ kind: 'skill', skill: sk })"
+            >
+              <SvgIcon name="skill-wand" :size="15" class="slash-item-icon" />
+              <span class="slash-item-name">{{ sk.displayName }}</span>
+              <span class="slash-item-slug">{{ sk.slug }}</span>
+              <span class="slash-item-desc">{{ sk.description }}</span>
+              <SvgIcon
+                v-if="isSkillSelected(sk.slug)"
+                name="check"
+                :size="13"
+                class="slash-item-check"
+              />
+              <button
+                type="button"
+                class="slash-pin-btn"
+                :class="{ pinned: isSkillPinned(sk.slug) }"
+                :title="isSkillPinned(sk.slug) ? '取消置顶' : '置顶到列表顶部'"
+                @click.stop="togglePinSkill(sk.slug)"
+              >
+                <SvgIcon name="pin" :size="13" />
+              </button>
+            </div>
+          </template>
+
+          <template v-if="slashFilteredCommands.length > 0">
+            <div class="slash-section-title">指令 ({{ slashFilteredCommands.length }})</div>
+            <div
+              v-for="(cmd, cIdx) in slashFilteredCommands"
+              :key="cmd.id"
+              class="slash-item"
+              :class="{ active: slashActiveIdx === slashFilteredSkills.length + cIdx }"
+              @mouseenter="slashActiveIdx = slashFilteredSkills.length + cIdx"
+              @click="applySlashItem({ kind: 'command', command: cmd })"
+            >
+              <SvgIcon :name="cmd.icon" :size="15" class="slash-item-icon" />
+              <span class="slash-item-name">/{{ cmd.id }}</span>
+              <span class="slash-item-cmd-label">{{ cmd.label }}</span>
+              <span class="slash-item-desc">{{ cmd.description }}</span>
+            </div>
+          </template>
+
+          <div v-if="flatSlashItems.length === 0" class="slash-empty">
+            未找到与「/{{ slashQuery }}」匹配的技能或指令
+          </div>
+        </div>
+      </div>
+
       <div
         v-if="selectedSkills.length > 0 || pendingAttachments.length > 0"
         class="pending-files"
@@ -219,8 +497,11 @@ onUnmounted(() => {
         ref="textareaEl"
         :value="modelValue"
         class="composer-textarea"
-        placeholder="输入需求指令，或拖拽 Excel (.xlsx) / Word 模板 (.docx) 到此处..."
-        @input="emit('update:modelValue', ($event.target as HTMLTextAreaElement).value)"
+        placeholder="输入需求指令、键入 / 快速调用技能，或拖拽 Excel (.xlsx) / Word 模板 (.docx) 到此处..."
+        @input="handleTextareaInput"
+        @click="syncSlashTrigger()"
+        @keyup.left="syncSlashTrigger()"
+        @keyup.right="syncSlashTrigger()"
         @keydown="handleKeydown"
       ></textarea>
 
@@ -353,6 +634,7 @@ onUnmounted(() => {
               @click.stop="
                 showModelMenu = !showModelMenu;
                 closePlusMenu();
+                closeSlashMenu(false);
               "
             >
               <SvgIcon name="cpu" :size="14" />
@@ -399,7 +681,7 @@ onUnmounted(() => {
         </div>
 
         <div class="composer-tools-right">
-          <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
+          <span class="composer-hint">/ 调用技能 · Enter 发送 · Shift+Enter 换行</span>
           <button
             v-if="isStreaming"
             type="button"

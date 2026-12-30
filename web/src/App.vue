@@ -246,6 +246,12 @@ function toggleComposerSkill(skill: SkillRecordSummary) {
   }
 }
 
+function selectComposerSkill(skill: SkillRecordSummary) {
+  if (!selectedComposerSkills.value.some((s) => s.slug === skill.slug)) {
+    selectedComposerSkills.value.push({ slug: skill.slug, displayName: skill.displayName });
+  }
+}
+
 function removeComposerSkill(slug: string) {
   selectedComposerSkills.value = selectedComposerSkills.value.filter((s) => s.slug !== slug);
 }
@@ -944,10 +950,13 @@ onUnmounted(() => {
           @drop-files="(files) => uploadFiles(files)"
           @trigger-file-select="(accept) => triggerFileSelect(accept)"
           @toggle-skill="toggleComposerSkill"
+          @select-skill="selectComposerSkill"
           @remove-skill="removeComposerSkill"
           @remove-attachment="removePendingAttachment"
           @open-skills-view="openSkillsView"
           @open-model-modal="showModelModal = true"
+          @open-assets-modal="openAssetsDrawer"
+          @new-conversation="handleNewConversation"
           @send="handleSend"
           @abort="handleAbort"
         />
