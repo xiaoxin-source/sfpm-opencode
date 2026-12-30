@@ -12,6 +12,8 @@ import {
   copyToClipboard,
   formatBytes,
   formatCompactTokens,
+  formatFullDateTime,
+  formatMessageTime,
   renderMarkdown,
 } from '../utils/formatters';
 import ArtifactCards from './ArtifactCards.vue';
@@ -343,22 +345,30 @@ onUnmounted(() => {
           v-if="msg.role === 'user' || (msg.role === 'assistant' && msg.status !== 'streaming')"
           class="msg-footer-bar"
         >
-          <button
-            v-if="msg.role === 'assistant' && (msg.tokenUsage?.totalTokens || msg.tokenUsage?.requestCount)"
-            type="button"
-            class="msg-token-inline tabular"
-            :title="`输入 ${(msg.tokenUsage?.promptTokens || 0).toLocaleString()} · 输出 ${(msg.tokenUsage?.completionTokens || 0).toLocaleString()}${msg.tokenUsage?.cacheReadTokens ? ` · 缓存命中 ${msg.tokenUsage.cacheReadTokens.toLocaleString()}` : ''} · 调用 ${msg.tokenUsage?.requestCount || 0} 次`"
-            @click="emit('open-token-modal')"
-          >
-            <span>{{ (msg.tokenUsage?.totalTokens || 0).toLocaleString() }} tokens</span>
-            <span class="dot-sep">·</span>
-            <span>{{ msg.tokenUsage?.requestCount || 0 }} 次调用</span>
-            <template v-if="msg.tokenUsage?.cacheReadTokens">
+          <div class="msg-footer-meta tabular">
+            <button
+              v-if="msg.role === 'assistant' && (msg.tokenUsage?.totalTokens || msg.tokenUsage?.requestCount)"
+              type="button"
+              class="msg-token-inline tabular"
+              :title="`输入 ${(msg.tokenUsage?.promptTokens || 0).toLocaleString()} · 输出 ${(msg.tokenUsage?.completionTokens || 0).toLocaleString()}${msg.tokenUsage?.cacheReadTokens ? ` · 缓存命中 ${msg.tokenUsage.cacheReadTokens.toLocaleString()}` : ''} · 调用 ${msg.tokenUsage?.requestCount || 0} 次`"
+              @click="emit('open-token-modal')"
+            >
+              <span>{{ (msg.tokenUsage?.totalTokens || 0).toLocaleString() }} tokens</span>
               <span class="dot-sep">·</span>
-              <span class="cache-hit-text">缓存 {{ formatCompactTokens(msg.tokenUsage.cacheReadTokens) }}</span>
-            </template>
-          </button>
-          <span v-else></span>
+              <span>{{ msg.tokenUsage?.requestCount || 0 }} 次调用</span>
+              <template v-if="msg.tokenUsage?.cacheReadTokens">
+                <span class="dot-sep">·</span>
+                <span class="cache-hit-text">缓存 {{ formatCompactTokens(msg.tokenUsage.cacheReadTokens) }}</span>
+              </template>
+            </button>
+            <span
+              v-if="msg.createdAt"
+              class="msg-time-label"
+              :title="formatFullDateTime(msg.createdAt)"
+            >
+              {{ formatMessageTime(msg.createdAt) }}
+            </span>
+          </div>
 
           <div class="msg-actions-group">
             <button
