@@ -1,7 +1,7 @@
 # SFPM OpenCode Studio 会话交接总结（Session Handoff）
 
-> 更新时间：2026-12-30（15:00）  
-> 最新基线提交：`06490b4`（本次交接文档更新后同步推送至 `origin/main`）  
+> 更新时间：2026-12-30（15:36）  
+> 最新基线提交：`2ed0f16`（本次交接文档更新后同步推送至 `origin/main`）  
 > 用途：开启新会话时快速同步完整项目上下文、已交付能力、选型决策结论、关键约束、文件结构与后续演进路线。
 
 ---
@@ -44,12 +44,13 @@ G:\sfpm-opencode-studio\
 ├── server\                              # Node.js + TypeScript 后端 & MCP 工具箱
 │   └── src\
 │       ├── main.ts                      # 进程1：启动入口（监听 :3300 + 进程级异常兜底保护）
-│       ├── server.ts                    # 进程1：HTTP/SSE 总路由、静态托管、模型代理、上传内容预检、abort.flag 写入、hiddenContext 透传
-│       ├── store.ts                     # 进程1：原子落盘存储、会话置顶/改名、opencode.json 生成、.opencode 公共依赖种子与目录联接预置
+│       ├── server.ts                    # 进程1：HTTP/SSE 总路由、Skill CRUD/上传安全扫描/AI 草案/导出 API、显式选技能对话透传、静态托管、模型代理、上传内容预检、abort.flag 写入
+│       ├── store.ts                     # 进程1：原子落盘存储、会话置顶/改名、opencode.json 生成、SkillManager 集成与工作区热同步、.opencode 公共依赖种子与目录联接预置
+│       ├── skill-manager.ts             # 进程1：WorkBuddy 风格技能注册中心（内置保护、8 套推荐技能库、自定义/导入 CRUD、安全扫描、ZIP 导入导出、.opencode/skills 热同步）
 │       ├── opencode-bridge.ts           # 进程1：OpenCode :4096 通信桥梁、按模型分桶并发限流队列、流式中断安全收口、Token 统计与探活
 │       ├── docx-template-cloner.ts      # 工具模块：零依赖原生 .docx 模板原包克隆（100% 保留 styles.xml/outlineLvl/theme/页眉页脚）
-│       ├── zip-builder.ts               # 工具模块：UTF-8 标准 ZIP 构造器（测试用）
-│       ├── types.ts                     # 公共：统一 TypeScript 数据结构
+│       ├── zip-builder.ts               # 工具模块：UTF-8 标准 ZIP 构造器（测试与技能包导出用）
+│       ├── types.ts                     # 公共：统一 TypeScript 数据结构（含 Skill 元数据与消息级 selectedSkills）
 │       ├── mcp-cosmic-server.ts         # 进程3：Stdio MCP Server（sfpm-suite，共注册 29 个确定性工具）
 │       ├── cosmic-engine.ts             # 进程3：COSMIC 基础引擎（预检、校验、清理幽灵尾行、居中合并、日期命名导出）
 │       ├── cosmic-batch.ts              # 进程3：COSMIC 并发批量引擎（默认 full-erwx 四步口径/可切 semantic、同模块防撞名、v2 缓存）
@@ -57,14 +58,16 @@ G:\sfpm-opencode-studio\
 │       ├── reqdoc-batch.ts              # 进程3：需求文档并发批量撰写引擎（180s/60s 推理适配、reasoning_content 进度、350ms 急停）
 │       ├── diagram-engine.ts            # 进程3：1280×720 HTML 清洗与校验、标准 UML 2.5 时序图与用例图离线 SVG 渲染、4 路缓存截图
 │       └── diagram-batch.ts             # 进程3：架构图/UML 并发批量生成引擎（180s 默认 / 架构图 300s、UML 2.5 规范、350ms 急停）
-│   └── test\studio-e2e.test.ts          # 5 组全量自动化回归与真实 OpenCode 1.19.6 E2E 测试
+│   └── test\studio-e2e.test.ts          # 6 组全量自动化回归与真实 OpenCode 1.19.6 E2E 测试（含 Skill 技能库全生命周期测试）
 ├── web\                                 # Vue 3 + Vite 对话前端（Antigravity/Claude 极简浅色一体风）
 │   └── src\
 │       ├── components\SvgIcon.vue       # 零依赖 1.7px 线宽单色 SVG 图标库（全站零 Emoji）
-│       ├── App.vue                      # 极简浅色工作台、单行侧栏、悬浮复合输入栏 + 自定义模型菜单、内联表单、审图台与弹窗
-│       ├── api.ts                       # HTTP/SSE 客户端与类型定义
+│       ├── components\SkillsWorkspace.vue  # WorkBuddy 风格全页技能库（已安装 + 推荐市场 + 搜索分类筛选 + 添加技能下拉）
+│       ├── components\SkillDetailModal.vue # 技能详情预览、手动/AI 自然语言创建编辑、ZIP/MD 拖拽上传与安全检查弹窗
+│       ├── App.vue                      # 极简浅色工作台、单行侧栏（含技能库入口）、悬浮输入栏（+ 级联技能选择菜单与胶囊标签 + 自定义模型菜单）、内联表单、审图台与弹窗
+│       ├── api.ts                       # HTTP/SSE 客户端与类型定义（含全套 Skill API 与 selectedSkillSlugs 透传）
 │       ├── diagram-svg.ts               # 浏览器端离线 UML 2.5 时序图 / 用例图 / 架构 JSON 转 SVG 渲染器
-│       └── style.css                    # 暖灰浅色设计体系与极细透明滚条
+│       └── style.css                    # 暖灰浅色设计体系、技能库卡片/开关/级联菜单与极细透明滚条
 ├── start-prod.ps1                       # 自动重编前后端 + 停旧 :3300 + 拉起 :4096 与 :3300
 ├── 双击启动_公司部署版.bat                # 公司电脑双击启动入口（调用 start-prod.ps1）
 ├── pack-for-company.ps1                 # 公司电脑离线绿色版打包脚本（自动携带 opencode-deps-seed）
@@ -85,7 +88,7 @@ G:\sfpm-opencode-studio\
 
 ---
 
-## 4. 本轮会话（2026-12-29 至 2026-12-30）核心交付汇总（`649c40e` 至 `075a48d`）
+## 4. 近期核心交付汇总（2026-12-29 至 2026-12-30，`649c40e` 至 `2ed0f16`）
 
 ### 4.1 深度对比原 Java 基线并完成三大引擎质量对齐（`8f4862c`）
 * **对比背景**：逐项对比 `G:\对比\opencode` 与 `G:\对比\原java程序` 在同一输入下的 COSMIC Excel、Word 需求文档（`requirement-doc (7).docx` 模板）与 17 张设计图，补齐全部基线差距同时保持 OpenCode 编排自由度：
@@ -136,27 +139,40 @@ G:\sfpm-opencode-studio\
   * 形成面向项目经理的完整评估文档 [UI选型与演进方案对比评估报告.md](file:///G:/sfpm-opencode-studio/UI选型与演进方案对比评估报告.md)；
   * 明确推荐**坚持现有自研 Web 工作台底座 + 按 4 阶段吸收 WorkBuddy 平台化能力与 OpenWork 分屏交互**，同时保持底层 Skill 与 MCP 资产与 OpenCode 生态标准兼容。
 
+### 4.6 WorkBuddy 风格 Skill 技能库与对话 `+` 级联选技能全链路落地（`aea800a` / `2ed0f16`）
+* **后端技能注册中心与 OpenCode 热同步（[skill-manager.ts](file:///G:/sfpm-opencode-studio/server/src/skill-manager.ts)、[store.ts](file:///G:/sfpm-opencode-studio/server/src/store.ts)、[server.ts](file:///G:/sfpm-opencode-studio/server/src/server.ts)）**：
+  * 抽离原硬编码的 3 个内置技能，构建持久化技能注册表（内置 3 套核心 SFPM 技能受保护不可删、可启停或一键复制为自定义副本；新增 8 套面向软件工程与办公协作的离线精选推荐技能：接口规格契约、测试大纲与边界用例、数据库模型、标书合规评审、需求变更影响评估、等保安全清单、项目评审纪要、研发项目周报）；
+  * 完整开放 10 个 Skill REST API：`GET /api/skills`、详情、创建/更新、启停 `PATCH`、卸载 `DELETE`、复制副本、推荐一键安装、`.zip`/`SKILL.md` 上传解析与静态安全扫描（已消除反引号内 `<script>` 文档规则误报）、`.zip` 导出、以及调用当前配置大模型的 `POST /api/skills/ai-draft` 自然语言生成 `SKILL.md` 草案；
+  * `prepareWorkspace` 动态将「已启用」技能同步至工作区并清理停用/卸载旧目录，按内容指纹计算 `configChanged` 自动触发 OpenCode 实例热重载；同步更新 [AGENTS.md](file:///G:/sfpm-opencode-studio/opencode-assets/AGENTS.md) 与 [sfpm-orchestrator.md](file:///G:/sfpm-opencode-studio/opencode-assets/agents/sfpm-orchestrator.md) 引导主控加载已启用技能。
+* **WorkBuddy 风格全页技能库 UI（[SkillsWorkspace.vue](file:///G:/sfpm-opencode-studio/web/src/components/SkillsWorkspace.vue)、[SkillDetailModal.vue](file:///G:/sfpm-opencode-studio/web/src/components/SkillDetailModal.vue)）**：
+  * 左侧边栏「新建会话」下方新增「技能库」导航入口（带实时启用数徽标），切入上下分层的技能中心：上半区「已安装技能」（开关启停、详情、试用、编辑/复制、导出 `.zip`、卸载），下半区「推荐技能库」（预览规范 + `+ 安装` 一键装配）；
+  * 顶部支持搜索、分类筛选、`仅看已启用` 与 `+ 添加技能` 下拉菜单（AI 自然语言创建 / 手动编写 / 上传 `.zip` 或 `SKILL.md` 含安全检查）。
+* **对话框 `+` 级联技能选择器与胶囊显式调用（[App.vue](file:///G:/sfpm-opencode-studio/web/src/App.vue)、[style.css](file:///G:/sfpm-opencode-studio/web/src/style.css)）**：
+  * 输入框左下角升级为 WorkBuddy 同款 `+`/`×` 级联菜单（`添加文件 >` + `技能 >`，为后续挂载「专家」「连接器」留好自然位置），悬停/点击「技能」在右侧展开带搜索框的技能面板（柔色首字母徽标 + 技能名 + 单行说明 + 底部「管理技能」入口）；
+  * 点选技能后在输入框顶部生成圆角技能胶囊（如 `COSMIC 功能点度量规范 ×`，支持多选、点 `×` 或空框退格移除；从技能库点「试用」也会同步挂载该胶囊）；
+  * 发送消息时透传 `selectedSkillSlugs` 并持久化到用户消息的 `selectedSkills`（聊天气泡同步展示胶囊），后端隐式向主控注入优先加载对应 `skill` 标识的指令，零内部路径暴露。
+
 ---
 
 ## 5. 环境事实与最新验证结果
 
 * **本机环境**：Windows、Node `v24.12.0`、`opencode` `1.19.6`、Microsoft Edge、PowerPoint（支持 Python `win32com.client` COM 导出验证）；另已安装 OpenWork `v0.18.84` 公开版供对照体验（`C:\Users\85119\AppData\Local\Programs\@openworkdesktop\OpenWork.exe`，安装包在 `Downloads\openwork-win-x64-0.18.84.exe`，随时可卸载）。
 * **最新验证结果**：
-  * `G:\sfpm-opencode-studio\web`：`npm run build` → **exit 0**（764ms，16 modules），并经无头 Edge 实机渲染截图验视觉；
-  * `G:\sfpm-opencode-studio\server`：`npm test` → **exit 0（5/5 PASS）**；
-  * PPT：PowerPoint COM 打开与多页 PNG 导出零报错，逐页目视校验无溢出/无拉伸；
-  * 汇报文档：[UI选型与演进方案对比评估报告.md](file:///G:/sfpm-opencode-studio/UI选型与演进方案对比评估报告.md) 已校验零内部路径泄露、无双波浪号误渲染，已推送至 `origin/main`。
+  * `G:\sfpm-opencode-studio\web`：`npm run build` → **exit 0**（1.18s，20 modules），并经无头 Edge 实机渲染截图验视觉（覆盖技能库全页、添加菜单、详情弹窗、AI 创建弹窗、对话框 `+` 级联技能菜单与输入框胶囊标签）；
+  * `G:\sfpm-opencode-studio\server`：`npm test` → **exit 0（6/6 PASS）**（新增第 6 组 Skill 技能库全生命周期与 `selectedSkillSlugs` 持久化回归测试）；
+  * PPT 与选型文档均已完成校验并推送至 `origin/main`。
 
 ---
 
 ## 6. 后续演进规划与待办（已与选型报告对齐）
 
-1. **阶段 1：打地基与降本（优先推荐）**
-   * **前端组件化拆分**：将近 3,900 行的 [App.vue](file:///G:/sfpm-opencode-studio/web/src/App.vue) 拆分为侧栏、对话流、配置表单、产物卡、审图台与弹窗独立组件；
-   * **按 Agent 收紧 OpenCode MCP 工具白名单**：将 [store.ts](file:///G:/sfpm-opencode-studio/server/src/store.ts#L557-L639) 中 6 个子 Agent 共用的 `subagentToolPolicy` 升级为 `"sfpm-suite_*": false` + 单工具白名单，显著减少无效输入 Token 并防跨领域误调。
-2. **阶段 2：WorkBuddy 式平台化管理中心**
-   * 将 [store.ts](file:///G:/sfpm-opencode-studio/server/src/store.ts#L539-L645) 中写死的 Skill / MCP / Agent 装配逻辑抽离为持久化 JSON 注册表与 REST CRUD API（内置资产受保护，支持复制自定义）；
-   * 前端侧栏新增轻量入口，上线「专家团队中心」「技能库（Skills）」「连接器（MCP）」可视化管理页（含外部 MCP 连通测试、会话级锁定专家团、允许子专家独立绑定模型）。
+1. **阶段 1：打地基与降本**
+   * **前端组件化拆分**：将 [App.vue](file:///G:/sfpm-opencode-studio/web/src/App.vue) 剩余的对话流、配置表单、产物卡、审图台与弹窗继续拆分为独立组件（技能中心已率先模块化拆出 `SkillsWorkspace.vue` 与 `SkillDetailModal.vue`）；
+   * **按 Agent 收紧 OpenCode MCP 工具白名单**：将 [store.ts](file:///G:/sfpm-opencode-studio/server/src/store.ts#L565-L645) 中 6 个子 Agent 共用的 `subagentToolPolicy` 升级为 `"sfpm-suite_*": false` + 单工具白名单，显著减少无效输入 Token 并防跨领域误调。
+2. **阶段 2：WorkBuddy 式平台化管理中心（进度：Skill 技能库已完成 ✅）**
+   * ✅ **技能库（Skills）**：已完成动态注册表、全页管理中心、推荐技能市场、AI 草案、ZIP 上传安全扫描、OpenCode 热同步与对话 `+` 级联选技能胶囊；
+   * ⏳ **连接器（MCP）**：将 `opencode.json` 中的 `mcp` 配置抽为注册表与 CRUD API，前端新增「连接器」管理页（含外部 MCP 连通测试）并在对话框 `+` 菜单接入「连接器 >」；
+   * ⏳ **单兵专家 / 专家团队**：将 `agent` 装配抽离为可视化「专家团队中心」（支持复制扩展售前/测试/评审专家团、会话级锁定专家团、子专家独立绑定模型），并在对话框 `+` 菜单接入「专家 >」。
 3. **阶段 3：分屏产物工作区与安全分级**
    * 吸收 OpenWork 交互长板，将预览、资产与审图升级为右侧可收起分屏工作区（左聊右看）；
    * 审图台支持直接编辑单张图表源码并实时预览保存；
