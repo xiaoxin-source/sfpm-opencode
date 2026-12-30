@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue';
+import { nextTick, ref } from 'vue';
 import type { ConversationSummary, HealthResponse, TokenUsageSummary } from '../api';
 import { formatCompactTokens, formatRelativeTime, getConversationTooltip } from '../utils/formatters';
 import SvgIcon from './SvgIcon.vue';
@@ -27,22 +27,8 @@ const emit = defineEmits<{
   (e: 'open-runtime-modal'): void;
 }>();
 
-const convSearchQuery = ref('');
 const renamingConvId = ref<string | null>(null);
 const renameDraft = ref('');
-
-const filteredConversations = computed(() => {
-  const kw = convSearchQuery.value.trim().toLowerCase();
-  if (!kw) return props.conversations;
-  return props.conversations.filter((c) => {
-    const stageText = [
-      c.stages?.cosmic ? 'cosmic 功能点 excel' : '',
-      c.stages?.reqDoc ? '需求文档 word docx' : '',
-      c.stages?.diagrams ? '架构图 用例图 时序图 uml' : '',
-    ].join(' ');
-    return `${c.title} ${stageText}`.toLowerCase().includes(kw);
-  });
-});
 
 function startSidebarRename(c: ConversationSummary, ev?: Event) {
   ev?.stopPropagation();
@@ -110,30 +96,11 @@ function commitSidebarRename(convId: string) {
       </button>
     </div>
 
-    <div class="sidebar-search-wrap">
-      <SvgIcon name="search" :size="14" class="sidebar-search-icon" />
-      <input
-        v-model="convSearchQuery"
-        type="text"
-        class="sidebar-search-input"
-        placeholder="搜索会话..."
-      />
-      <button
-        v-if="convSearchQuery"
-        type="button"
-        class="sidebar-search-clear"
-        title="清空搜索"
-        @click="convSearchQuery = ''"
-      >
-        <SvgIcon name="x" :size="13" />
-      </button>
-    </div>
-
     <div class="sidebar-section-label">会话列表</div>
 
     <div class="conv-list">
       <div
-        v-for="c in filteredConversations"
+        v-for="c in conversations"
         :key="c.id"
         class="conv-item"
         :class="{ active: currentConvId === c.id, pinned: c.pinned }"
@@ -206,8 +173,8 @@ function commitSidebarRename(convId: string) {
         </div>
       </div>
 
-      <div v-if="filteredConversations.length === 0" class="sidebar-empty-hint">
-        {{ convSearchQuery ? '没有匹配的会话' : '暂无会话' }}
+      <div v-if="conversations.length === 0" class="sidebar-empty-hint">
+        暂无会话
       </div>
     </div>
 
