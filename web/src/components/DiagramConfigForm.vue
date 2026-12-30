@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { reactive } from 'vue';
 import type { DiagramConfigFormSpec } from '../api';
+import { toast } from '../composables/useToast';
 import { cleanDisplayFileName } from '../utils/formatters';
 import SvgIcon from './SvgIcon.vue';
 
@@ -106,7 +107,7 @@ function handleSubmit() {
   const spec = props.spec;
 
   if (!draft.includeArchitecture && !draft.includeUseCase && !draft.includeSequence) {
-    alert('请至少勾选一种要生成的图表类型（系统功能架构图 / 业务用例图 / 业务时序图）');
+    toast.warning('请至少勾选一种要生成的图表类型（系统功能架构图 / 业务用例图 / 业务时序图）');
     return;
   }
 
@@ -116,7 +117,7 @@ function handleSubmit() {
     draft.architectureInsertMode === 'TARGET' &&
     !draft.architectureInsertTarget.trim()
   ) {
-    alert('请选择或输入功能架构图要插入的目标章节标题');
+    toast.warning('请选择或输入功能架构图要插入的目标章节标题');
     return;
   }
 

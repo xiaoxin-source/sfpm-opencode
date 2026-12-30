@@ -61,26 +61,45 @@ function drawStickActor(cx: number, cy: number, scale = 1): string {
   );
 }
 
+interface ArchJsonNode {
+  title?: string;
+  items?: string[];
+}
+
+interface ArchJsonSection {
+  title?: string;
+  nodes?: ArchJsonNode[];
+}
+
+interface ArchJsonGroup {
+  title?: string;
+  sections?: ArchJsonSection[];
+}
+
+interface ArchJsonPayload {
+  groups?: ArchJsonGroup[];
+}
+
 export function renderOfflineDiagramSvg(syntax: DiagramSyntax, rawCode: string): string {
   const code = String(rawCode || '').trim();
   if (!code) return '';
 
   if (syntax === 'architecture-json') {
-    let source: any;
+    let source: ArchJsonPayload;
     try {
-      source = JSON.parse(code);
+      source = JSON.parse(code) as ArchJsonPayload;
     } catch {
       return '';
     }
     const group = Array.isArray(source?.groups) ? source.groups[0] : null;
     if (!group) return '';
-    const sections: any[] = Array.isArray(group.sections) ? group.sections : [];
+    const sections: ArchJsonSection[] = Array.isArray(group.sections) ? group.sections : [];
     const width = 1160;
     let y = 68;
     const parts: string[] = [];
 
     for (const sec of sections) {
-      const nodes: any[] = Array.isArray(sec.nodes) ? sec.nodes : [];
+      const nodes: ArchJsonNode[] = Array.isArray(sec.nodes) ? sec.nodes : [];
       const cols = Math.min(3, Math.max(1, nodes.length));
       const rows = Math.ceil(Math.max(1, nodes.length) / cols);
       const colW = (width - 72 - (cols - 1) * 14) / cols;
@@ -88,7 +107,7 @@ export function renderOfflineDiagramSvg(syntax: DiagramSyntax, rawCode: string):
       const secH = 44 + rows * nodeH + Math.max(0, rows - 1) * 12 + 14;
       parts.push(`<rect x="24" y="${y}" width="${width - 48}" height="${secH}" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>`);
       parts.push(`<text x="42" y="${y + 28}" font-family="Arial,'Microsoft YaHei',sans-serif" font-size="15" font-weight="700" fill="#1d4ed8">${escapeXml(sec.title || '业务域')}</text>`);
-      nodes.forEach((node: any, idx: number) => {
+      nodes.forEach((node: ArchJsonNode, idx: number) => {
         const c = idx % cols;
         const r = Math.floor(idx / cols);
         const nx = 36 + c * (colW + 14);
@@ -379,7 +398,7 @@ export function renderOfflineDiagramSvg(syntax: DiagramSyntax, rawCode: string):
       const rawFrom = positions.get(ev.from) ?? padX + 10;
       const rawTo = positions.get(ev.to) ?? width - padX - 10;
       const cleanLabel = ev.label
-        .replace(/^\d+[\.\)、]\s*/, '')
+        .replace(/^\d+[.)、]\s*/, '')
         .replace(/\\n/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();

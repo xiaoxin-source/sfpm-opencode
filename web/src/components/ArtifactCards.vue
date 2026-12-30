@@ -1,11 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue';
-import {
-  studioApi,
-  type DiagramArtifactEntry,
-  type DiagramBundleStats,
-  type GeneratedArtifact,
-} from '../api';
+import { studioApi, type DiagramArtifactEntry, type DiagramBundleStats, type GeneratedArtifact } from '../api';
+import { toast } from '../composables/useToast';
 import { renderOfflineDiagramSvg } from '../diagram-svg';
 import SvgIcon from './SvgIcon.vue';
 
@@ -100,7 +96,7 @@ async function loadAllDiagramsForArtifact(art: GeneratedArtifact) {
       expandedDiagramBundles.value[art.id] = full;
     }
   } catch (err) {
-    alert(`加载全部图表失败：${err instanceof Error ? err.message : String(err)}`);
+    toast.error(`加载全部图表失败：${err instanceof Error ? err.message : String(err)}`);
   } finally {
     st.loadingAll = false;
   }

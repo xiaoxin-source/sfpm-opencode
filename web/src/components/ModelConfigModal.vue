@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import { studioApi, type ModelProfileDto } from '../api';
+import { toast } from '../composables/useToast';
 import SvgIcon from './SvgIcon.vue';
 
 const props = defineProps<{
@@ -101,7 +102,7 @@ async function handleDeleteModel(id: string) {
     emit('deleted');
     resetNewModelForm();
   } catch (err) {
-    alert(err instanceof Error ? err.message : String(err));
+    toast.error(err instanceof Error ? err.message : String(err));
   }
 }
 

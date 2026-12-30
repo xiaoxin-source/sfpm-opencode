@@ -6,7 +6,14 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5176",
     "build": "vite build",
-    "preview": "vite preview --host 127.0.0.1 --port 5176"
+    "preview": "vite preview --host 127.0.0.1 --port 5176",
+    "typecheck": "vue-tsc --noEmit",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write \"src/**/*.{ts,vue,css}\"",
+    "format:check": "prettier --check \"src/**/*.{ts,vue,css}\"",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run lint && npm run test && npm run build"
   },
   "dependencies": {
     "@vue-office/excel": "^1.7.14",
@@ -14,11 +21,21 @@
     "jszip": "^3.10.2",
     "marked": "^15.0.7",
     "vue": "^3.5.13",
-    "vue-demi": "^0.14.10"
+    "vue-demi": "^0.14.10",
+    "vue-router": "^4.6.5"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@vitejs/plugin-vue": "^5.2.1",
+    "eslint": "^9.39.5",
+    "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-vue": "^9.33.0",
+    "globals": "^15.15.0",
+    "prettier": "^3.10.3",
     "typescript": "^5.7.3",
-    "vite": "^6.2.0"
+    "typescript-eslint": "^8.79.0",
+    "vite": "^6.2.0",
+    "vitest": "^3.2.7",
+    "vue-tsc": "^3.4.5"
   }
 }

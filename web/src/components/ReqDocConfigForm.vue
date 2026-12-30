@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, watch } from 'vue';
 import type { ReqDocConfigFormSpec } from '../api';
+import { toast } from '../composables/useToast';
 import { cleanDisplayFileName } from '../utils/formatters';
 import SvgIcon from './SvgIcon.vue';
 
@@ -122,13 +123,13 @@ function handleSubmit() {
 
   const titleHeaders = draft.levels.map((l) => l.header).filter(Boolean);
   if (titleHeaders.length === 0) {
-    alert('请至少选择一个标题列');
+    toast.warning('请至少选择一个标题列');
     return;
   }
   const seenHeaders = new Set<string>();
   for (const h of titleHeaders) {
     if (seenHeaders.has(h)) {
-      alert(`标题层级中重复选择了「${h}」，请为不同级别选择不同的列名后再提交。`);
+      toast.warning(`标题层级中重复选择了「${h}」，请为不同级别选择不同的列名后再提交`);
       return;
     }
     seenHeaders.add(h);

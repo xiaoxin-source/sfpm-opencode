@@ -59,32 +59,40 @@ G:\sfpm-opencode-studio\
 │       ├── diagram-engine.ts            # 进程3：1280×720 HTML 清洗与校验、标准 UML 2.5 时序图与用例图离线 SVG 渲染、4 路缓存截图
 │       └── diagram-batch.ts             # 进程3：架构图/UML 并发批量生成引擎（180s 默认 / 架构图 300s、UML 2.5 规范、350ms 急停）
 │   └── test\studio-e2e.test.ts          # 6 组全量自动化回归与真实 OpenCode 1.19.6 E2E 测试（含 Skill 技能库全生命周期测试）
-├── web\                                 # Vue 3 + Vite 对话前端（Antigravity/Claude 极简浅色一体风，已完成模块化组件拆分）
+├── web\                                 # Vue 3 + Vite 对话前端（标准企业级前端工程规范：Vue Router + Composables + 分层 API/Types + 分域 CSS + vue-tsc + ESLint + Prettier + Vitest）
+│   ├── eslint.config.js                 # ESLint 9 Flat Config（Vue 3 + TypeScript + Prettier）
+│   ├── .prettierrc.json                 # 代码格式化统一规范
+│   ├── vitest.config.ts                 # Vitest 前端单元测试配置
 │   └── src\
-│       ├── utils\formatters.ts          # 公共纯函数（Markdown 渲染、文件名清洗、时间/Token/字节格式化、剪贴板复制）
+│       ├── router\index.ts              # Vue Router 4（/chat/:id、/skills，支持浏览器刷新直达与前进后退）
+│       ├── types\                       # 按领域拆分的 TypeScript 类型定义（models.ts / chat.ts / skills.ts / index.ts）
+│       ├── api\                         # 分层 HTTP/SSE 客户端（client.ts / models.ts / chat.ts / skills.ts / index.ts；api.ts 保留兼容重导出）
+│       ├── composables\                 # 领域状态与业务逻辑（useChatWorkspace.ts / useWorkspacePane.ts / useToast.ts）
+│       ├── styles\                      # 分域样式体系（tokens.css / layout.css / chat.css / skills.css / workspace-pane.css / index.css）
+│       ├── utils\formatters.ts          # 公共纯函数（Markdown 渲染、文件名清洗、中文消息时间/Token/字节格式化、剪贴板复制）
+│       ├── __tests__\                   # Vitest 单元测试（formatters.test.ts / diagram-svg.test.ts / useToast.test.ts）
 │       ├── components\SvgIcon.vue       # 零依赖 1.7px 线宽单色 SVG 图标库（全站零 Emoji）
+│       ├── components\ToastHost.vue     # 全局非阻塞 Toast 通知栈（全站替换原生 alert）
 │       ├── components\StudioSidebar.vue # 左侧单行会话栏、搜索/置顶/内联改名、工作台导航入口（技能库/后续专家与连接器）与底栏状态
-│       ├── components\ChatTopbar.vue    # 极简顶栏（侧栏切换、可编辑会话标题、Token 明细/资产/模型设置入口）
+│       ├── components\ChatTopbar.vue    # 极简顶栏（侧栏切换、可编辑会话标题、Token 明细/产物区开关/模型设置入口）
 │       ├── components\ChatWelcomeStage.vue # 首屏居中欢迎态与三大业务入口卡 + 示例 Excel 入口
-│       ├── components\ChatMessageList.vue  # 消息流、执行步骤折叠轨迹、双层批量进度条、错误横幅与底部操作栏
+│       ├── components\ChatMessageList.vue  # 消息流、消息时间戳、执行步骤折叠轨迹、双层批量进度条、错误横幅与底部操作栏
 │       ├── components\OptionConfigCard.vue # 交互确认卡片容器（装配内联表单与快捷操作按钮）
 │       ├── components\ReqDocConfigForm.vue # 需求规格说明书内联可视化配置表单（模板/模式/层级开关/排版项）
 │       ├── components\DiagramConfigForm.vue # 架构图与 UML 制图内联配置表单（三图种/字段/嵌入位置）
 │       ├── components\ArtifactCards.vue # COSMIC Excel / 需求 Word / 架构与 UML 审图台（含筛选分页与源码切换）产物卡
 │       ├── components\ChatComposer.vue  # 悬浮输入栏（快捷指令条、拖拽上传、/ 快捷技能与指令浮层、+ 级联技能菜单与胶囊标签、自定义模型菜单）
-│       ├── components\WorkspaceSplitPane.vue # 类 OpenWork 右侧可收起/拖宽/全宽分屏产物区（文档预览支持「真实文档 / 结构化修订」双视图、自适应审图台、资产台账三标签页，流式产出自动刷新）
-│       ├── components\DocxNativePreview.vue # 基于 docx-preview 的纯前端离线真实 Word (.docx) 排版预览（懒加载分包、自适应/100% 缩放、保留模板页眉页脚与嵌入图）
-│       ├── components\ExcelNativePreview.vue # 基于 @vue-office/excel 的纯前端离线真实 Excel (.xlsx) 工作簿预览（懒加载分包、多 Sheet、合并单元格与原始样式）
+│       ├── components\WorkspaceSplitPane.vue # 类 OpenWork 右侧可收起/拖宽/全宽分屏产物区（文档预览「真实文档 / 结构化修订」双视图、自适应审图台、资产台账）
+│       ├── components\DocxNativePreview.vue # 基于 docx-preview 的纯前端离线真实 Word (.docx) 排版预览（懒加载分包、自适应/100% 缩放）
+│       ├── components\ExcelNativePreview.vue # 基于 @vue-office/excel 的纯前端离线真实 Excel (.xlsx) 工作簿预览（懒加载分包、多 Sheet 与合并单元格）
 │       ├── components\ModelConfigModal.vue # 模型 CRUD、连通性检测与 OpenCode 地址配置弹窗
 │       ├── components\RuntimeModal.vue  # OpenCode 运行态、Agents/MCP/Skills 拓扑巡检弹窗
 │       ├── components\TokenUsageModal.vue # 本对话 Token KPI 与逐轮消耗明细弹窗
 │       ├── components\SkillsWorkspace.vue  # WorkBuddy 风格全页技能库（已安装 + 推荐市场 + 搜索分类筛选 + 添加技能下拉）
 │       ├── components\SkillDetailModal.vue # 技能详情预览、手动/AI 自然语言创建编辑、ZIP/MD 拖拽上传与安全检查弹窗
-│       ├── App.vue                      # 顶层工作台协调壳（由 4,197 行精简至 ~1,009 行，仅保留状态协调与视图装配）
-│       ├── env.d.ts                     # Vite + Vue 单文件组件类型声明（保证 tsc --noEmit 零报错）
-│       ├── api.ts                       # HTTP/SSE 客户端与类型定义（含全套 Skill API 与 selectedSkillSlugs 透传）
-│       ├── diagram-svg.ts               # 浏览器端离线 UML 2.5 时序图 / 用例图 / 架构 JSON 转 SVG 渲染器
-│       └── style.css                    # 暖灰浅色设计体系、技能库卡片/开关/级联菜单与极细透明滚条
+│       ├── App.vue                      # 极简顶层布局壳（从 4,197 行精简至 ~380 行，路由与 Composables 驱动）
+│       ├── env.d.ts                     # Vite + Vue 单文件组件类型声明
+│       └── diagram-svg.ts               # 浏览器端离线 UML 2.5 时序图 / 用例图 / 架构 JSON 转 SVG 渲染器
 ├── start-prod.ps1                       # 自动重编前后端 + 停旧 :3300 + 拉起 :4096 与 :3300
 ├── 双击启动_公司部署版.bat                # 公司电脑双击启动入口（调用 start-prod.ps1）
 ├── pack-for-company.ps1                 # 公司电脑离线绿色版打包脚本（自动携带 opencode-deps-seed）
