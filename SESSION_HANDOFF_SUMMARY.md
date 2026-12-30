@@ -59,12 +59,29 @@ G:\sfpm-opencode-studio\
 │       ├── diagram-engine.ts            # 进程3：1280×720 HTML 清洗与校验、标准 UML 2.5 时序图与用例图离线 SVG 渲染、4 路缓存截图
 │       └── diagram-batch.ts             # 进程3：架构图/UML 并发批量生成引擎（180s 默认 / 架构图 300s、UML 2.5 规范、350ms 急停）
 │   └── test\studio-e2e.test.ts          # 6 组全量自动化回归与真实 OpenCode 1.19.6 E2E 测试（含 Skill 技能库全生命周期测试）
-├── web\                                 # Vue 3 + Vite 对话前端（Antigravity/Claude 极简浅色一体风）
+├── web\                                 # Vue 3 + Vite 对话前端（Antigravity/Claude 极简浅色一体风，已完成模块化组件拆分）
 │   └── src\
+│       ├── utils\formatters.ts          # 公共纯函数（Markdown 渲染、文件名清洗、时间/Token/字节格式化、剪贴板复制）
 │       ├── components\SvgIcon.vue       # 零依赖 1.7px 线宽单色 SVG 图标库（全站零 Emoji）
+│       ├── components\StudioSidebar.vue # 左侧单行会话栏、搜索/置顶/内联改名、工作台导航入口（技能库/后续专家与连接器）与底栏状态
+│       ├── components\ChatTopbar.vue    # 极简顶栏（侧栏切换、可编辑会话标题、Token 明细/资产/模型设置入口）
+│       ├── components\ChatWelcomeStage.vue # 首屏居中欢迎态与三大业务入口卡 + 示例 Excel 入口
+│       ├── components\ChatMessageList.vue  # 消息流、执行步骤折叠轨迹、双层批量进度条、错误横幅与底部操作栏
+│       ├── components\OptionConfigCard.vue # 交互确认卡片容器（装配内联表单与快捷操作按钮）
+│       ├── components\ReqDocConfigForm.vue # 需求规格说明书内联可视化配置表单（模板/模式/层级开关/排版项）
+│       ├── components\DiagramConfigForm.vue # 架构图与 UML 制图内联配置表单（三图种/字段/嵌入位置）
+│       ├── components\ArtifactCards.vue # COSMIC Excel / 需求 Word / 架构与 UML 审图台（含筛选分页与源码切换）产物卡
+│       ├── components\ChatComposer.vue  # 悬浮输入栏（快捷指令条、拖拽上传、+ 级联技能菜单与胶囊标签、自定义模型菜单）
+│       ├── components\AssetsModal.vue   # 工作区文件资产与上下游台账弹窗
+│       ├── components\ModelConfigModal.vue # 模型 CRUD、连通性检测与 OpenCode 地址配置弹窗
+│       ├── components\RuntimeModal.vue  # OpenCode 运行态、Agents/MCP/Skills 拓扑巡检弹窗
+│       ├── components\TokenUsageModal.vue # 本对话 Token KPI 与逐轮消耗明细弹窗
+│       ├── components\ArtifactPreviewModal.vue # Excel 表格与 Word 结构化章节在线预览弹窗
+│       ├── components\FullscreenDiagramModal.vue # 单张图表全屏审图弹窗
 │       ├── components\SkillsWorkspace.vue  # WorkBuddy 风格全页技能库（已安装 + 推荐市场 + 搜索分类筛选 + 添加技能下拉）
 │       ├── components\SkillDetailModal.vue # 技能详情预览、手动/AI 自然语言创建编辑、ZIP/MD 拖拽上传与安全检查弹窗
-│       ├── App.vue                      # 极简浅色工作台、单行侧栏（含技能库入口）、悬浮输入栏（+ 级联技能选择菜单与胶囊标签 + 自定义模型菜单）、内联表单、审图台与弹窗
+│       ├── App.vue                      # 顶层工作台协调壳（由 4,197 行精简至 ~1,009 行，仅保留状态协调与视图装配）
+│       ├── env.d.ts                     # Vite + Vue 单文件组件类型声明（保证 tsc --noEmit 零报错）
 │       ├── api.ts                       # HTTP/SSE 客户端与类型定义（含全套 Skill API 与 selectedSkillSlugs 透传）
 │       ├── diagram-svg.ts               # 浏览器端离线 UML 2.5 时序图 / 用例图 / 架构 JSON 转 SVG 渲染器
 │       └── style.css                    # 暖灰浅色设计体系、技能库卡片/开关/级联菜单与极细透明滚条
@@ -167,8 +184,8 @@ G:\sfpm-opencode-studio\
 ## 6. 后续演进规划与待办（已与选型报告对齐）
 
 1. **阶段 1：打地基与降本**
-   * **前端组件化拆分**：将 [App.vue](file:///G:/sfpm-opencode-studio/web/src/App.vue) 剩余的对话流、配置表单、产物卡、审图台与弹窗继续拆分为独立组件（技能中心已率先模块化拆出 `SkillsWorkspace.vue` 与 `SkillDetailModal.vue`）；
-   * **按 Agent 收紧 OpenCode MCP 工具白名单**：将 [store.ts](file:///G:/sfpm-opencode-studio/server/src/store.ts#L565-L645) 中 6 个子 Agent 共用的 `subagentToolPolicy` 升级为 `"sfpm-suite_*": false` + 单工具白名单，显著减少无效输入 Token 并防跨领域误调。
+   * ✅ **前端组件化拆分**：已将原 4,197 行单文件 [App.vue](file:///G:/sfpm-opencode-studio/web/src/App.vue) 拆分为 15 个职责单一的业务组件 + `utils/formatters.ts`（`App.vue` 缩减至 1,009 行，模板仅 176 行），并为后续挂载「专家中心 / 技能库 / 连接器」预留清晰主视图与 `+` 菜单扩展位；
+   * ⏳ **按 Agent 收紧 OpenCode MCP 工具白名单**：将 [store.ts](file:///G:/sfpm-opencode-studio/server/src/store.ts#L565-L645) 中 6 个子 Agent 共用的 `subagentToolPolicy` 升级为 `"sfpm-suite_*": false` + 单工具白名单，显著减少无效输入 Token 并防跨领域误调。
 2. **阶段 2：WorkBuddy 式平台化管理中心（进度：Skill 技能库已完成 ✅）**
    * ✅ **技能库（Skills）**：已完成动态注册表、全页管理中心、推荐技能市场、AI 草案、ZIP 上传安全扫描、OpenCode 热同步与对话 `+` 级联选技能胶囊；
    * ⏳ **连接器（MCP）**：将 `opencode.json` 中的 `mcp` 配置抽为注册表与 CRUD API，前端新增「连接器」管理页（含外部 MCP 连通测试）并在对话框 `+` 菜单接入「连接器 >」；
