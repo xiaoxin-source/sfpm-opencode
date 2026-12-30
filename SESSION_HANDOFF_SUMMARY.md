@@ -72,7 +72,9 @@ G:\sfpm-opencode-studio\
 │       ├── components\DiagramConfigForm.vue # 架构图与 UML 制图内联配置表单（三图种/字段/嵌入位置）
 │       ├── components\ArtifactCards.vue # COSMIC Excel / 需求 Word / 架构与 UML 审图台（含筛选分页与源码切换）产物卡
 │       ├── components\ChatComposer.vue  # 悬浮输入栏（快捷指令条、拖拽上传、/ 快捷技能与指令浮层、+ 级联技能菜单与胶囊标签、自定义模型菜单）
-│       ├── components\WorkspaceSplitPane.vue # 类 OpenWork 右侧可收起/拖宽/全宽分屏产物区（文档预览、自适应审图台、资产台账三标签页，支持流式产出自动刷新）
+│       ├── components\WorkspaceSplitPane.vue # 类 OpenWork 右侧可收起/拖宽/全宽分屏产物区（文档预览支持「真实文档 / 结构化修订」双视图、自适应审图台、资产台账三标签页，流式产出自动刷新）
+│       ├── components\DocxNativePreview.vue # 基于 docx-preview 的纯前端离线真实 Word (.docx) 排版预览（懒加载分包、自适应/100% 缩放、保留模板页眉页脚与嵌入图）
+│       ├── components\ExcelNativePreview.vue # 基于 @vue-office/excel 的纯前端离线真实 Excel (.xlsx) 工作簿预览（懒加载分包、多 Sheet、合并单元格与原始样式）
 │       ├── components\ModelConfigModal.vue # 模型 CRUD、连通性检测与 OpenCode 地址配置弹窗
 │       ├── components\RuntimeModal.vue  # OpenCode 运行态、Agents/MCP/Skills 拓扑巡检弹窗
 │       ├── components\TokenUsageModal.vue # 本对话 Token KPI 与逐轮消耗明细弹窗

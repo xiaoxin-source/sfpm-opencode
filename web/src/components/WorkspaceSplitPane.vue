@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   studioApi,
   type DiagramArtifactEntry,
@@ -9,6 +9,9 @@ import {
 import { renderOfflineDiagramSvg } from '../diagram-svg';
 import { cleanDisplayFileName, copyToClipboard, formatBytes } from '../utils/formatters';
 import SvgIcon from './SvgIcon.vue';
+
+const DocxNativePreview = defineAsyncComponent(() => import('./DocxNativePreview.vue'));
+const ExcelNativePreview = defineAsyncComponent(() => import('./ExcelNativePreview.vue'));
 
 export interface PreviewExcelData {
   artifact: GeneratedArtifact;
@@ -39,6 +42,7 @@ const props = defineProps<{
   maximized: boolean;
   isStreaming: boolean;
   artifacts: GeneratedArtifact[];
+  activePreviewArtifact: GeneratedArtifact | null;
   previewLoading: boolean;
   excelData: PreviewExcelData | null;
   docData: PreviewDocData | null;
@@ -64,6 +68,7 @@ const emit = defineEmits<{
 
 // ==================== Preview Tab State ====================
 const previewFilter = ref('');
+const previewViewMode = ref<'native' | 'structured'>('native');
 
 const previewableArtifacts = computed(() =>
   [...props.artifacts]
@@ -77,8 +82,19 @@ const previewableArtifacts = computed(() =>
 );
 
 const currentPreviewArtifact = computed<GeneratedArtifact | null>(
-  () => props.excelData?.artifact || props.docData?.artifact || null,
+  () => props.activePreviewArtifact || props.excelData?.artifact || props.docData?.artifact || null,
 );
+
+const currentPreviewIsDocx = computed(() => {
+  const art = currentPreviewArtifact.value;
+  if (!art) return false;
+  return art.artifactType === 'requirement-docx' || art.fileName.toLowerCase().endsWith('.docx');
+});
+
+const currentPreviewDownloadUrl = computed(() => {
+  if (!props.convId || !currentPreviewArtifact.value) return '';
+  return studioApi.getArtifactDownloadUrl(props.convId, currentPreviewArtifact.value.id);
+});
 
 const filteredPreviewRows = computed(() => {
   if (!props.excelData) return [];
@@ -373,36 +389,75 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div v-if="excelData || docData" class="split-subbar-row">
-          <div class="split-search-box">
-            <SvgIcon name="search" :size="13" class="split-search-icon" />
-            <input
-              v-model="previewFilter"
-              type="text"
-              class="split-search-input"
-              :placeholder="excelData ? '筛选行内容、功能过程或数据组...' : '筛选章节标题或正文关键词...'"
-            />
+        <div v-if="currentPreviewArtifact" class="split-subbar-row">
+          <div class="split-view-switch" role="tablist" aria-label="文档预览视图模式">
             <button
-              v-if="previewFilter"
               type="button"
-              class="split-search-clear"
-              @click="previewFilter = ''"
+              class="split-view-btn"
+              :class="{ active: previewViewMode === 'native' }"
+              @click="previewViewMode = 'native'"
             >
-              <SvgIcon name="x" :size="12" />
+              <SvgIcon name="eye" :size="12" />
+              <span>真实文档</span>
+            </button>
+            <button
+              type="button"
+              class="split-view-btn"
+              :class="{ active: previewViewMode === 'structured' }"
+              @click="previewViewMode = 'structured'"
+            >
+              <SvgIcon name="sliders" :size="12" />
+              <span>结构化修订</span>
             </button>
           </div>
-          <span class="split-meta-count tabular">
-            <template v-if="excelData">
-              {{ filteredPreviewRows.length }} / {{ excelData.totalRows }} 行
-            </template>
-            <template v-else-if="docData">
-              {{ filteredDocSections.length }} / {{ docData.totalSections }} 节
-            </template>
-          </span>
+
+          <template v-if="previewViewMode === 'structured' && (excelData || docData)">
+            <div class="split-search-box">
+              <SvgIcon name="search" :size="13" class="split-search-icon" />
+              <input
+                v-model="previewFilter"
+                type="text"
+                class="split-search-input"
+                :placeholder="excelData ? '筛选行内容、功能过程或数据组...' : '筛选章节标题或正文关键词...'"
+              />
+              <button
+                v-if="previewFilter"
+                type="button"
+                class="split-search-clear"
+                @click="previewFilter = ''"
+              >
+                <SvgIcon name="x" :size="12" />
+              </button>
+            </div>
+            <span class="split-meta-count tabular">
+              <template v-if="excelData">
+                {{ filteredPreviewRows.length }} / {{ excelData.totalRows }} 行
+              </template>
+              <template v-else-if="docData">
+                {{ filteredDocSections.length }} / {{ docData.totalSections }} 节
+              </template>
+            </span>
+          </template>
         </div>
       </div>
 
-      <div class="split-pane-scroll">
+      <!-- Native Real-Document View (docx-preview / @vue-office/excel) -->
+      <div
+        v-if="currentPreviewArtifact && currentPreviewDownloadUrl && previewViewMode === 'native'"
+        class="split-native-body"
+      >
+        <DocxNativePreview
+          v-if="currentPreviewIsDocx"
+          :src-url="currentPreviewDownloadUrl"
+        />
+        <ExcelNativePreview
+          v-else
+          :src-url="currentPreviewDownloadUrl"
+        />
+      </div>
+
+      <!-- Structured Revision View (Keyword Filter + Quick Row / Section Revision) -->
+      <div v-else class="split-pane-scroll">
         <div v-if="previewLoading" class="split-empty-state">
           <SvgIcon name="loader" :size="18" class="spin" />
           <span>正在加载产物预览数据...</span>

@@ -114,6 +114,7 @@ const isResizingRightPane = ref(false);
 
 const workspaceAssets = ref<WorkspaceAssetsSummary | null>(null);
 const assetsLoading = ref(false);
+const activePreviewArtifact = ref<GeneratedArtifact | null>(null);
 const previewLoading = ref(false);
 const previewExcelData = ref<PreviewExcelData | null>(null);
 const previewDocData = ref<PreviewDocData | null>(null);
@@ -832,6 +833,7 @@ async function handleAbort() {
 
 // ==================== Right Split-Pane Workspace & Modals ====================
 function resetRightPaneConversationData() {
+  activePreviewArtifact.value = null;
   previewExcelData.value = null;
   previewDocData.value = null;
   activeDiagram.value = null;
@@ -948,6 +950,7 @@ async function handleModelDeleted() {
 
 async function openArtifactPreview(artifact: GeneratedArtifact) {
   if (!currentConv.value) return;
+  activePreviewArtifact.value = artifact;
   rightPaneOpen.value = true;
   rightPaneTab.value = 'preview';
   previewLoading.value = true;
@@ -1216,6 +1219,7 @@ onUnmounted(() => {
             :maximized="rightPaneMaximized"
             :is-streaming="isStreaming"
             :artifacts="currentConv?.artifacts || []"
+            :active-preview-artifact="activePreviewArtifact"
             :preview-loading="previewLoading"
             :excel-data="previewExcelData"
             :doc-data="previewDocData"
