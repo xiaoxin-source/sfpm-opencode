@@ -11,17 +11,54 @@ $bundledNode = Join-Path $root "bin\node.exe"
 $nodeCmd = if (Test-Path $bundledNode) { $bundledNode } else { "node" }
 $npmCmd = Get-Command npm -ErrorAction SilentlyContinue
 
+function Get-MissingPackages {
+    param([string]$ProjectDir)
+    $pkgFile = Join-Path $ProjectDir "package.json"
+    $nmDir = Join-Path $ProjectDir "node_modules"
+    $missing = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path $pkgFile)) { return @() }
+    try {
+        $pkg = Get-Content -Path $pkgFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        return @()
+    }
+    $names = @()
+    if ($pkg.dependencies) { $names += @($pkg.dependencies.PSObject.Properties.Name) }
+    if ($pkg.devDependencies) { $names += @($pkg.devDependencies.PSObject.Properties.Name) }
+    foreach ($name in ($names | Select-Object -Unique)) {
+        $rel = $name -replace '/', '\'
+        if (-not (Test-Path (Join-Path $nmDir $rel))) {
+            $missing.Add($name)
+        }
+    }
+    return @($missing.ToArray())
+}
+
 function Invoke-WebBuild {
     $webDir = Join-Path $root "web"
+    $prebuiltIndex = Join-Path $webDir "dist\index.html"
+    $hasPrebuilt = Test-Path $prebuiltIndex
     Push-Location $webDir
     try {
-        if (-not (Test-Path (Join-Path $webDir "node_modules"))) {
+        $missing = @(Get-MissingPackages -ProjectDir $webDir)
+        if ($missing.Count -gt 0) {
             if ($npmCmd) {
-                Write-Host "  -> 未检测到 web/node_modules，正在执行 npm install..." -ForegroundColor Yellow
+                $previewList = ($missing | Select-Object -First 6) -join ", "
+                if ($missing.Count -gt 6) { $previewList += " 等 $($missing.Count) 项" }
+                Write-Host "  -> 检测到 web 缺少依赖 ($previewList)，正在执行 npm install..." -ForegroundColor Yellow
                 & npm install
-                if ($LASTEXITCODE -ne 0) { throw "web npm install 失败 (exit $LASTEXITCODE)" }
+                if ($LASTEXITCODE -ne 0) {
+                    if ($hasPrebuilt) {
+                        Write-Warning "web npm install 失败（可能处于离线环境），将直接复用已有预编译产物 web/dist"
+                        return
+                    }
+                    throw "web npm install 失败 (exit $LASTEXITCODE)"
+                }
+            } elseif ($hasPrebuilt) {
+                Write-Host "  -> 便携离线模式：未携带 web/node_modules，直接复用预编译的 web/dist" -ForegroundColor Yellow
+                return
             } else {
-                throw "未检测到 web/node_modules 且系统未安装 npm，请先安装 Node.js 或拷入 web/node_modules"
+                throw "未检测到 web 所需依赖 ($($missing -join ', ')) 且系统未安装 npm，请先安装 Node.js 或重新通过 pack-for-company.ps1 打包"
             }
         }
         $viteBin = Join-Path $webDir "node_modules\vite\bin\vite.js"
@@ -40,15 +77,29 @@ function Invoke-WebBuild {
 
 function Invoke-ServerBuild {
     $serverDir = Join-Path $root "server"
+    $prebuiltMain = Join-Path $serverDir "dist\src\main.js"
+    $hasPrebuilt = Test-Path $prebuiltMain
     Push-Location $serverDir
     try {
-        if (-not (Test-Path (Join-Path $serverDir "node_modules"))) {
+        $missing = @(Get-MissingPackages -ProjectDir $serverDir)
+        if ($missing.Count -gt 0) {
             if ($npmCmd) {
-                Write-Host "  -> 未检测到 server/node_modules，正在执行 npm install..." -ForegroundColor Yellow
+                $previewList = ($missing | Select-Object -First 6) -join ", "
+                if ($missing.Count -gt 6) { $previewList += " 等 $($missing.Count) 项" }
+                Write-Host "  -> 检测到 server 缺少依赖 ($previewList)，正在执行 npm install..." -ForegroundColor Yellow
                 & npm install
-                if ($LASTEXITCODE -ne 0) { throw "server npm install 失败 (exit $LASTEXITCODE)" }
+                if ($LASTEXITCODE -ne 0) {
+                    if ($hasPrebuilt) {
+                        Write-Warning "server npm install 失败（可能处于离线环境），将直接复用已有预编译产物 server/dist"
+                        return
+                    }
+                    throw "server npm install 失败 (exit $LASTEXITCODE)"
+                }
+            } elseif ($hasPrebuilt) {
+                Write-Host "  -> 便携离线模式：复用预编译的 server/dist" -ForegroundColor Yellow
+                return
             } else {
-                throw "未检测到 server/node_modules 且系统未安装 npm，请先安装 Node.js 或拷入 server/node_modules"
+                throw "未检测到 server 所需依赖 ($($missing -join ', ')) 且系统未安装 npm，请先安装 Node.js 或拷入 server/node_modules"
             }
         }
         $tscBin = Join-Path $serverDir "node_modules\typescript\bin\tsc"
