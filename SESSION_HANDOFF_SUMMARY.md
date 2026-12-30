@@ -1,8 +1,8 @@
 # SFPM OpenCode Studio 会话交接总结（Session Handoff）
 
-> 更新时间：2026-12-30  
-> 最新提交：`075a48d`（分支 `main`，已同步推送至 `origin/main`）  
-> 用途：开启新会话时快速同步完整项目上下文、已交付能力、关键约束、文件结构、PPT 状态与后续待办。
+> 更新时间：2026-12-30（15:00）  
+> 最新基线提交：`06490b4`（本次交接文档更新后同步推送至 `origin/main`）  
+> 用途：开启新会话时快速同步完整项目上下文、已交付能力、选型决策结论、关键约束、文件结构与后续演进路线。
 
 ---
 
@@ -71,6 +71,7 @@ G:\sfpm-opencode-studio\
 ├── ARCHITECTURE_GUIDE.md                # 完整架构全景与原理手册
 ├── AGENT_ORCHESTRATION_GUIDE.md         # OpenCode 与多 Agent 编排底层原理复习手册
 ├── SFPM_OpenCode_Studio_技术架构与功能介绍.pptx  # 19 页 16:9 技术架构与功能汇报 PPT（方案 A 四幕结构）
+├── UI选型与演进方案对比评估报告.md       # 给项目经理汇报的 OpenWork / opencode web / 自研 Web 对比与演进方案
 └── SESSION_HANDOFF_SUMMARY.md           # 本文档
 ```
 
@@ -125,24 +126,44 @@ G:\sfpm-opencode-studio\
     4. **P14–P19**：三大核心功能实机展示 → 平台工程保障 → 源码工程地图（原 P5 后置作研发导航）→ 混合架构范式压轴总结。
   * 已通过 PowerPoint COM 导出全部修改与关键过渡页 PNG 目视验收通过。
 
+### 4.5 前端架构选型调研、OpenWork / `opencode web` 实测与汇报文档（`06490b4`）
+* **调研目标**：评估后续引入类 **腾讯 WorkBuddy** 平台能力（MCP 连接器、Skill 技能库、单兵专家与专家团队、分屏工作区、企业用户权限认证）时，应选择基于 OpenWork 二次开发、`opencode web` 还是在现有自研 Web UI 上继续演进。
+* **本机实测与关键事实**：
+  * 实机下载安装 **OpenWork `v0.18.84` 公开开源版**（避开 `winget` 默认指向的需强制登录 `cloud` 版本），实测安装包 **367.3 MB**、安装后占用磁盘 **1,112.8 MB（约 1.1 GB）**，Electron 多进程桌面端；
+  * 核实 OpenWork 授权边界：MIT 免费版无多用户与权限管理；用户管理、RBAC、SSO/SCIM 全部在 `ee/`（OpenWork Den，Source-Available 协议，全公司超过 5 人生产使用需采购商业订阅，且原生偏向 Okta/Entra 等海外身份源）；
+  * 在空白临时目录拉起并实机预览了本机自带的 **`opencode web`（v1.19.6）**，确认其偏向程序员 AI 编程网页 IDE（代码 Diff/文件树/配置驱动），不适合直接面向业务人员或承载 SFPM 垂直表单与审图台（临时预览服务已关闭）。
+* **最终选型结论与交付**：
+  * 形成面向项目经理的完整评估文档 [UI选型与演进方案对比评估报告.md](file:///G:/sfpm-opencode-studio/UI选型与演进方案对比评估报告.md)；
+  * 明确推荐**坚持现有自研 Web 工作台底座 + 按 4 阶段吸收 WorkBuddy 平台化能力与 OpenWork 分屏交互**，同时保持底层 Skill 与 MCP 资产与 OpenCode 生态标准兼容。
+
 ---
 
 ## 5. 环境事实与最新验证结果
 
-* **本机环境**：Windows、Node `v24.12.0`、`opencode` `1.19.6`、Microsoft Edge、PowerPoint（支持 Python `win32com.client` COM 导出验证）。
+* **本机环境**：Windows、Node `v24.12.0`、`opencode` `1.19.6`、Microsoft Edge、PowerPoint（支持 Python `win32com.client` COM 导出验证）；另已安装 OpenWork `v0.18.84` 公开版供对照体验（`C:\Users\85119\AppData\Local\Programs\@openworkdesktop\OpenWork.exe`，安装包在 `Downloads\openwork-win-x64-0.18.84.exe`，随时可卸载）。
 * **最新验证结果**：
   * `G:\sfpm-opencode-studio\web`：`npm run build` → **exit 0**（764ms，16 modules），并经无头 Edge 实机渲染截图验视觉；
   * `G:\sfpm-opencode-studio\server`：`npm test` → **exit 0（5/5 PASS）**；
-  * PPT：PowerPoint COM 打开与多页 PNG 导出零报错，逐页目视校验无溢出/无拉伸。
+  * PPT：PowerPoint COM 打开与多页 PNG 导出零报错，逐页目视校验无溢出/无拉伸；
+  * 汇报文档：[UI选型与演进方案对比评估报告.md](file:///G:/sfpm-opencode-studio/UI选型与演进方案对比评估报告.md) 已校验零内部路径泄露、无双波浪号误渲染，已推送至 `origin/main`。
 
 ---
 
-## 6. 后续可选优化方向
+## 6. 后续演进规划与待办（已与选型报告对齐）
 
-1. **按 Agent 收紧 OpenCode MCP 工具白名单（高性价比，已在本轮末尾讨论）**：目前 [store.ts](file:///G:/sfpm-opencode-studio/server/src/store.ts#L557-L639) 中 6 个子 Agent 共用 `subagentToolPolicy`（仅禁 `write/edit/bash/task`），仍可见全部 29 个 MCP 工具；可利用 OpenCode 原生 `"sfpm-suite_*": false` + 单工具白名单按职责收紧（如 `cosmic-architect` 仅开放 `cosmic_save_blueprint`），可显著减少子 Agent 每次调用的输入 Token 并杜绝跨领域误调。
-2. **审图台支持直接编辑单张图表源码并保存**：免去改错别字或微调连线时重调大模型。
-3. **运行态弹窗扩展**：展示按模型实时并发/排队数，以及一键将旧会话重复的 53MB `.opencode/node_modules` 替换为共享目录联接。
-4. **多版本指标对比（v1 → v2）**：在「会话资产」弹窗中直观展示相邻版本的 CFP、功能过程数、章节数增减。
+1. **阶段 1：打地基与降本（优先推荐）**
+   * **前端组件化拆分**：将近 3,900 行的 [App.vue](file:///G:/sfpm-opencode-studio/web/src/App.vue) 拆分为侧栏、对话流、配置表单、产物卡、审图台与弹窗独立组件；
+   * **按 Agent 收紧 OpenCode MCP 工具白名单**：将 [store.ts](file:///G:/sfpm-opencode-studio/server/src/store.ts#L557-L639) 中 6 个子 Agent 共用的 `subagentToolPolicy` 升级为 `"sfpm-suite_*": false` + 单工具白名单，显著减少无效输入 Token 并防跨领域误调。
+2. **阶段 2：WorkBuddy 式平台化管理中心**
+   * 将 [store.ts](file:///G:/sfpm-opencode-studio/server/src/store.ts#L539-L645) 中写死的 Skill / MCP / Agent 装配逻辑抽离为持久化 JSON 注册表与 REST CRUD API（内置资产受保护，支持复制自定义）；
+   * 前端侧栏新增轻量入口，上线「专家团队中心」「技能库（Skills）」「连接器（MCP）」可视化管理页（含外部 MCP 连通测试、会话级锁定专家团、允许子专家独立绑定模型）。
+3. **阶段 3：分屏产物工作区与安全分级**
+   * 吸收 OpenWork 交互长板，将预览、资产与审图升级为右侧可收起分屏工作区（左聊右看）；
+   * 审图台支持直接编辑单张图表源码并实时预览保存；
+   * 外部写操作 MCP 支持在前端弹出轻量确认卡片（复用现有 `optionCard` 交互样式）。
+4. **阶段 4：企业级协同与运维增强**
+   * 对接公司统一登录（SSO / 飞书 / 企微 / LDAP）+ 轻量 RBAC + 用户级会话隔离；
+   * 团队共享 Word 模板库、多版本指标对比（v1 → v2 CFP/功能过程/章节增减）、运行态弹窗扩展（按模型实时并发/排队数与旧会话共享目录联接迁移）。
 
 ---
 
