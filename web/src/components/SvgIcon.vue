@@ -293,5 +293,13 @@ withDefaults(
       <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
       <path d="M16 16h5v5" />
     </template>
+
+    <!-- Skill Wand / Pickaxe Sparkle (WorkBuddy-style skill glyph) -->
+    <template v-else-if="name === 'skill-wand'">
+      <path d="M14.5 5.5 18.5 9.5" />
+      <path d="M4 20 15.5 8.5a2.12 2.12 0 0 1 3 3L7 23H4v-3Z" />
+      <path d="M6 4v3M4.5 5.5h3" />
+      <path d="M19 15v2.5M17.75 16.25h2.5" />
+    </template>
   </svg>
 </template>

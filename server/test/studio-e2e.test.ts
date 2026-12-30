@@ -1966,7 +1966,24 @@ test('6. WorkBuddy-style Skill Library: catalog install, toggle OpenCode hot-syn
     assert.equal(riskyJson.preview.safety.hasScripts, true);
     assert.ok(riskyJson.preview.safety.findings.length >= 2);
 
-    // 7) Uninstall custom skill cleanly
+    // 7) Verify POST /chat with selectedSkillSlugs records selectedSkills on userMessage in SSE init event
+    const chatRes = await fetch(`${baseUrl}/api/conversations/${encodeURIComponent(conv.id)}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: '请按所选技能协助我',
+        selectedSkillSlugs: ['cosmic-methodology'],
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    const sseText = await chatRes.text();
+    assert.ok(sseText.includes('event: init'), 'SSE 首帧应推送 init 事件');
+    const convAfterChat = studio.store.getConversation(conv.id);
+    const lastUserMsg = convAfterChat?.messages.find((m) => m.role === 'user');
+    assert.equal(lastUserMsg?.selectedSkills?.length, 1);
+    assert.equal(lastUserMsg?.selectedSkills?.[0].slug, 'cosmic-methodology');
+
+    // 8) Uninstall custom skill cleanly
     const delRes = await fetch(`${baseUrl}/api/skills/api-spec-writer`, { method: 'DELETE' });
     assert.equal(delRes.status, 200);
     const listAfter = (await (await fetch(`${baseUrl}/api/skills`)).json()) as any;

@@ -290,6 +290,11 @@ export interface TraceEventItem {
   finishedAt?: number;
 }
 
+export interface SelectedSkillRef {
+  slug: string;
+  displayName: string;
+}
+
 export interface ChatMessageRecord {
   id: string;
   role: 'user' | 'assistant';
@@ -300,6 +305,7 @@ export interface ChatMessageRecord {
   modelProfileId?: string;
   modelDisplayName?: string;
   attachments?: UploadedAttachment[];
+  selectedSkills?: SelectedSkillRef[];
   traces?: TraceEventItem[];
   artifacts?: GeneratedArtifact[];
   optionCard?: InteractiveOptionCard;

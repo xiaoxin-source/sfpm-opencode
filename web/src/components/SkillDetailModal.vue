@@ -27,7 +27,7 @@ const emit = defineEmits<{
   (e: 'deleted', slug: string): void;
   (e: 'duplicated', skill: SkillRecordDetail): void;
   (e: 'installed-recommended', skill: SkillRecordDetail): void;
-  (e: 'try-skill', prompt: string): void;
+  (e: 'try-skill', prompt: string, slug?: string): void;
   (e: 'switch-edit', skill: SkillRecordDetail): void;
 }>();
 
@@ -540,6 +540,7 @@ async function handleToggleInView() {
                   emit(
                     'try-skill',
                     installedDetail.samplePrompt || `请应用「${installedDetail.displayName}」技能协助完成当前任务。`,
+                    installedDetail.slug,
                   )
                 "
               >

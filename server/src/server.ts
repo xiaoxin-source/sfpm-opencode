@@ -22,6 +22,7 @@ import type {
   ConversationRecord,
   GeneratedArtifact,
   PlannedDocSection,
+  SelectedSkillRef,
   TokenUsageSummary,
   TraceEventItem,
   UploadedAttachment,
@@ -999,6 +1000,7 @@ export function createStudioServer(params: {
           hiddenContext?: string;
           modelId?: string;
           attachmentIds?: string[];
+          selectedSkillSlugs?: string[];
         };
 
         const selectedModel = store.getModel(body.modelId || conv.selectedModelId);
@@ -1012,12 +1014,23 @@ export function createStudioServer(params: {
           .map((id) => conv.uploads.find((u) => u.id === id))
           .filter((u): u is UploadedAttachment => Boolean(u));
 
+        const uniqueSkillSlugs = [...new Set((body.selectedSkillSlugs || []).map((s) => String(s || '').trim()).filter(Boolean))];
+        const selectedSkillDetails = uniqueSkillSlugs
+          .map((slug) => store.skillManager.getSkillDetail(slug))
+          .filter((d): d is NonNullable<typeof d> => Boolean(d));
+        const selectedSkills: SelectedSkillRef[] = selectedSkillDetails.map((d) => ({
+          slug: d.slug,
+          displayName: d.displayName,
+        }));
+
         const defaultHint =
           attachedFiles.length > 0
             ? attachedFiles.some((a) => a.fileKind === 'docx-template')
               ? '我已上传文件，请帮我检查并准备生成需求规格说明书'
               : '请帮我对上传的 Excel 进行处理'
-            : '';
+            : selectedSkills.length > 0
+              ? `请应用已选技能「${selectedSkills.map((s) => s.displayName).join('、')}」协助完成任务`
+              : '';
 
         const userText = (body.text || '').trim() || defaultHint;
         if (!userText) {
@@ -1042,6 +1055,7 @@ export function createStudioServer(params: {
           ...(hiddenContext ? { hiddenContext } : {}),
           createdAt: now,
           attachments: attachedFiles.length > 0 ? attachedFiles : undefined,
+          selectedSkills: selectedSkills.length > 0 ? selectedSkills : undefined,
         };
 
         const assistantMsg: ChatMessageRecord = {
@@ -1137,6 +1151,12 @@ export function createStudioServer(params: {
           let composedPrompt = userText;
           if (hiddenContext) {
             composedPrompt = `${composedPrompt}\n\n[系统内部参数（仅供工具调用使用，严禁在回复用户的正文中输出任何内部路径、随机后缀或原始 JSON）]\n${hiddenContext}`;
+          }
+          if (selectedSkillDetails.length > 0) {
+            const skillLines = selectedSkillDetails
+              .map((s) => `- 技能名称：${s.displayName}（skill 标识：${s.slug}）— ${s.description}`)
+              .join('\n');
+            composedPrompt = `[系统提示：用户在本轮对话中显式选择了以下技能，请务必先调用原生 skill 工具加载对应 skill 标识，并严格遵循其步骤与输出规范完成任务]\n${skillLines}\n\n${composedPrompt}`;
           }
           if (attachedFiles.length > 0) {
             const fileLines = attachedFiles

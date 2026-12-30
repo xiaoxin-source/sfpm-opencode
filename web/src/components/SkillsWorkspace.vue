@@ -22,7 +22,7 @@ const emit = defineEmits<{
   (e: 'back-to-chat'): void;
   (e: 'toggle-sidebar'): void;
   (e: 'refresh'): void;
-  (e: 'try-skill', prompt: string): void;
+  (e: 'try-skill', prompt: string, slug?: string): void;
 }>();
 
 const CATEGORY_TABS: Array<{ key: 'all' | SkillCategory; label: string }> = [
@@ -233,9 +233,9 @@ function handleModalInstalledRecommended(skill: SkillRecordDetail) {
   showToast(`已安装并启用「${skill.displayName}」`);
 }
 
-function handleTryPrompt(prompt: string) {
+function handleTryPrompt(prompt: string, slug?: string) {
   modalVisible.value = false;
-  emit('try-skill', prompt);
+  emit('try-skill', prompt, slug);
 }
 </script>
 
@@ -457,6 +457,7 @@ function handleTryPrompt(prompt: string) {
                     emit(
                       'try-skill',
                       item.samplePrompt || `请应用「${item.displayName}」技能协助完成当前任务。`,
+                      item.slug,
                     )
                   "
                 >

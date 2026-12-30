@@ -16,6 +16,7 @@ import {
   type ModelProfileDto,
   type RecommendedSkillItem,
   type ReqDocConfigFormSpec,
+  type SelectedSkillRef,
   type SkillRecordSummary,
   type TokenUsageSummary,
   type TraceEventItem,
@@ -46,9 +47,22 @@ const activeMainView = ref<'chat' | 'skills'>('chat');
 const installedSkills = ref<SkillRecordSummary[]>([]);
 const recommendedSkills = ref<RecommendedSkillItem[]>([]);
 const skillsLoading = ref(false);
-const showSkillMenu = ref(false);
-const skillMenuEl = ref<HTMLElement | null>(null);
-const enabledSkillsCount = computed(() => installedSkills.value.filter((s) => s.enabled).length);
+const showPlusMenu = ref(false);
+const showSkillSubmenu = ref(false);
+const skillPickerQuery = ref('');
+const plusMenuEl = ref<HTMLElement | null>(null);
+const skillSearchInputEl = ref<HTMLInputElement | null>(null);
+const selectedComposerSkills = ref<SelectedSkillRef[]>([]);
+const enabledInstalledSkills = computed(() => installedSkills.value.filter((s) => s.enabled));
+const enabledSkillsCount = computed(() => enabledInstalledSkills.value.length);
+const disabledSkillsCount = computed(() => installedSkills.value.length - enabledInstalledSkills.value.length);
+const filteredPickerSkills = computed(() => {
+  const kw = skillPickerQuery.value.trim().toLowerCase();
+  if (!kw) return enabledInstalledSkills.value;
+  return enabledInstalledSkills.value.filter((s) =>
+    `${s.displayName} ${s.slug} ${s.description} ${(s.tags || []).join(' ')}`.toLowerCase().includes(kw),
+  );
+});
 const selectedModelObj = computed(
   () => models.value.find((m) => m.id === selectedModelId.value) || models.value[0] || null,
 );
@@ -56,12 +70,67 @@ function selectModelFromMenu(id: string) {
   selectedModelId.value = id;
   showModelMenu.value = false;
 }
+function closePlusMenu() {
+  showPlusMenu.value = false;
+  showSkillSubmenu.value = false;
+  skillPickerQuery.value = '';
+}
+function togglePlusMenu() {
+  if (showPlusMenu.value) {
+    closePlusMenu();
+  } else {
+    showModelMenu.value = false;
+    showPlusMenu.value = true;
+    showSkillSubmenu.value = false;
+    skillPickerQuery.value = '';
+  }
+}
+function openSkillSubmenu(focusSearch = false) {
+  showSkillSubmenu.value = true;
+  if (focusSearch) {
+    nextTick(() => {
+      skillSearchInputEl.value?.focus();
+    });
+  }
+}
+function isComposerSkillSelected(slug: string): boolean {
+  return selectedComposerSkills.value.some((s) => s.slug === slug);
+}
+function selectSkillForComposer(skill: SkillRecordSummary) {
+  const existsIdx = selectedComposerSkills.value.findIndex((s) => s.slug === skill.slug);
+  if (existsIdx >= 0) {
+    selectedComposerSkills.value.splice(existsIdx, 1);
+  } else {
+    selectedComposerSkills.value.push({ slug: skill.slug, displayName: skill.displayName });
+  }
+  closePlusMenu();
+  nextTick(() => {
+    textareaEl.value?.focus();
+  });
+}
+function removeComposerSkill(slug: string) {
+  selectedComposerSkills.value = selectedComposerSkills.value.filter((s) => s.slug !== slug);
+}
+function getSkillAvatarLetter(slug: string): string {
+  const clean = (slug || 'S').trim();
+  return clean.charAt(0).toUpperCase() || 'S';
+}
+function getSkillAvatarTone(category: string): string {
+  const map: Record<string, string> = {
+    requirement: 'tone-rose',
+    engineering: 'tone-indigo',
+    quality: 'tone-emerald',
+    office: 'tone-amber',
+    custom: 'tone-slate',
+  };
+  return map[category] || 'tone-slate';
+}
 function handleGlobalDocClick(e: MouseEvent) {
   if (showModelMenu.value && modelMenuEl.value && !modelMenuEl.value.contains(e.target as Node)) {
     showModelMenu.value = false;
   }
-  if (showSkillMenu.value && skillMenuEl.value && !skillMenuEl.value.contains(e.target as Node)) {
-    showSkillMenu.value = false;
+  if (showPlusMenu.value && plusMenuEl.value && !plusMenuEl.value.contains(e.target as Node)) {
+    closePlusMenu();
   }
 }
 // Track streaming/running state per conversation ID so single-tab multi-session switching never collides
@@ -593,23 +662,18 @@ async function loadSkills() {
 
 function openSkillsView() {
   activeMainView.value = 'skills';
-  showSkillMenu.value = false;
+  closePlusMenu();
   void loadSkills();
 }
 
-async function handleQuickToggleSkill(skill: SkillRecordSummary) {
-  const next = !skill.enabled;
-  try {
-    await studioApi.toggleSkill(skill.slug, next);
-    skill.enabled = next;
-    void loadSkills();
-  } catch (err) {
-    alert(err instanceof Error ? err.message : String(err));
-  }
-}
-
-function handleTrySkillFromCenter(prompt: string) {
+function handleTrySkillFromCenter(prompt: string, slug?: string) {
   activeMainView.value = 'chat';
+  if (slug) {
+    const matched = installedSkills.value.find((s) => s.slug === slug);
+    if (matched && !selectedComposerSkills.value.some((s) => s.slug === matched.slug)) {
+      selectedComposerSkills.value.push({ slug: matched.slug, displayName: matched.displayName });
+    }
+  }
   inputText.value = prompt;
   nextTick(() => {
     textareaEl.value?.focus();
@@ -1388,17 +1452,24 @@ async function loadAllDiagramsForArtifact(art: GeneratedArtifact) {
 async function handleSend() {
   if (isStreaming.value || isUploading.value) return;
   const text = inputText.value.trim();
-  if (!text && pendingAttachments.value.length === 0) return;
+  if (!text && pendingAttachments.value.length === 0 && selectedComposerSkills.value.length === 0) return;
 
   const attachmentIds = pendingAttachments.value.map((a) => a.id);
+  const selectedSkillSlugs = selectedComposerSkills.value.map((s) => s.slug);
   inputText.value = '';
   pendingAttachments.value = [];
-  await sendPromptTurn(text, attachmentIds);
+  selectedComposerSkills.value = [];
+  await sendPromptTurn(text, attachmentIds, undefined, selectedSkillSlugs);
 }
 
-async function sendPromptTurn(text: string, attachmentIds: string[] = [], hiddenContext?: string) {
+async function sendPromptTurn(
+  text: string,
+  attachmentIds: string[] = [],
+  hiddenContext?: string,
+  selectedSkillSlugs: string[] = [],
+) {
   if (isStreaming.value || isUploading.value) return;
-  if (!text && attachmentIds.length === 0) return;
+  if (!text && attachmentIds.length === 0 && selectedSkillSlugs.length === 0) return;
   if (models.value.length === 0) {
     alert('当前尚未配置可用的大模型，请先完成模型配置。');
     openModelModal();
@@ -1430,10 +1501,15 @@ async function sendPromptTurn(text: string, attachmentIds: string[] = [], hidden
   try {
     await streamChatTurn({
       convId,
-      text: text || '请处理我上传的文件',
+      text:
+        text ||
+        (attachmentIds.length > 0
+          ? '请处理我上传的文件'
+          : '请使用我选择的技能协助完成任务'),
       hiddenContext,
       modelId: selectedModelId.value,
       attachmentIds,
+      selectedSkillSlugs,
       onInit: ({ userMessage, assistantMessage, conversationTitle }) => {
         if (isViewingThisConv() && currentConv.value) {
           currentConv.value.title = conversationTitle;
@@ -1537,6 +1613,8 @@ function handleKeydown(ev: KeyboardEvent) {
   if (ev.key === 'Enter' && !ev.shiftKey) {
     ev.preventDefault();
     handleSend();
+  } else if (ev.key === 'Backspace' && !inputText.value && selectedComposerSkills.value.length > 0) {
+    selectedComposerSkills.value.pop();
   }
 }
 
@@ -2030,7 +2108,19 @@ onUnmounted(() => {
                 </span>
               </div>
 
-              <!-- User Attachments -->
+              <!-- User Selected Skills & Attachments -->
+              <div v-if="msg.selectedSkills?.length" class="user-selected-skills">
+                <div
+                  v-for="sk in msg.selectedSkills"
+                  :key="sk.slug"
+                  class="msg-skill-chip"
+                  :title="sk.slug"
+                >
+                  <SvgIcon name="skill-wand" :size="13" />
+                  <span>{{ sk.displayName }}</span>
+                </div>
+              </div>
+
               <div v-if="msg.attachments?.length" class="user-attachments">
                 <div v-for="att in msg.attachments" :key="att.id" class="file-chip">
                   <SvgIcon :name="att.fileKind === 'docx-template' ? 'file-text' : 'table'" :size="13" />
@@ -3246,7 +3336,28 @@ onUnmounted(() => {
           @dragleave.prevent="isDragging = false"
           @drop.prevent="handleDrop"
         >
-          <div v-if="pendingAttachments.length > 0" class="pending-files">
+          <div
+            v-if="selectedComposerSkills.length > 0 || pendingAttachments.length > 0"
+            class="pending-files"
+          >
+            <div
+              v-for="sk in selectedComposerSkills"
+              :key="sk.slug"
+              class="composer-skill-chip"
+              :title="`已选技能：${sk.displayName} (${sk.slug})`"
+            >
+              <SvgIcon name="skill-wand" :size="13" />
+              <span>{{ sk.displayName }}</span>
+              <button
+                type="button"
+                class="composer-skill-remove"
+                title="移除该技能"
+                @click="removeComposerSkill(sk.slug)"
+              >
+                <SvgIcon name="x" :size="12" />
+              </button>
+            </div>
+
             <div v-for="att in pendingAttachments" :key="att.id" class="pending-pill">
               <SvgIcon :name="att.fileKind === 'docx-template' ? 'file-text' : 'table'" :size="13" />
               <span>{{ att.originalName }}</span>
@@ -3275,16 +3386,121 @@ onUnmounted(() => {
                 style="display: none"
                 @change="handleFileInputChange"
               />
-              <button
-                type="button"
-                class="composer-tool-btn"
-                :disabled="isUploading || isStreaming"
-                title="上传 Excel 或 Word 模板 (.xlsx / .docx)"
-                @click="triggerFileSelect('.xlsx,.xls,.docx')"
-              >
-                <SvgIcon name="paperclip" :size="15" />
-                <span>{{ isUploading ? '上传中...' : '上传文件' }}</span>
-              </button>
+
+              <!-- WorkBuddy-style "+" Cascading Menu (添加文件 + 技能选择子菜单) -->
+              <div ref="plusMenuEl" class="composer-plus-wrap">
+                <button
+                  type="button"
+                  class="composer-plus-btn"
+                  :class="{ open: showPlusMenu }"
+                  :disabled="isUploading || isStreaming"
+                  :title="showPlusMenu ? '收起菜单' : '添加文件或选择技能'"
+                  @click.stop="togglePlusMenu"
+                >
+                  <SvgIcon :name="showPlusMenu ? 'x' : 'plus'" :size="16" />
+                </button>
+
+                <div v-if="showPlusMenu" class="composer-plus-menu" @click.stop>
+                  <button
+                    type="button"
+                    class="plus-menu-item"
+                    @mouseenter="showSkillSubmenu = false"
+                    @click="
+                      closePlusMenu();
+                      triggerFileSelect('.xlsx,.xls,.docx');
+                    "
+                  >
+                    <span class="plus-menu-item-left">
+                      <SvgIcon name="paperclip" :size="15" />
+                      <span>添加文件</span>
+                    </span>
+                    <SvgIcon name="chevron-right" :size="14" class="plus-menu-arrow" />
+                  </button>
+
+                  <div class="plus-menu-divider"></div>
+
+                  <button
+                    type="button"
+                    class="plus-menu-item"
+                    :class="{ active: showSkillSubmenu }"
+                    @mouseenter="openSkillSubmenu(false)"
+                    @click="openSkillSubmenu(true)"
+                  >
+                    <span class="plus-menu-item-left">
+                      <SvgIcon name="skill-wand" :size="15" />
+                      <span>技能</span>
+                    </span>
+                    <span class="plus-menu-item-right">
+                      <span v-if="enabledSkillsCount > 0" class="plus-menu-count tabular">
+                        {{ enabledSkillsCount }}
+                      </span>
+                      <SvgIcon name="chevron-right" :size="14" class="plus-menu-arrow" />
+                    </span>
+                  </button>
+
+                  <!-- Cascading Searchable Skill Submenu (WorkBuddy-style) -->
+                  <div v-if="showSkillSubmenu" class="composer-skill-submenu">
+                    <div class="skill-submenu-search-wrap">
+                      <SvgIcon name="search" :size="14" class="skill-submenu-search-icon" />
+                      <input
+                        ref="skillSearchInputEl"
+                        v-model="skillPickerQuery"
+                        type="text"
+                        class="skill-submenu-search-input"
+                        placeholder="搜索技能"
+                      />
+                    </div>
+
+                    <div class="skill-submenu-list">
+                      <button
+                        v-for="sk in filteredPickerSkills"
+                        :key="sk.slug"
+                        type="button"
+                        class="skill-submenu-item"
+                        :class="{ selected: isComposerSkillSelected(sk.slug) }"
+                        @click="selectSkillForComposer(sk)"
+                      >
+                        <span class="skill-avatar-badge" :class="getSkillAvatarTone(sk.category)">
+                          {{ getSkillAvatarLetter(sk.slug) }}
+                        </span>
+                        <div class="skill-submenu-text">
+                          <div class="skill-submenu-name-row">
+                            <span class="skill-submenu-name">{{ sk.displayName }}</span>
+                          </div>
+                          <div class="skill-submenu-desc">{{ sk.description }}</div>
+                        </div>
+                        <SvgIcon
+                          v-if="isComposerSkillSelected(sk.slug)"
+                          name="check"
+                          :size="14"
+                          class="skill-submenu-check"
+                        />
+                      </button>
+
+                      <div v-if="filteredPickerSkills.length === 0" class="skill-submenu-empty">
+                        {{ skillPickerQuery ? '未找到匹配的已启用技能' : '暂无已启用技能' }}
+                      </div>
+                      <div
+                        v-if="!skillPickerQuery && disabledSkillsCount > 0"
+                        class="skill-submenu-hint"
+                      >
+                        另有 {{ disabledSkillsCount }} 项已关闭技能，可在管理页开启
+                      </div>
+                    </div>
+
+                    <div class="skill-submenu-foot">
+                      <button
+                        type="button"
+                        class="skill-submenu-manage-btn"
+                        @click="openSkillsView"
+                      >
+                        <SvgIcon name="settings" :size="14" />
+                        <span>管理技能</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
 
               <!-- Custom Model Popover Selector (replaces native <select>) -->
               <div ref="modelMenuEl" class="model-picker">
@@ -3292,7 +3508,10 @@ onUnmounted(() => {
                   type="button"
                   class="composer-tool-btn model-picker-trigger"
                   title="切换当前对话模型"
-                  @click.stop="showModelMenu = !showModelMenu"
+                  @click.stop="
+                    showModelMenu = !showModelMenu;
+                    closePlusMenu();
+                  "
                 >
                   <SvgIcon name="cpu" :size="14" />
                   <span class="model-picker-label">{{ selectedModelObj?.name || '选择模型' }}</span>
@@ -3335,54 +3554,6 @@ onUnmounted(() => {
                   </div>
                 </div>
               </div>
-              <!-- Quick Skills Popover (WorkBuddy-style toggle from chat bar) -->
-              <div ref="skillMenuEl" class="model-picker">
-                <button
-                  type="button"
-                  class="composer-tool-btn"
-                  title="查看并快捷启停已安装技能"
-                  @click.stop="
-                    showSkillMenu = !showSkillMenu;
-                    showModelMenu = false;
-                  "
-                >
-                  <SvgIcon name="book" :size="14" />
-                  <span>技能</span>
-                  <span class="skill-composer-count tabular">{{ enabledSkillsCount }}</span>
-                </button>
-
-                <div v-if="showSkillMenu" class="model-popover skill-quick-popover">
-                  <div class="model-popover-head">
-                    <span>已安装技能（{{ enabledSkillsCount }}/{{ installedSkills.length }} 已启用）</span>
-                  </div>
-                  <div class="model-popover-list">
-                    <div
-                      v-for="sk in installedSkills"
-                      :key="sk.slug"
-                      class="skill-quick-row"
-                      @click="handleQuickToggleSkill(sk)"
-                    >
-                      <div class="skill-quick-info">
-                        <div class="skill-quick-name">{{ sk.displayName }}</div>
-                        <div class="skill-quick-slug">{{ sk.slug }}</div>
-                      </div>
-                      <span class="skill-switch mini" :class="{ on: sk.enabled }">
-                        <span class="skill-switch-thumb"></span>
-                      </span>
-                    </div>
-                  </div>
-                  <div class="model-popover-foot">
-                    <button
-                      type="button"
-                      class="model-popover-manage"
-                      @click="openSkillsView"
-                    >
-                      <SvgIcon name="book" :size="13" />
-                      <span>进入技能库管理与添加...</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
             </div>
 
             <div class="composer-tools-right">
@@ -3401,7 +3572,10 @@ onUnmounted(() => {
                 type="button"
                 class="composer-send-btn"
                 title="发送消息"
-                :disabled="isUploading || (!inputText.trim() && pendingAttachments.length === 0)"
+                :disabled="
+                  isUploading ||
+                  (!inputText.trim() && pendingAttachments.length === 0 && selectedComposerSkills.length === 0)
+                "
                 @click="handleSend"
               >
                 <SvgIcon name="arrow-up" :size="16" :stroke-width="2" />

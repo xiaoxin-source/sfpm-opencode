@@ -3669,3 +3669,363 @@ body,
     grid-template-columns: 1fr;
   }
 }
+
+/* =========================================================
+   WorkBuddy-Style Composer "+" Cascading Skill Picker & Chips
+   ========================================================= */
+.composer-skill-chip {
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border-radius: 999px;
+  background: #f2f2ef;
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 260px;
+}
+
+.composer-skill-chip span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-skill-remove {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s, color 0.12s;
+}
+
+.composer-skill-remove:hover {
+  background: rgba(24, 24, 27, 0.08);
+  color: var(--text-primary);
+}
+
+.user-selected-skills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.msg-skill-chip {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.composer-plus-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.composer-plus-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s, color 0.14s;
+}
+
+.composer-plus-btn:hover:not(:disabled),
+.composer-plus-btn.open {
+  background: var(--bg-muted);
+  color: var(--text-primary);
+}
+
+.composer-plus-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.composer-plus-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 10px);
+  width: 176px;
+  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
+  padding: 6px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.plus-menu-item {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  transition: background 0.12s;
+}
+
+.plus-menu-item:hover,
+.plus-menu-item.active {
+  background: var(--bg-subtle);
+}
+
+.plus-menu-item-left,
+.plus-menu-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.plus-menu-count {
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg-muted);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.plus-menu-arrow {
+  color: var(--text-faint);
+}
+
+.plus-menu-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 6px;
+}
+
+/* Cascading Searchable Skill Submenu */
+.composer-skill-submenu {
+  position: absolute;
+  left: calc(100% + 8px);
+  bottom: -6px;
+  width: 312px;
+  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: 65;
+}
+
+.skill-submenu-search-wrap {
+  position: relative;
+  padding: 10px 10px 8px;
+}
+
+.skill-submenu-search-icon {
+  position: absolute;
+  left: 20px;
+  top: 50%;
+  transform: translateY(-45%);
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.skill-submenu-search-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px 0 32px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 13px;
+  outline: none;
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.skill-submenu-search-input:focus {
+  background: #ffffff;
+  border-color: var(--border-focus);
+}
+
+.skill-submenu-list {
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 0 6px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.skill-submenu-item {
+  width: 100%;
+  padding: 8px 9px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  transition: background 0.12s;
+}
+
+.skill-submenu-item:hover {
+  background: var(--bg-subtle);
+}
+
+.skill-submenu-item.selected {
+  background: #f3f3f0;
+}
+
+.skill-avatar-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  font-size: 11.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.skill-avatar-badge.tone-rose {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.skill-avatar-badge.tone-indigo {
+  background: #e0e7ff;
+  color: #4338ca;
+}
+
+.skill-avatar-badge.tone-emerald {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.skill-avatar-badge.tone-amber {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.skill-avatar-badge.tone-slate {
+  background: #f1f5f9;
+  color: #334155;
+}
+
+.skill-submenu-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.skill-submenu-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.skill-submenu-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.skill-submenu-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
+}
+
+.skill-submenu-check {
+  color: var(--primary);
+  flex-shrink: 0;
+}
+
+.skill-submenu-empty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.skill-submenu-hint {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  color: var(--text-faint);
+  text-align: center;
+}
+
+.skill-submenu-foot {
+  border-top: 1px solid var(--border);
+  padding: 6px;
+}
+
+.skill-submenu-manage-btn {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: background 0.12s, color 0.12s;
+}
+
+.skill-submenu-manage-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+@media (max-width: 720px) {
+  .composer-skill-submenu {
+    left: 0;
+    bottom: calc(100% + 6px);
+    width: 280px;
+  }
+}
