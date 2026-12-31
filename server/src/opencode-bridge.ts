@@ -496,6 +496,33 @@ function postJsonLongRunning(
   });
 }
 
+export function stripInjectedSystemBlocks(raw: string): string {
+  if (!raw) return '';
+  let text = raw;
+  // Strip any echoed internal file-upload or skill-selection prompt block + [用户指令] header
+  text = text.replace(
+    /\[系统提示：用户在本轮对话[\s\S]*?\[用户指令\]\s*\n[^\n]*(?:\n{2,}|$)/g,
+    '',
+  );
+  // Strip standalone echoed internal parameter blocks
+  text = text.replace(
+    /\[系统内部参数（仅供工具调用[\s\S]*?(?:```[\s\S]*?```|\n{2,}|$)/g,
+    '',
+  );
+  // Strip residual standalone [系统提示：用户在本轮对话...] paragraph if present without [用户指令]
+  text = text.replace(/\[系统提示：用户在本轮对话[^\n]*(?:\n- [^\n]*)*/g, '');
+  return text.trim();
+}
+
+export function sanitizeTracePreview(raw: string): string {
+  if (!raw) return '';
+  return raw
+    // Replace Windows or POSIX workspace relative dirs like uploads/ or outputs/
+    .replace(/\b(?:uploads|outputs|state)[\\/]/g, '')
+    // Strip random 7-9 char alphanumeric upload suffixes before file extensions (e.g. _myavbr71.xlsx)
+    .replace(/_(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{7,9}(?=\.[a-z0-9]{2,6}\b)/gi, '');
+}
+
 export interface OpenCodeRuntimeSummary {
   healthy: boolean;
   version?: string;
@@ -665,12 +692,49 @@ export class OpenCodeBridgeClient {
     let streamedText = '';
     const partTexts = new Map<string, string>();
     const knownPartTypes = new Map<string, string>();
+    const messageRoles = new Map<string, string>();
+    const partMessageIds = new Map<string, string>();
+    const ignoredPartIds = new Set<string>();
     const tracesById = new Map<string, TraceEventItem>();
     const childSessionAgentMap = new Map<string, string>();
+    const normalizedPrompt = promptText.trim();
+
+    const rebuildStreamedText = (): string => {
+      const joined = Array.from(partTexts.values()).join('\n\n');
+      streamedText = stripInjectedSystemBlocks(joined);
+      return streamedText;
+    };
+
+    const isUserOrIgnoredPart = (partId: string, msgId?: string, text?: string): boolean => {
+      if (ignoredPartIds.has(partId)) return true;
+      const resolvedMsgId = msgId || partMessageIds.get(partId);
+      if (resolvedMsgId && messageRoles.get(resolvedMsgId) === 'user') {
+        ignoredPartIds.add(partId);
+        return true;
+      }
+      if (typeof text === 'string') {
+        const trimmed = text.trim();
+        const isEchoedPrompt =
+          Boolean(trimmed) &&
+          (trimmed === normalizedPrompt ||
+            trimmed.startsWith('[系统提示：用户在本轮对话') ||
+            trimmed.startsWith('[系统内部参数（仅供工具调用') ||
+            (normalizedPrompt.startsWith('[系统提示：用户在本轮对话') &&
+              trimmed.length >= 12 &&
+              normalizedPrompt.startsWith(trimmed)));
+        if (isEchoedPrompt) {
+          ignoredPartIds.add(partId);
+          if (resolvedMsgId) messageRoles.set(resolvedMsgId, 'user');
+          return true;
+        }
+      }
+      return false;
+    };
 
     const formatPreview = (val: unknown, maxLen = 220): string | undefined => {
       if (val === undefined || val === null) return undefined;
-      const str = typeof val === 'string' ? val : JSON.stringify(val);
+      const raw = typeof val === 'string' ? val : JSON.stringify(val);
+      const str = sanitizeTracePreview(raw);
       if (!str.trim()) return undefined;
       return str.length > maxLen ? `${str.slice(0, maxLen)}…` : str;
     };
@@ -680,25 +744,57 @@ export class OpenCodeBridgeClient {
       const type = evt.type as string;
       const props = evt.properties || {};
 
+      if (type === 'message.updated') {
+        const info = props.info || props.message;
+        const msgId = info?.id ? String(info.id) : '';
+        const role = info?.role ? String(info.role) : '';
+        const evtSessionId = props.sessionID || info?.sessionID;
+        if (msgId && role && (!evtSessionId || evtSessionId === sessionId)) {
+          messageRoles.set(msgId, role);
+          if (role === 'user') {
+            let purged = false;
+            for (const [pid, mid] of partMessageIds.entries()) {
+              if (mid === msgId) {
+                ignoredPartIds.add(pid);
+                if (partTexts.delete(pid)) purged = true;
+              }
+            }
+            if (purged) {
+              rebuildStreamedText();
+              callbacks.onTextDelta('', streamedText);
+            }
+          }
+        }
+        return;
+      }
+
       if (type === 'message.part.updated') {
         const part = props.part;
         const evtSessionId = props.sessionID || part?.sessionID;
         if (!part || !part.id) return;
         knownPartTypes.set(part.id, part.type);
+        const msgId = part.messageID || props.messageID;
+        if (msgId) {
+          partMessageIds.set(part.id, String(msgId));
+        }
 
         const isParent = evtSessionId === sessionId;
         const agentBadge = isParent ? 'sfpm-orchestrator' : childSessionAgentMap.get(evtSessionId) || 'subagent';
 
         if (isParent && part.type === 'text' && typeof part.text === 'string') {
+          if (isUserOrIgnoredPart(part.id, msgId ? String(msgId) : undefined, part.text)) {
+            partTexts.delete(part.id);
+            return;
+          }
           const prev = partTexts.get(part.id) || '';
           if (part.text.length > prev.length && part.text.startsWith(prev)) {
             const delta = part.text.slice(prev.length);
             partTexts.set(part.id, part.text);
-            streamedText = Array.from(partTexts.values()).join('\n\n');
+            rebuildStreamedText();
             if (delta) callbacks.onTextDelta(delta, streamedText);
           } else if (!prev && part.text) {
             partTexts.set(part.id, part.text);
-            streamedText = Array.from(partTexts.values()).join('\n\n');
+            rebuildStreamedText();
             callbacks.onTextDelta(part.text, streamedText);
           }
         } else if (part.type === 'tool') {
@@ -756,15 +852,24 @@ export class OpenCodeBridgeClient {
       } else if (type === 'message.part.delta') {
         const evtSessionId = props.sessionID;
         const partId = props.partID;
+        const msgId = props.messageID ? String(props.messageID) : undefined;
         const field = props.field;
         const delta = props.delta;
+        if (msgId && partId) {
+          partMessageIds.set(partId, msgId);
+        }
         if (evtSessionId === sessionId && field === 'text' && typeof delta === 'string' && delta) {
+          if (isUserOrIgnoredPart(partId, msgId)) return;
           const pType = knownPartTypes.get(partId);
-          // Only stream assistant text parts (not internal reasoning parts) into main chat bubble
+          // Only stream assistant text parts (not internal reasoning parts or user prompt echoes) into main chat bubble
           if (!pType || pType === 'text') {
             const cur = (partTexts.get(partId) || '') + delta;
+            if (isUserOrIgnoredPart(partId, msgId, cur)) {
+              partTexts.delete(partId);
+              return;
+            }
             partTexts.set(partId, cur);
-            streamedText = Array.from(partTexts.values()).join('\n\n');
+            rebuildStreamedText();
             callbacks.onTextDelta(delta, streamedText);
           }
         }
@@ -864,7 +969,9 @@ export class OpenCodeBridgeClient {
           .join('\n\n');
       }
 
-      return finalReply || streamedText.trim();
+      const cleanFinal = stripInjectedSystemBlocks(finalReply);
+      const cleanStreamed = stripInjectedSystemBlocks(streamedText);
+      return cleanFinal || cleanStreamed;
     } finally {
       // Allow trailing SSE frames 120ms to flush before closing SSE
       await new Promise((r) => setTimeout(r, 120));

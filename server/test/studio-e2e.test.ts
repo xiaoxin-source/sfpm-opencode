@@ -33,6 +33,7 @@ import {
 import { batchGenerateDiagrams } from '../src/diagram-batch.js';
 import { renderDiagramToSvg, sanitizeHtmlNoEmoji, validateDiagramCode } from '../src/diagram-engine.js';
 import { readZipEntriesAsBuffers } from '../src/docx-template-cloner.js';
+import { sanitizeTracePreview, stripInjectedSystemBlocks } from '../src/opencode-bridge.js';
 import { KeyedConcurrencyLimiter } from '../src/opencode-bridge.js';
 import { batchGenerateReqSections } from '../src/reqdoc-batch.js';
 import {
@@ -864,6 +865,24 @@ test('3. Real OpenCode 1.19.6 Full Relay E2E: COSMIC -> Ask Options/Template -> 
       })
     ).text();
     assert.ok(t1.includes('event: artifact'));
+    assert.ok(
+      !t1.includes('用户在本轮对话上传了以下文件'),
+      '实时 SSE delta 严禁回显用户侧内部系统提示',
+    );
+    assert.ok(
+      !t1.includes('内部读取路径'),
+      '实时 SSE delta 与 trace 严禁暴露内部读取路径说明',
+    );
+    // Unit check defensive prompt sanitizer & trace preview sanitizer
+    const leaked =
+      '[系统提示：用户在本轮对话上传了以下文件到当前会话工作区，向用户提及文件时只写原文件名，不要暴露内部路径]\n' +
+      '- [Excel 数据表] 原文件名（给用户展示用）: 评估结果.xlsx | 内部读取路径（仅供工具调用）: "uploads/评估结果_myavbr71.xlsx" (179.5 KB)\n\n' +
+      '[用户指令]\n请帮我把这个 Excel 进行 COSMIC 功能点生成\n\n收到！我先探查您上传的 Excel 表。';
+    assert.equal(stripInjectedSystemBlocks(leaked), '收到！我先探查您上传的 Excel 表。');
+    assert.equal(
+      sanitizeTracePreview('{"excelPath":"uploads/评估结果-东软行业网关(输入)_myavbr71.xlsx"}'),
+      '{"excelPath":"评估结果-东软行业网关(输入).xlsx"}',
+    );
 
     // Run Turn 2: Ask for Requirement Doc without template -> should receive `event: options` card!
     const t2 = await (
