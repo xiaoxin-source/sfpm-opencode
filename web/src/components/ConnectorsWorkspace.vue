@@ -204,38 +204,60 @@ function handleModalSaved(message?: string) {
 </script>
 
 <template>
-  <div class="skills-workspace">
-    <header class="skills-topbar">
-      <div class="skills-topbar-left">
+  <div class="skills-page">
+    <!-- Top Header (exact 50px studio topbar rhythm matching SkillsWorkspace) -->
+    <header class="topbar skills-topbar">
+      <div class="topbar-left">
         <button
           v-if="sidebarCollapsed"
           type="button"
           class="icon-btn"
-          title="展开侧边栏"
+          title="展开左侧会话栏"
           @click="emit('toggle-sidebar')"
         >
           <SvgIcon name="panel-left" :size="16" />
         </button>
-        <button type="button" class="skills-back-btn" @click="emit('back-to-chat')">
-          <SvgIcon name="chevron-left" :size="15" />
+
+        <button type="button" class="topbar-pill-btn" @click="emit('back-to-chat')">
+          <SvgIcon name="arrow-left" :size="14" />
           <span>返回对话</span>
         </button>
-        <div class="skills-title-group">
-          <h1 class="skills-page-title">连接器</h1>
-          <span class="skills-page-subtitle">
-            接入外部 MCP 服务，扩展系统查询与协同能力 · 已启用 {{ enabledCount }} 项（外部 {{ externalCount }} 项）
+
+        <div class="skills-topbar-title-group">
+          <span class="conv-heading">连接器</span>
+          <span class="skills-topbar-sub tabular">
+            已启用 {{ enabledCount }} / {{ connectors.length }} 项（外部 {{ externalCount }} 项）· 写操作默认需人工确认
           </span>
         </div>
       </div>
 
-      <div class="skills-topbar-right">
+      <div class="topbar-right">
+        <div class="skills-search-box">
+          <SvgIcon name="search" :size="14" class="skills-search-icon" />
+          <input
+            v-model="searchQuery"
+            type="text"
+            class="skills-search-input"
+            placeholder="搜索连接器名称、标识或用途..."
+          />
+          <button
+            v-if="searchQuery"
+            type="button"
+            class="sidebar-search-clear"
+            title="清空搜索"
+            @click="searchQuery = ''"
+          >
+            <SvgIcon name="x" :size="13" />
+          </button>
+        </div>
+
         <div ref="addMenuEl" class="skills-add-dropdown">
           <button
             type="button"
-            class="btn btn-primary"
+            class="btn btn-primary btn-sm"
             @click.stop="showAddMenu = !showAddMenu"
           >
-            <SvgIcon name="plus" :size="15" />
+            <SvgIcon name="plus" :size="14" />
             <span>添加连接器</span>
             <SvgIcon name="chevron-down" :size="13" />
           </button>
@@ -243,14 +265,14 @@ function handleModalSaved(message?: string) {
           <div v-if="showAddMenu" class="skills-add-menu">
             <button type="button" class="skills-add-item" @click="openCreateModal">
               <SvgIcon name="plug" :size="15" />
-              <div>
+              <div class="skills-add-item-text">
                 <div class="skills-add-item-title">可视化表单接入</div>
                 <div class="skills-add-item-desc">配置远程 HTTP/SSE 或本地 Stdio 命令并测试拉取工具</div>
               </div>
             </button>
             <button type="button" class="skills-add-item" @click="openImportJsonModal">
               <SvgIcon name="code" :size="15" />
-              <div>
+              <div class="skills-add-item-text">
                 <div class="skills-add-item-title">粘贴标准 JSON 导入</div>
                 <div class="skills-add-item-desc">兼容 mcpServers / opencode.json 格式一键批量导入</div>
               </div>
@@ -260,34 +282,17 @@ function handleModalSaved(message?: string) {
       </div>
     </header>
 
+    <!-- Main Scrollable Content -->
     <div class="skills-scroll">
-      <div class="skills-content">
-        <!-- Search & Category Filter Bar -->
+      <div class="skills-container">
+        <!-- Category Tabs & Filter Toolbar -->
         <div class="skills-filter-bar">
-          <div class="skills-search-box">
-            <SvgIcon name="search" :size="14" class="skills-search-icon" />
-            <input
-              v-model="searchQuery"
-              type="text"
-              class="skills-search-input"
-              placeholder="搜索连接器名称、标识或用途..."
-            />
-            <button
-              v-if="searchQuery"
-              type="button"
-              class="skills-search-clear"
-              @click="searchQuery = ''"
-            >
-              <SvgIcon name="x" :size="13" />
-            </button>
-          </div>
-
           <div class="skills-cat-tabs">
             <button
               v-for="tab in CATEGORY_TABS"
               :key="tab.key"
               type="button"
-              class="skills-cat-tab"
+              class="skills-cat-pill"
               :class="{ active: selectedCategory === tab.key }"
               @click="selectedCategory = tab.key"
             >
@@ -295,188 +300,228 @@ function handleModalSaved(message?: string) {
             </button>
           </div>
 
-          <label class="skills-only-enabled">
-            <input v-model="onlyEnabled" type="checkbox" />
-            <span>仅看已启用</span>
-          </label>
+          <div class="skills-filter-right">
+            <button
+              type="button"
+              class="skills-cat-pill"
+              :class="{ active: onlyEnabled }"
+              @click="onlyEnabled = !onlyEnabled"
+            >
+              仅看已启用
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              title="刷新连接器列表"
+              @click="emit('refresh')"
+            >
+              <SvgIcon name="refresh" :size="14" :class="{ spin: loading }" />
+            </button>
+          </div>
         </div>
 
         <!-- Section 1: Installed Connectors -->
         <section class="skills-section">
           <div class="skills-section-head">
-            <div>
-              <h2 class="skills-section-title">已接入连接器（{{ filteredConnectors.length }}）</h2>
-              <p class="skills-section-desc">
-                已启用的外部 MCP 会在下轮对话自动热加载至主控智能体；垂直子专家仅保留各自必需核心工具，确保安全与低 Token 消耗。
-              </p>
+            <div class="skills-section-title-wrap">
+              <h2 class="skills-section-title">已接入连接器</h2>
+              <span class="count-pill tabular">{{ filteredConnectors.length }}</span>
             </div>
+            <span class="skills-section-hint">
+              已启用的外部 MCP 在下轮对话自动热加载至主控智能体；写/删操作默认触发人工审批卡
+            </span>
           </div>
 
-          <div v-if="loading && connectors.length === 0" class="skills-empty">正在加载连接器...</div>
-
-          <div v-else-if="filteredConnectors.length === 0" class="skills-empty">
-            没有符合筛选条件的连接器。
+          <div v-if="loading && connectors.length === 0" class="skills-empty-box">
+            <SvgIcon name="loader" :size="18" class="spin" />
+            <span>正在加载连接器...</span>
           </div>
 
-          <div v-else class="skills-grid">
-            <article
+          <div v-else-if="filteredConnectors.length === 0" class="skills-empty-box">
+            <SvgIcon name="plug" :size="20" />
+            <span>{{ searchQuery || onlyEnabled ? '没有符合筛选条件的连接器' : '暂无已接入连接器' }}</span>
+          </div>
+
+          <div v-else class="skills-card-grid">
+            <div
               v-for="c in filteredConnectors"
               :key="c.id"
               class="skill-card"
-              :class="{ 'is-disabled': !c.enabled }"
+              :class="{ disabled: !c.enabled }"
             >
               <div class="skill-card-top">
-                <div class="skill-card-icon">
-                  <SvgIcon :name="c.builtIn ? 'layers' : 'plug'" :size="16" />
-                </div>
-                <div class="skill-card-head-text">
-                  <div class="skill-card-name-row">
-                    <span class="skill-card-name">{{ c.displayName }}</span>
-                    <span class="mcp-proto-badge" :class="c.transport">
-                      {{ c.builtIn ? '系统核心' : c.transport === 'remote' ? 'HTTP / SSE' : '本地 Stdio' }}
-                    </span>
+                <div class="skill-card-head-left" @click="openToolsModal(c)">
+                  <div class="skill-card-icon">
+                    <SvgIcon :name="c.builtIn ? 'layers' : 'plug'" :size="17" />
                   </div>
-                  <div class="skill-card-meta">
-                    <code>{{ c.id }}</code>
-                    <span>·</span>
-                    <span>{{ categoryLabel(c.category) }}</span>
-                    <template v-if="c.lastTest">
-                      <span>·</span>
-                      <span class="mcp-status-inline" :class="c.lastTest.ok ? 'ok' : 'fail'">
-                        <span class="mcp-dot"></span>
-                        {{ c.lastTest.ok ? `正常 (${c.lastTest.latencyMs}ms)` : '异常' }}
-                      </span>
-                    </template>
+                  <div class="skill-card-title-col">
+                    <div class="skill-card-name" :title="c.displayName">{{ c.displayName }}</div>
+                    <div class="skill-card-slug">{{ c.id }}</div>
                   </div>
                 </div>
 
-                <label
+                <button
+                  type="button"
                   class="skill-switch"
-                  :title="c.builtIn ? '系统核心引擎始终启用' : c.enabled ? '点击停用' : '点击启用'"
+                  :class="{ on: c.enabled }"
+                  :disabled="c.builtIn || busyIds[c.id]"
+                  :title="c.builtIn ? '系统核心引擎始终启用' : c.enabled ? '已启用，点击停用' : '已停用，点击启用'"
+                  @click.stop="handleToggle(c)"
                 >
-                  <input
-                    type="checkbox"
-                    :checked="c.enabled"
-                    :disabled="c.builtIn || busyIds[c.id]"
-                    @change="handleToggle(c)"
-                  />
-                  <span class="skill-switch-track"></span>
-                </label>
+                  <span class="skill-switch-thumb"></span>
+                </button>
               </div>
 
-              <p class="skill-card-desc">{{ c.description }}</p>
+              <p class="skill-card-desc" @click="openToolsModal(c)">{{ c.description }}</p>
 
-              <div class="mcp-card-endpoint" v-if="!c.builtIn">
+              <div v-if="!c.builtIn" class="mcp-card-endpoint">
                 <span v-if="c.transport === 'remote'" :title="c.url">{{ c.url }}</span>
                 <span v-else :title="(c.command || []).join(' ')">
                   {{ (c.command || []).join(' ') }}
                 </span>
               </div>
 
-              <div class="skill-card-tags">
-                <span class="skill-tag">
+              <div class="skill-card-meta">
+                <span class="skill-pill" :class="{ 'pill-builtin': c.builtIn }">
+                  {{ c.builtIn ? '系统核心' : c.transport === 'remote' ? 'HTTP / SSE' : '本地 Stdio' }}
+                </span>
+                <span class="skill-pill">
                   工具 {{ activeToolCount(c) }}/{{ c.discoveredTools?.length || 0 }}
                 </span>
-                <span class="skill-tag mcp-policy-summary-tag" :class="c.defaultWritePolicy || 'ask'">
+                <span class="skill-pill mcp-policy-summary-tag" :class="c.defaultWritePolicy || 'ask'">
                   {{ policyBadgeLabel(c) }}
                 </span>
-                <span v-for="t in (c.tags || []).slice(0, 2)" :key="t" class="skill-tag">
-                  {{ t }}
+                <span
+                  v-if="c.lastTest"
+                  class="skill-pill mcp-status-inline"
+                  :class="c.lastTest.ok ? 'ok' : 'fail'"
+                >
+                  <span class="mcp-dot"></span>
+                  <span>{{ c.lastTest.ok ? `正常 ${c.lastTest.latencyMs}ms` : '连接异常' }}</span>
                 </span>
               </div>
 
               <div class="skill-card-actions">
                 <button
                   type="button"
-                  class="skill-act-btn"
+                  class="skill-act-link"
                   :disabled="testingIds[c.id]"
                   @click="handleTest(c)"
                 >
-                  {{ testingIds[c.id] ? '测通中...' : '测试连通' }}
+                  <SvgIcon name="plug" :size="12" />
+                  <span>{{ testingIds[c.id] ? '测通中' : '测试连通' }}</span>
                 </button>
-                <button type="button" class="skill-act-btn" @click="openToolsModal(c)">
-                  工具权限
+
+                <button type="button" class="skill-act-link" @click="openToolsModal(c)">
+                  <SvgIcon name="sliders" :size="12" />
+                  <span>工具权限</span>
                 </button>
+
                 <button
                   v-if="!c.builtIn && c.enabled"
                   type="button"
-                  class="skill-act-btn"
+                  class="skill-act-link"
                   @click="emit('use-connector', c)"
                 >
-                  对话使用
+                  <SvgIcon name="play" :size="12" />
+                  <span>对话使用</span>
                 </button>
+
                 <button
                   v-if="!c.builtIn"
                   type="button"
-                  class="skill-act-btn"
+                  class="skill-act-link"
                   @click="openEditModal(c)"
                 >
-                  编辑
+                  <SvgIcon name="pencil" :size="12" />
+                  <span>编辑</span>
                 </button>
+
                 <button
                   v-if="!c.builtIn"
                   type="button"
-                  class="skill-act-btn danger"
+                  class="skill-act-link danger"
                   :disabled="busyIds[c.id]"
                   @click="handleDelete(c)"
                 >
-                  移除
+                  <SvgIcon name="trash" :size="12" />
+                  <span>移除</span>
                 </button>
               </div>
-            </article>
+            </div>
           </div>
         </section>
 
         <!-- Section 2: Recommended Enterprise Connector Templates -->
         <section class="skills-section">
           <div class="skills-section-head">
-            <div>
-              <h2 class="skills-section-title">常用连接器模板库（{{ filteredRecommended.length }}）</h2>
-              <p class="skills-section-desc">
-                选择模板快速预填企业常见 MCP 协议参数，填入服务地址或凭证即可测试连通并启用。
-              </p>
+            <div class="skills-section-title-wrap">
+              <h2 class="skills-section-title">常用连接器模板库</h2>
+              <span class="count-pill tabular">{{ filteredRecommended.length }}</span>
             </div>
+            <span class="skills-section-hint">
+              选择模板快速预填企业常见 MCP 参数，填入地址或凭证即可测试连通并启用
+            </span>
           </div>
 
-          <div class="skills-grid">
-            <article v-for="tpl in filteredRecommended" :key="tpl.id" class="skill-card recommended">
+          <div v-if="filteredRecommended.length === 0" class="skills-empty-box">
+            <SvgIcon name="plug" :size="20" />
+            <span>当前分类或搜索词下暂无匹配的连接器模板</span>
+          </div>
+
+          <div v-else class="skills-card-grid">
+            <div
+              v-for="tpl in filteredRecommended"
+              :key="tpl.id"
+              class="skill-card recommended-card"
+            >
               <div class="skill-card-top">
-                <div class="skill-card-icon">
-                  <SvgIcon name="plug" :size="16" />
-                </div>
-                <div class="skill-card-head-text">
-                  <div class="skill-card-name-row">
-                    <span class="skill-card-name">{{ tpl.displayName }}</span>
-                    <span class="mcp-proto-badge" :class="tpl.transport">
-                      {{ tpl.transport === 'remote' ? 'HTTP / SSE' : '本地 Stdio' }}
-                    </span>
+                <div class="skill-card-head-left" @click="openTemplateModal(tpl)">
+                  <div class="skill-card-icon">
+                    <SvgIcon name="plug" :size="17" />
                   </div>
-                  <div class="skill-card-meta">
-                    <code>{{ tpl.id }}</code>
-                    <span>·</span>
-                    <span>{{ categoryLabel(tpl.category) }}</span>
+                  <div class="skill-card-title-col">
+                    <div class="skill-card-name" :title="tpl.displayName">{{ tpl.displayName }}</div>
+                    <div class="skill-card-slug">{{ tpl.id }}</div>
                   </div>
                 </div>
+
+                <span v-if="tpl.installed" class="skill-installed-badge">
+                  <SvgIcon name="check" :size="12" />
+                  <span>已接入</span>
+                </span>
+                <button
+                  v-else
+                  type="button"
+                  class="skill-install-btn"
+                  @click="openTemplateModal(tpl)"
+                >
+                  <SvgIcon name="plus" :size="13" />
+                  <span>配置接入</span>
+                </button>
               </div>
 
-              <p class="skill-card-desc">{{ tpl.description }}</p>
+              <p class="skill-card-desc" @click="openTemplateModal(tpl)">{{ tpl.description }}</p>
 
-              <div class="skill-card-tags">
-                <span v-for="t in tpl.tags.slice(0, 4)" :key="t" class="skill-tag">{{ t }}</span>
+              <div class="skill-card-meta">
+                <span class="skill-pill">
+                  {{ tpl.transport === 'remote' ? 'HTTP / SSE' : '本地 Stdio' }}
+                </span>
+                <span class="skill-pill">{{ categoryLabel(tpl.category) }}</span>
+                <span v-for="t in tpl.tags.slice(0, 2)" :key="t" class="skill-pill">{{ t }}</span>
               </div>
 
               <div class="skill-card-actions">
                 <button
                   type="button"
-                  class="btn btn-sm"
-                  :class="{ 'btn-primary': !tpl.installed }"
+                  class="skill-act-link"
                   @click="openTemplateModal(tpl)"
                 >
-                  <SvgIcon :name="tpl.installed ? 'check' : 'plus'" :size="13" />
-                  <span>{{ tpl.installed ? '已接入（可再配一份）' : '配置接入' }}</span>
+                  <SvgIcon name="sliders" :size="12" />
+                  <span>{{ tpl.installed ? '再配一份实例' : '填写配置并接入' }}</span>
                 </button>
               </div>
-            </article>
+            </div>
           </div>
         </section>
       </div>
