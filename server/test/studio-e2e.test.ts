@@ -353,9 +353,10 @@ test('2. Requirement Doc (Doc1/Doc2), Diagram Validator, Embed-to-Word & Upstrea
     assert.equal(exportedBlackProfile.headings[2]?.color, '000000', '上传黑色模板后，2级标题应保持黑色而非默认蓝色');
     assert.equal(exportedBlackProfile.headings[3]?.color, '000000', '上传黑色模板后，3级标题应保持黑色而非默认蓝色');
 
-    // Verify inline visual Diagram config form auto-population (detects existing Requirement Doc!)
+    // Verify inline visual Diagram config form auto-population, per-header group counts & premature-count guardrails!
     const diagFormCard = presentUserOptions(tmpWs, {
-      title: '请确认架构图与 UML 制图配置',
+      title: '请确认架构图/用例图/时序图生成配置（共 47 张）',
+      description: '已规划 47 张图：1 张总体功能架构图 + 23 张业务用例图 + 23 张业务时序图（按二级模块切图）',
       options: [{ label: '重新上传 Excel', action: 'upload-excel' }],
       includeDiagramConfigForm: true,
       excelPath: 'latest_cosmic',
@@ -363,6 +364,18 @@ test('2. Requirement Doc (Doc1/Doc2), Diagram Validator, Embed-to-Word & Upstrea
     assert.ok(diagFormCard.card.diagramForm, '应自动注入架构图可视化点选表单元数据');
     assert.equal(diagFormCard.card.diagramForm.hasRequirementDoc, true, '应自动识别本会话已生成需求文档');
     assert.equal(diagFormCard.card.diagramForm.embedIntoRequirementDoc, true);
+    assert.equal(diagFormCard.card.diagramForm.groupCountByHeader?.['一级模块'], 1);
+    assert.equal(diagFormCard.card.diagramForm.groupCountByHeader?.['二级模块'], 1);
+    assert.equal(diagFormCard.card.diagramForm.groupCountByHeader?.['三级模块'], 4);
+    assert.equal(
+      diagFormCard.card.title,
+      '请确认架构图/用例图/时序图生成配置',
+      '卡片标题中的抢跑张数后缀应被后端自动清洗',
+    );
+    assert.ok(
+      !/47\s*张|已规划\s*47/.test(diagFormCard.card.description || ''),
+      '卡片副标题不应包含用户选择前抢跑写死的预估张数',
+    );
 
     // Validate Diagram checks (catch forbidden sequence keyword `boundary` & pass valid HTML/PlantUML)
     const badSeq = validateDiagramCode(

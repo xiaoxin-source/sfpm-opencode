@@ -91,8 +91,17 @@ server.tool(
   'ui_present_options',
   '向前端对话气泡推送一张「免打字可点击快捷确认卡片」（非阻塞，调用后立即返回）。适用场景：1) 提醒用户上传缺失的 Excel 或 Word 模板；2) 询问用户是基于当前会话已生成的 COSMIC Excel 还是重新上传新表；3) 向用户展示智能推荐的需求文档字段/模式或架构图配置，供用户一键确认或切换。',
   {
-    title: z.string().describe('确认卡片标题，如 "请确认需求文档生成数据源与配置" 或 "请补充上传文件"'),
-    description: z.string().optional().describe('卡片简要提示说明'),
+    title: z
+      .string()
+      .describe(
+        '确认卡片标题，如 "请确认需求文档生成数据源与配置"、"请配置要生成的架构图与 UML 图表" 或 "请补充上传文件"。注意：当 includeDiagramConfigForm 为 true 时，标题必须保持中立，严禁包含任何具体预估张数（如“共 XX 张”）。',
+      ),
+    description: z
+      .string()
+      .optional()
+      .describe(
+        '卡片简要提示说明。注意：当 includeDiagramConfigForm 为 true 时，严禁提前替用户假设切图层级或写出具体预计/已规划张数（前端表单底部会随用户勾选实时动态显示预估张数）。',
+      ),
     options: z
       .array(
         z.object({
@@ -123,7 +132,9 @@ server.tool(
       .boolean()
       .optional()
       .default(false)
-      .describe('当与用户确认系统架构图/用例图/时序图参数时设为 true：后端自动基于真实 Excel 表头与文档状态向前端气泡渲染可视化画图配置表单（图种复选、架构风格、切图层级、角色列、最大张数、是否嵌入 Word）'),
+      .describe(
+        '当与用户确认系统架构图/用例图/时序图参数时设为 true：后端自动基于真实 Excel 表头与文档状态向前端气泡渲染可视化画图配置表单（图种复选、架构风格、切图层级、角色列、最大张数、是否嵌入 Word，表单底部实时计算预估张数）',
+      ),
     excelPath: z
       .string()
       .optional()
@@ -131,7 +142,23 @@ server.tool(
   },
   async (args) => {
     try {
-      return jsonTextResult(presentUserOptions(workspaceDir, args));
+      const result = presentUserOptions(workspaceDir, args);
+      if (result.card.diagramForm) {
+        // Avoid echoing per-column counts or full section list back to the LLM so it never prematurely computes static diagram counts in chat prose.
+        const {
+          groupCountByHeader: _ignoredCounts,
+          requirementDocSections: _ignoredSections,
+          ...lightDiagramForm
+        } = result.card.diagramForm;
+        return jsonTextResult({
+          ...result,
+          card: {
+            ...result.card,
+            diagramForm: lightDiagramForm,
+          },
+        });
+      }
+      return jsonTextResult(result);
     } catch (err) {
       return errorTextResult(err);
     }

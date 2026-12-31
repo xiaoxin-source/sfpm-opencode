@@ -217,6 +217,8 @@ export interface DiagramConfigFormSpec {
   sourceCosmicVersion?: number;
   totalRows: number;
   allHeaders: string[];
+  /** 各可选切图列对应的去重模块分组数（供前端表单实时动态计算预估图表张数） */
+  groupCountByHeader?: Record<string, number>;
   hasRequirementDoc: boolean;
   latestRequirementDocName?: string;
   requirementDocSections?: Array<{

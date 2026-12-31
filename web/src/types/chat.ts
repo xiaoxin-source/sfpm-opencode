@@ -103,6 +103,7 @@ export interface DiagramConfigFormSpec {
   sourceCosmicVersion?: number;
   totalRows: number;
   allHeaders: string[];
+  groupCountByHeader?: Record<string, number>;
   hasRequirementDoc: boolean;
   latestRequirementDocName?: string;
   requirementDocSections?: Array<{

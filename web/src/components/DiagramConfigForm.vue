@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { reactive } from 'vue';
+import { computed, reactive } from 'vue';
 import type { DiagramConfigFormSpec } from '../api';
 import { toast } from '../composables/useToast';
+import { estimateDiagramCounts, formatDiagramEstimateDetail } from '../utils/diagram-estimate';
 import { cleanDisplayFileName } from '../utils/formatters';
 import SvgIcon from './SvgIcon.vue';
 
@@ -91,6 +92,40 @@ function createInitialDraft(spec: DiagramConfigFormSpec): DiagramFormDraft {
 }
 
 const draft = reactive<DiagramFormDraft>(createInitialDraft(props.spec));
+
+const estimate = computed(() =>
+  estimateDiagramCounts({
+    includeArchitecture: draft.includeArchitecture,
+    includeUseCase: draft.includeUseCase,
+    useCaseGroupByHeader: draft.useCaseGroupByHeader,
+    includeSequence: draft.includeSequence,
+    sequenceGroupByHeader: draft.sequenceGroupByHeader,
+    maxDiagrams: Number(draft.maxDiagrams) || 0,
+    groupCountByHeader: props.spec.groupCountByHeader,
+  }),
+);
+
+const estimateDetailText = computed(() => formatDiagramEstimateDetail(estimate.value));
+
+const selectedKindSummary = computed(() => {
+  const parts: string[] = [];
+  if (draft.includeArchitecture) parts.push('系统功能架构图');
+  if (draft.includeUseCase) parts.push(`业务用例图（按「${draft.useCaseGroupByHeader}」）`);
+  if (draft.includeSequence) parts.push(`业务时序图（按「${draft.sequenceGroupByHeader}」）`);
+  return parts.join(' · ');
+});
+
+const submitButtonLabel = computed(() => {
+  const est = estimate.value;
+  if (props.submitted) {
+    return est.hasSelection && est.hasCompleteCounts
+      ? `已提交此配置（调整后可重生成 · 预计 ${est.effectiveTotal} 张）`
+      : '已提交此配置（调整后可再次生成）';
+  }
+  return est.hasSelection && est.hasCompleteCounts
+    ? `按以上配置立即生成（预计 ${est.effectiveTotal} 张）`
+    : '按以上配置立即生成架构图 / UML';
+});
 
 function toggleField(list: string[], field: string, minOne = false) {
   const idx = list.indexOf(field);
@@ -520,7 +555,24 @@ function handleSubmit() {
       </div>
     </div>
 
-    <div class="reqform-submit-row">
+    <div class="reqform-submit-row reqform-submit-row--with-summary">
+      <div class="reqform-estimate-summary" aria-live="polite">
+        <template v-if="!estimate.hasSelection">
+          <span class="reqform-estimate-warn">请至少勾选 1 种图表类型</span>
+        </template>
+        <template v-else-if="estimate.hasCompleteCounts">
+          <span class="reqform-estimate-main">
+            当前配置预计生成 <strong>{{ estimate.effectiveTotal }}</strong> 张图
+            <span v-if="estimate.capped" class="reqform-estimate-cap">
+              （已按上限 {{ estimate.capLimit }} 张截断，全量共 {{ estimate.rawTotal }} 张）
+            </span>
+          </span>
+          <span class="reqform-estimate-detail">{{ estimateDetailText }}</span>
+        </template>
+        <template v-else>
+          <span class="reqform-estimate-detail">当前已选：{{ selectedKindSummary }}</span>
+        </template>
+      </div>
       <button
         type="button"
         class="btn btn-primary"
@@ -528,9 +580,7 @@ function handleSubmit() {
         @click="handleSubmit"
       >
         <SvgIcon :name="submitted ? 'check' : 'arrow-right'" :size="14" />
-        <span>
-          {{ submitted ? '已提交此配置（调整后可再次生成）' : '按以上配置立即生成架构图 / UML' }}
-        </span>
+        <span>{{ submitButtonLabel }}</span>
       </button>
     </div>
   </div>

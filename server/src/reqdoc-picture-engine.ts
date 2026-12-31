@@ -194,6 +194,75 @@ function formatCleanDisplayFileName(filePathOrName: string | undefined): string 
   return `${cleanStem || stem}${ext}`;
 }
 
+const DEFAULT_DIAGRAM_CARD_TITLE = '请配置要生成的架构图与 UML 图表';
+const DEFAULT_DIAGRAM_CARD_DESC =
+  '请在下方表单中自由勾选图种、切图层级、参考字段、张数范围及是否嵌入需求文档，底部将随您的选择实时显示预估张数。';
+
+/**
+ * 防止模型在用户尚未选择图种/切图层级前，于配置卡片标题或描述中抢跑写死「共 XX 张 / 已规划 XX 张」等误导性文案。
+ */
+export function sanitizeDiagramCardCopy(
+  title: string,
+  description?: string,
+): { title: string; description: string } {
+  const rawTitle = (title || '').trim();
+  const cleanedTitle = rawTitle
+    .replace(/[（(]\s*(?:共|预计|约|已规划|含)?\s*\d+\s*张[^）)]*[）)]/g, '')
+    .trim();
+  const hasPrematureTitleCount =
+    /\d+\s*张(?:图|架构图|用例图|时序图)?/.test(cleanedTitle) ||
+    /(?:已规划|预计生成|预计共)\s*\d+/.test(cleanedTitle);
+  const safeTitle = !cleanedTitle || hasPrematureTitleCount ? DEFAULT_DIAGRAM_CARD_TITLE : cleanedTitle;
+
+  const rawDesc = (description || '').trim();
+  const hasPrematureDescCount =
+    !rawDesc ||
+    /\d+\s*张(?:图|架构图|用例图|时序图)?/.test(rawDesc) ||
+    /(?:已规划|预计生成|预计共|默认生成)\s*\d+/.test(rawDesc);
+  const safeDescription = hasPrematureDescCount ? DEFAULT_DIAGRAM_CARD_DESC : rawDesc;
+
+  return { title: safeTitle, description: safeDescription };
+}
+
+function resolveEffectiveDiagramTitleHeaders(stateDir: string, headers: string[]): string[] {
+  let reqCtxTitleHeaders: string[] = [];
+  const reqCtxPath = path.join(stateDir, 'req_context.json');
+  if (fs.existsSync(reqCtxPath)) {
+    try {
+      const reqCtx = JSON.parse(fs.readFileSync(reqCtxPath, 'utf8')) as { titleHeaders?: string[] };
+      if (Array.isArray(reqCtx.titleHeaders)) {
+        reqCtxTitleHeaders = reqCtx.titleHeaders.filter((h) => headers.includes(h));
+      }
+    } catch {
+      // Ignore malformed req_context.json
+    }
+  }
+  const titleHeaders =
+    reqCtxTitleHeaders.length > 0
+      ? reqCtxTitleHeaders
+      : ['一级模块', '二级模块', '三级模块'].filter((h) => headers.includes(h));
+  return titleHeaders.length > 0 ? titleHeaders : headers.slice(0, Math.min(3, headers.length));
+}
+
+function computeDiagramGroupCountByHeader(
+  table: FlatExcelTable,
+  effTitleHeaders: string[],
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const header of table.headers) {
+    const stopIdx = effTitleHeaders.indexOf(header);
+    const pathCols = stopIdx >= 0 ? effTitleHeaders.slice(0, stopIdx + 1) : [header];
+    const keys = new Set<string>();
+    for (const r of table.rows) {
+      const tPath = pathCols.map((c) => (r[c] || '').trim()).filter(Boolean);
+      const key = tPath.join(' / ') || '核心业务模块';
+      keys.add(key);
+    }
+    counts[header] = keys.size;
+  }
+  return counts;
+}
+
 export function presentUserOptions(
   workspaceDir: string,
   params: {
@@ -244,6 +313,9 @@ export function presentUserOptions(
   if (params.includeDiagramConfigForm) {
     try {
       const rec = reqInspectAndRecommend(workspaceDir, { excelPath: params.excelPath });
+      const table = loadExcelOrLatestCosmicTable(workspaceDir, rec.sourceExcelPath);
+      const effTitleHeaders = resolveEffectiveDiagramTitleHeaders(stateDir, table.headers);
+      const groupCountByHeader = computeDiagramGroupCountByHeader(table, effTitleHeaders);
       const assets = workspaceListAssets(workspaceDir);
       const latestDoc = assets.generatedRequirementDocs[assets.generatedRequirementDocs.length - 1];
       const defaultGroupHeader =
@@ -293,6 +365,7 @@ export function presentUserOptions(
         sourceCosmicVersion: rec.sourceCosmicVersion,
         totalRows: rec.totalRows,
         allHeaders: rec.allHeaders,
+        groupCountByHeader,
         hasRequirementDoc: Boolean(latestDoc),
         latestRequirementDocName: latestDoc?.fileName,
         ...(requirementDocSections ? { requirementDocSections } : {}),
@@ -322,10 +395,14 @@ export function presentUserOptions(
     }
   }
 
+  const cardCopy = diagramForm
+    ? sanitizeDiagramCardCopy(params.title, params.description)
+    : { title: params.title, description: params.description };
+
   const card: InteractiveOptionCard = {
     id: `opt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-    title: params.title,
-    description: params.description,
+    title: cardCopy.title,
+    ...(cardCopy.description ? { description: cardCopy.description } : {}),
     options: params.options,
     ...(reqDocForm ? { reqDocForm } : {}),
     ...(diagramForm ? { diagramForm } : {}),
@@ -341,7 +418,7 @@ export function presentUserOptions(
     ok: true,
     card,
     hint: diagramForm
-      ? '前端已在该条回复下方渲染出「架构图与 UML 可视化点选配置表单」（支持勾选功能架构图/用例图/时序图、切图层级、角色列、最大张数及是否自动嵌入需求文档 Word）。请简要说明已识别的数据源与文档状态，提示用户直接在下方勾选提交，随即结束本轮等待。'
+      ? '前端已在该条回复下方渲染出「架构图与 UML 可视化点选配置表单」（表单底部会根据用户实时勾选的图种、切图列与张数上限动态计算并显示预估张数）。请仅用 1-2 句简洁、无 Emoji 的中文说明已识别的数据源与文档状态，提示用户在下方表单自由选择并提交；严禁在回复正文中提前替用户假设切图层级（如按二级模块）或写出具体预计/已规划张数（如“共 XX 张”“XX 张用例图”），随即结束本轮等待。'
       : reqDocForm
         ? '前端已在该条回复下方渲染出「需求文档可视化参数点选表单卡片」（含各级标题独立生成开关、摘要参考列、展示列与字数配置）。请简要说明已识别的数据源与模板状态，提示用户直接在下方卡片点选并提交，随即结束本轮等待。'
         : '前端已在该条回复下方渲染出可点击的快捷选项卡片。请用简洁清晰的文字说明当前推荐配置或缺少的文件，并结束本轮回复等待用户点选或直接输入。',
@@ -2267,21 +2344,7 @@ export function picPlanTasks(
   fs.writeFileSync(path.join(stateDir, 'diagrams.json'), JSON.stringify({ diagrams: [] }, null, 2), 'utf8');
 
   // Prefer the exact titleHeaders from state/req_context.json if a requirement doc was already planned, so diagrams align 100% with Word chapters!
-  let reqCtxTitleHeaders: string[] = [];
-  const reqCtxPath = path.join(stateDir, 'req_context.json');
-  if (fs.existsSync(reqCtxPath)) {
-    try {
-      const reqCtx = JSON.parse(fs.readFileSync(reqCtxPath, 'utf8')) as { titleHeaders?: string[] };
-      if (Array.isArray(reqCtx.titleHeaders)) {
-        reqCtxTitleHeaders = reqCtx.titleHeaders.filter((h) => table.headers.includes(h));
-      }
-    } catch {}
-  }
-  const titleHeaders =
-    reqCtxTitleHeaders.length > 0
-      ? reqCtxTitleHeaders
-      : ['一级模块', '二级模块', '三级模块'].filter((h) => table.headers.includes(h));
-  const effTitleHeaders = titleHeaders.length > 0 ? titleHeaders : table.headers.slice(0, Math.min(3, table.headers.length));
+  const effTitleHeaders = resolveEffectiveDiagramTitleHeaders(stateDir, table.headers);
   const groupHeader =
     params.groupByHeader && table.headers.includes(params.groupByHeader)
       ? params.groupByHeader

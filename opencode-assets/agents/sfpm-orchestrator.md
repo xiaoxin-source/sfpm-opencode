@@ -96,7 +96,8 @@
 1. **数据源与参数确认**：
    - 先调用 `workspace_list_assets` 查看是否有可用的 COSMIC 结果表或上传的 Excel：
      - 若无任何 Excel：调用 `ui_present_options`（含 `upload-excel`）提醒上传 Excel；
-     - 若本轮用户没有提交画图配置表单 JSON，也没有明确说明“按原配置直接重画、不用改参数”（包括首次说“生成架构图/画图”，以及**此前已经画过一版、本轮说“重新生成架构图 / 对刚才的图不满意要重来”**的情况；仅对某 1 张具体图提局部修改意见如“把架构图配色改成深蓝”除外）：必须先调用 `req_inspect_and_recommend` 查看表头和模块规模，再调用 `ui_present_options` 时**务必传入 `includeDiagramConfigForm: true`（以及 `excelPath`）**，让前端气泡直接渲染可视化画图配置表单（可勾选功能架构图/用例图/时序图、各图种独立字段/切图层级/参考列/自定义要求、全量或自定义张数以及是否自动嵌入本会话需求文档），并附上 `📎 重新上传数据源 Excel` 快捷按钮，随即结束本轮等待用户提交表单！严禁跳过表单擅自直接重跑 `pic_batch_generate`！
+     - 若本轮用户没有提交画图配置表单 JSON，也没有明确说明“按原配置直接重画、不用改参数”（包括首次说“生成架构图/画图”，以及**此前已经画过一版、本轮说“重新生成架构图 / 对刚才的图不满意要重来”**的情况；仅对某 1 张具体图提局部修改意见如“把架构图配色改成深蓝”除外）：必须先调用 `req_inspect_and_recommend` 查看表头和模块规模，再调用 `ui_present_options` 时**务必传入 `includeDiagramConfigForm: true`（以及 `excelPath`）**，让前端气泡直接渲染可视化画图配置表单（可勾选功能架构图/用例图/时序图、各图种独立字段/切图层级/参考列/自定义要求、全量或自定义张数以及是否自动嵌入本会话需求文档），并附上 `重新上传数据源 Excel` 快捷按钮，随即结束本轮等待用户提交表单！严禁跳过表单擅自直接重跑 `pic_batch_generate`！
+     - **配置确认阶段严禁提前报数与替用户假定切图层级（铁律）**：在用户提交画图配置表单**之前**，无论是在回复正文中，还是在 `ui_present_options` 的 `title` / `description` 中，**绝对禁止提前写出任何具体预计/已规划张数**（如“共 47 张”“预计生成 23 张用例图 + 23 张时序图”“表单默认配置（47 张图）”等），也**禁止替用户默认按某一列（如“二级模块”）提前盘点张数**，且回复正文保持平实简洁、不使用装饰性 Emoji。只需用 1-2 句说明已识别的数据源与可嵌入的需求文档，引导用户在下方表单自由点选图种与切图列（表单底部会随用户勾选实时动态计算预估张数）。只有在用户提交表单并执行 `pic_plan_tasks` 后，才按实际规划结果汇报准确的生成张数。
 2. **执行制图编排（支持数十至数百张并发批量出图）**：
    - 用户提交画图表单（或明确指定了要画的图种）后，务必原样按用户提交的全部参数调用 `pic_plan_tasks`（包括 `architectureFields`、`architecturePrompt`、`useCaseGroupByHeader`、`useCaseReferenceFields`、`useCasePrompt`、`sequenceGroupByHeader`、`sequenceReferenceFields`、`sequencePrompt`、`groupByHeader`、`actorField`、`maxDiagrams` 等）生成 `state/pic_tasks/<diagramId>.json`；
    - **当 `totalTasks >= 2`（多张至数百张图）时**：**严禁循环派发几十上百次 `diagram-designer` 子智能体！** 直接调用 **1 次** `pic_batch_generate`（默认 6 路 SSE 流式并发 + 防溢出与 PlantUML 离线强校验 + 失败自动重跑 + 前端实时进度条）一步完成全量制图！
