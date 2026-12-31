@@ -112,6 +112,7 @@ export async function streamChatTurn(params: {
   modelId?: string;
   attachmentIds?: string[];
   selectedSkillSlugs?: string[];
+  selectedConnectorIds?: string[];
   onInit: (payload: {
     userMessage: ChatMessageRecord;
     assistantMessage: ChatMessageRecord;
@@ -140,6 +141,7 @@ export async function streamChatTurn(params: {
       modelId: params.modelId,
       attachmentIds: params.attachmentIds,
       ...(params.selectedSkillSlugs?.length ? { selectedSkillSlugs: params.selectedSkillSlugs } : {}),
+      ...(params.selectedConnectorIds?.length ? { selectedConnectorIds: params.selectedConnectorIds } : {}),
     }),
   });
 

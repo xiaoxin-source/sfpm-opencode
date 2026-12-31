@@ -20,6 +20,11 @@ const routes: RouteRecordRaw[] = [
     component: EmptyRouteView,
   },
   {
+    path: '/connectors',
+    name: 'connectors',
+    component: EmptyRouteView,
+  },
+  {
     path: '/:pathMatch(.*)*',
     redirect: '/',
   },

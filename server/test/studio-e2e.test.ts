@@ -2029,3 +2029,199 @@ test('6. WorkBuddy-style Skill Library: catalog install, toggle OpenCode hot-syn
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('7. WorkBuddy-style MCP Connector Center: registry, secret masking, JSON import, live Stdio handshake, opencode.json hot-sync & subagent tool allowlists', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-studio-mcp-'));
+  const realServerRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', '..');
+  const distDir = path.join(tmpRoot, 'dist', 'src');
+  fs.mkdirSync(distDir, { recursive: true });
+
+  // Point built-in mcp-cosmic-server.js to the real compiled MCP server for live handshake testing
+  const realMcpEntry = path.join(realServerRoot, 'dist', 'src', 'mcp-cosmic-server.js');
+  const tmpMcpEntry = path.join(distDir, 'mcp-cosmic-server.js');
+  fs.writeFileSync(
+    tmpMcpEntry,
+    `import ${JSON.stringify(new URL(`file:///${realMcpEntry.replace(/\\/g, '/')}`).href)};\n`,
+    'utf8',
+  );
+
+  // Create a tiny standalone external Stdio MCP server script for real handshake + tool discovery testing
+  const fakeExtMcpScript = path.join(tmpRoot, 'fake-ext-mcp.mjs');
+  const sdkServerPath = path.join(
+    realServerRoot,
+    'node_modules',
+    '@modelcontextprotocol',
+    'sdk',
+    'dist',
+    'esm',
+    'server',
+    'mcp.js',
+  );
+  const sdkStdioPath = path.join(
+    realServerRoot,
+    'node_modules',
+    '@modelcontextprotocol',
+    'sdk',
+    'dist',
+    'esm',
+    'server',
+    'stdio.js',
+  );
+  fs.writeFileSync(
+    fakeExtMcpScript,
+    `import { McpServer } from ${JSON.stringify(new URL(`file:///${sdkServerPath.replace(/\\/g, '/')}`).href)};
+import { StdioServerTransport } from ${JSON.stringify(new URL(`file:///${sdkStdioPath.replace(/\\/g, '/')}`).href)};
+const server = new McpServer({ name: 'demo-gitlab-mcp', version: '1.2.0' });
+server.tool('list_issues', '查询项目 Issue 列表', {}, async () => ({ content: [{ type: 'text', text: '[]' }] }));
+server.tool('delete_issue', '删除指定 Issue（高危写操作）', {}, async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+await server.connect(new StdioServerTransport());
+`,
+    'utf8',
+  );
+
+  const studio = createStudioServer({ serverRootDir: tmpRoot, port: 0 });
+  await new Promise<void>((resolve) => studio.httpServer.listen(0, '127.0.0.1', resolve));
+  const addr = studio.httpServer.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1) Initial GET /api/mcp includes protected built-in sfpm-suite (29 tools) + recommended catalog
+    const listRes = await fetch(`${baseUrl}/api/mcp`);
+    assert.equal(listRes.status, 200);
+    const listData = (await listRes.json()) as any;
+    const builtIn = listData.connectors.find((c: any) => c.id === 'sfpm-suite');
+    assert.ok(builtIn, '应包含内置核心连接器 sfpm-suite');
+    assert.equal(builtIn.builtIn, true);
+    assert.equal(builtIn.discoveredTools.length, 29);
+    assert.ok(listData.recommended.length >= 5);
+
+    // Built-in sfpm-suite cannot be deleted
+    const delBuiltin = await fetch(`${baseUrl}/api/mcp/sfpm-suite`, { method: 'DELETE' });
+    assert.notEqual(delBuiltin.status, 200);
+
+    // 2) JSON Import (Claude/Cursor/WorkBuddy mcpServers format) + secret masking
+    const importPayload = JSON.stringify({
+      mcpServers: {
+        'demo-gitlab': {
+          command: process.execPath,
+          args: [fakeExtMcpScript],
+          env: {
+            GITLAB_API_URL: 'https://gitlab.internal/api/v4',
+            GITLAB_PERSONAL_ACCESS_TOKEN: 'glpat-super-secret-token-999',
+          },
+        },
+        'demo-remote': {
+          url: 'http://127.0.0.1:19999/mcp',
+          headers: {
+            Authorization: 'Bearer my-secret-bearer-token',
+            'X-Team': 'sfpm',
+          },
+        },
+      },
+    });
+    const impRes = await fetch(`${baseUrl}/api/mcp/import-json`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rawJson: importPayload }),
+    });
+    assert.equal(impRes.status, 200);
+    const impData = (await impRes.json()) as any;
+    assert.equal(impData.count, 2);
+
+    const demoGitlab = impData.imported.find((c: any) => c.id === 'demo-gitlab');
+    assert.equal(demoGitlab.environment.GITLAB_PERSONAL_ACCESS_TOKEN, '********', '敏感环境变量应对前端掩码');
+    assert.equal(demoGitlab.environment.GITLAB_API_URL, 'https://gitlab.internal/api/v4');
+    const demoRemote = impData.imported.find((c: any) => c.id === 'demo-remote');
+    assert.equal(demoRemote.headers.Authorization, '********', 'Authorization 鉴权头应对前端掩码');
+    assert.equal(demoRemote.headers['X-Team'], 'sfpm');
+
+    // Updating another field while keeping ******** must preserve real secret in opencode.json
+    const updRemote = await fetch(`${baseUrl}/api/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'demo-remote',
+        displayName: '内网远程 MCP',
+        transport: 'remote',
+        url: 'http://127.0.0.1:19999/mcp',
+        headers: {
+          Authorization: '********',
+          'X-Team': 'sfpm-v2',
+        },
+      }),
+    });
+    assert.equal(updRemote.status, 200);
+
+    // 3) Real live Stdio MCP handshake & tool discovery on demo-gitlab
+    const testRes = await fetch(`${baseUrl}/api/mcp/demo-gitlab/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(testRes.status, 200);
+    const testJson = (await testRes.json()) as any;
+    assert.equal(testJson.result.ok, true, `外部 Stdio MCP 握手应成功: ${testJson.result.error || ''}`);
+    assert.equal(testJson.result.serverName, 'demo-gitlab-mcp');
+    assert.equal(testJson.result.tools.length, 2);
+    const listTool = testJson.result.tools.find((t: any) => t.name === 'list_issues');
+    const delTool = testJson.result.tools.find((t: any) => t.name === 'delete_issue');
+    assert.equal(listTool.readOnlyHint, true);
+    assert.equal(delTool.readOnlyHint, false);
+
+    // 4) Disable high-risk write tool (delete_issue) and verify opencode.json dynamic wiring + subagent allowlists
+    const toolsPatchRes = await fetch(`${baseUrl}/api/mcp/demo-gitlab/tools`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ disabledTools: ['delete_issue'] }),
+    });
+    assert.equal(toolsPatchRes.status, 200);
+
+    const conv = studio.store.createConversation();
+    const prep1 = studio.store.prepareWorkspace(conv.id, baseUrl);
+    const opencodeCfg = JSON.parse(fs.readFileSync(path.join(prep1.workspaceDir, 'opencode.json'), 'utf8')) as any;
+
+    assert.ok(opencodeCfg.mcp['sfpm-suite'], '内置 sfpm-suite 应保留');
+    assert.ok(opencodeCfg.mcp['demo-gitlab'], '已启用本地 MCP 应自动写入 opencode.json');
+    assert.equal(opencodeCfg.mcp['demo-gitlab'].environment.GITLAB_PERSONAL_ACCESS_TOKEN, 'glpat-super-secret-token-999');
+    assert.equal(opencodeCfg.mcp['demo-remote'].headers.Authorization, 'Bearer my-secret-bearer-token');
+    assert.equal(opencodeCfg.mcp['demo-remote'].headers['X-Team'], 'sfpm-v2');
+
+    // Orchestrator gets disabled tool rule for delete_issue
+    assert.equal(opencodeCfg.agent['sfpm-orchestrator'].tools['demo-gitlab_delete_issue'], false);
+
+    // All 6 subagents block external MCPs and wildcard sfpm-suite, allowing only exact domain tools
+    assert.equal(opencodeCfg.agent['cosmic-builder'].tools['sfpm-suite_*'], false);
+    assert.equal(opencodeCfg.agent['cosmic-builder'].tools['demo-gitlab_*'], false);
+    assert.equal(opencodeCfg.agent['cosmic-builder'].tools['sfpm-suite_cosmic_save_rows'], true);
+    assert.equal(opencodeCfg.agent['cosmic-builder'].tools['sfpm-suite_cosmic_validate'], true);
+    assert.equal(opencodeCfg.agent['cosmic-builder'].tools['sfpm-suite_req_export_docx'], undefined);
+    assert.equal(opencodeCfg.agent['diagram-designer'].tools['sfpm-suite_pic_save_diagram'], true);
+    assert.equal(opencodeCfg.agent['diagram-designer'].tools['demo-remote_*'], false);
+
+    // 5) Toggle external MCP off -> prepareWorkspace detects configChanged and removes it from opencode.json
+    const toggleOff = await fetch(`${baseUrl}/api/mcp/demo-remote`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(toggleOff.status, 200);
+    const prep2 = studio.store.prepareWorkspace(conv.id, baseUrl);
+    assert.equal(prep2.configChanged, true, '停用连接器后应触发 opencode.json 配置变更热重载');
+    const opencodeCfg2 = JSON.parse(fs.readFileSync(path.join(prep2.workspaceDir, 'opencode.json'), 'utf8')) as any;
+    assert.equal(opencodeCfg2.mcp['demo-remote'], undefined);
+
+    // 6) Verify trace preview redacts credentials
+    const redacted = sanitizeTracePreview('Authorization: Bearer super_secret_token_xyz ?api_key=my_key_12345');
+    assert.ok(!redacted.includes('super_secret_token_xyz'));
+    assert.ok(!redacted.includes('my_key_12345'));
+
+    // 7) Delete external connectors cleanly
+    assert.equal((await fetch(`${baseUrl}/api/mcp/demo-gitlab`, { method: 'DELETE' })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/api/mcp/demo-remote`, { method: 'DELETE' })).status, 200);
+  } finally {
+    studio.httpServer.close();
+    await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

@@ -6,12 +6,14 @@ defineProps<{
   visible: boolean;
   health: HealthResponse | null;
   enabledSkillsCount: number;
+  enabledConnectorsCount: number;
 }>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'refresh-health'): void;
   (e: 'open-skills'): void;
+  (e: 'open-connectors'): void;
 }>();
 </script>
 
@@ -49,7 +51,20 @@ const emit = defineEmits<{
         </div>
 
         <div style="margin-bottom: 14px">
-          <strong>已挂载的 MCP Server：</strong>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+            <strong>已挂载的 MCP Server（当前启用 {{ enabledConnectorsCount }} 项）：</strong>
+            <button
+              type="button"
+              class="btn btn-sm"
+              @click="
+                emit('close');
+                emit('open-connectors');
+              "
+            >
+              <SvgIcon name="plug" :size="13" />
+              <span>管理连接器</span>
+            </button>
+          </div>
           <ul class="runtime-ul">
             <li v-for="(st, name) in health?.opencode?.mcpServers || {}" :key="name">
               <code>{{ name }}</code> — 状态: <strong>{{ st.status }}</strong>

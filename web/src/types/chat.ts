@@ -1,4 +1,5 @@
 import type { DiagramSyntax } from '../diagram-svg';
+import type { SelectedConnectorRef } from './mcp';
 import type { TokenUsageSummary } from './models';
 import type { SelectedSkillRef } from './skills';
 
@@ -185,6 +186,7 @@ export interface ChatMessageRecord {
   modelDisplayName?: string;
   attachments?: UploadedAttachment[];
   selectedSkills?: SelectedSkillRef[];
+  selectedConnectors?: SelectedConnectorRef[];
   traces?: TraceEventItem[];
   artifacts?: GeneratedArtifact[];
   optionCard?: InteractiveOptionCard;

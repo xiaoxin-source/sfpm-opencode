@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import type {
+  McpConnectorSummary,
   ModelProfileDto,
+  SelectedConnectorRef,
   SelectedSkillRef,
   SkillRecordSummary,
   UploadedAttachment,
@@ -20,8 +22,10 @@ const props = defineProps<{
   hasMessages: boolean;
   quickPromptChips: QuickPromptChip[];
   selectedSkills: SelectedSkillRef[];
+  selectedConnectors: SelectedConnectorRef[];
   pendingAttachments: UploadedAttachment[];
   installedSkills: SkillRecordSummary[];
+  mcpConnectors: McpConnectorSummary[];
   models: ModelProfileDto[];
   selectedModelId: string;
   isStreaming: boolean;
@@ -37,8 +41,11 @@ const emit = defineEmits<{
   (e: 'toggle-skill', skill: SkillRecordSummary): void;
   (e: 'select-skill', skill: SkillRecordSummary): void;
   (e: 'remove-skill', slug: string): void;
+  (e: 'toggle-connector', connector: McpConnectorSummary): void;
+  (e: 'remove-connector', id: string): void;
   (e: 'remove-attachment', id: string): void;
   (e: 'open-skills-view'): void;
+  (e: 'open-connectors-view'): void;
   (e: 'open-model-modal'): void;
   (e: 'open-assets-modal'): void;
   (e: 'new-conversation'): void;
@@ -55,6 +62,7 @@ interface SlashCommandDef {
 
 const SLASH_COMMANDS: SlashCommandDef[] = [
   { id: 'skills', label: '管理技能库', description: '打开全页技能中心，启停、创建或导入技能', icon: 'book' },
+  { id: 'connectors', label: '管理连接器 (MCP)', description: '接入外部 MCP 服务、测试连通与配置工具权限', icon: 'plug' },
   { id: 'new', label: '新建会话', description: '开启一段新的空白交付会话', icon: 'plus' },
   { id: 'assets', label: '查看会话资产', description: '查看当前会话已上传文件与各阶段产出物', icon: 'folder' },
   { id: 'model', label: '模型与服务配置', description: '管理并测试已配置的 OpenAI 兼容模型', icon: 'settings' },
@@ -77,7 +85,9 @@ const isDragging = ref(false);
 const showModelMenu = ref(false);
 const showPlusMenu = ref(false);
 const showSkillSubmenu = ref(false);
+const showConnectorSubmenu = ref(false);
 const skillPickerQuery = ref('');
+const connectorPickerQuery = ref('');
 
 // Slash ("/") command & skill popover state
 const slashOpen = ref(false);
@@ -93,10 +103,23 @@ const textareaEl = ref<HTMLTextAreaElement | null>(null);
 const modelMenuEl = ref<HTMLElement | null>(null);
 const plusMenuEl = ref<HTMLElement | null>(null);
 const skillSearchInputEl = ref<HTMLInputElement | null>(null);
+const connectorSearchInputEl = ref<HTMLInputElement | null>(null);
 
 const enabledInstalledSkills = computed(() => props.installedSkills.filter((s) => s.enabled));
 const enabledSkillsCount = computed(() => enabledInstalledSkills.value.length);
 const disabledSkillsCount = computed(() => props.installedSkills.length - enabledInstalledSkills.value.length);
+
+const enabledExternalConnectors = computed(() =>
+  props.mcpConnectors.filter((c) => c.enabled && !c.builtIn),
+);
+const enabledConnectorsCount = computed(() => enabledExternalConnectors.value.length);
+const filteredPickerConnectors = computed(() => {
+  const kw = connectorPickerQuery.value.trim().toLowerCase();
+  if (!kw) return enabledExternalConnectors.value;
+  return enabledExternalConnectors.value.filter((c) =>
+    `${c.displayName} ${c.id} ${c.description} ${(c.tags || []).join(' ')}`.toLowerCase().includes(kw),
+  );
+});
 
 const slashFilteredSkills = computed(() => {
   const kw = slashQuery.value.trim().toLowerCase();
@@ -146,7 +169,9 @@ const selectedModelObj = computed(
 function closePlusMenu() {
   showPlusMenu.value = false;
   showSkillSubmenu.value = false;
+  showConnectorSubmenu.value = false;
   skillPickerQuery.value = '';
+  connectorPickerQuery.value = '';
 }
 
 function closeSlashMenu(rememberDismiss = false) {
@@ -173,7 +198,9 @@ function togglePlusMenu() {
     closeSlashMenu(false);
     showPlusMenu.value = true;
     showSkillSubmenu.value = false;
+    showConnectorSubmenu.value = false;
     skillPickerQuery.value = '';
+    connectorPickerQuery.value = '';
   }
 }
 
@@ -263,6 +290,7 @@ function applySlashItem(item: FlatSlashItem) {
 
   const cmdId = item.command.id;
   if (cmdId === 'skills') emit('open-skills-view');
+  else if (cmdId === 'connectors') emit('open-connectors-view');
   else if (cmdId === 'new') emit('new-conversation');
   else if (cmdId === 'assets') emit('open-assets-modal');
   else if (cmdId === 'model') emit('open-model-modal');
@@ -275,6 +303,7 @@ function handleTextareaInput(ev: Event) {
 }
 
 function openSkillSubmenu(focusSearch = false) {
+  showConnectorSubmenu.value = false;
   showSkillSubmenu.value = true;
   if (focusSearch) {
     nextTick(() => {
@@ -283,12 +312,34 @@ function openSkillSubmenu(focusSearch = false) {
   }
 }
 
+function openConnectorSubmenu(focusSearch = false) {
+  showSkillSubmenu.value = false;
+  showConnectorSubmenu.value = true;
+  if (focusSearch) {
+    nextTick(() => {
+      connectorSearchInputEl.value?.focus();
+    });
+  }
+}
+
 function isSkillSelected(slug: string): boolean {
   return props.selectedSkills.some((s) => s.slug === slug);
 }
 
+function isConnectorSelected(id: string): boolean {
+  return props.selectedConnectors.some((c) => c.id === id);
+}
+
 function handleSelectSkill(skill: SkillRecordSummary) {
   emit('toggle-skill', skill);
+  closePlusMenu();
+  nextTick(() => {
+    textareaEl.value?.focus();
+  });
+}
+
+function handleSelectConnector(connector: McpConnectorSummary) {
+  emit('toggle-connector', connector);
   closePlusMenu();
   nextTick(() => {
     textareaEl.value?.focus();
@@ -344,9 +395,14 @@ function handleKeydown(ev: KeyboardEvent) {
   if (ev.key === 'Enter' && !ev.shiftKey) {
     ev.preventDefault();
     emit('send');
-  } else if (ev.key === 'Backspace' && !props.modelValue && props.selectedSkills.length > 0) {
-    const last = props.selectedSkills[props.selectedSkills.length - 1];
-    if (last) emit('remove-skill', last.slug);
+  } else if (ev.key === 'Backspace' && !props.modelValue) {
+    if (props.selectedConnectors.length > 0) {
+      const lastConn = props.selectedConnectors[props.selectedConnectors.length - 1];
+      if (lastConn) emit('remove-connector', lastConn.id);
+    } else if (props.selectedSkills.length > 0) {
+      const last = props.selectedSkills[props.selectedSkills.length - 1];
+      if (last) emit('remove-skill', last.slug);
+    }
   }
 }
 
@@ -462,12 +518,16 @@ onUnmounted(() => {
       </div>
 
       <div
-        v-if="selectedSkills.length > 0 || pendingAttachments.length > 0"
+        v-if="
+          selectedSkills.length > 0 ||
+          selectedConnectors.length > 0 ||
+          pendingAttachments.length > 0
+        "
         class="pending-files"
       >
         <div
           v-for="sk in selectedSkills"
-          :key="sk.slug"
+          :key="'sk_' + sk.slug"
           class="composer-skill-chip"
           :title="`已选技能：${sk.displayName} (${sk.slug})`"
         >
@@ -478,6 +538,24 @@ onUnmounted(() => {
             class="composer-skill-remove"
             title="移除该技能"
             @click="emit('remove-skill', sk.slug)"
+          >
+            <SvgIcon name="x" :size="12" />
+          </button>
+        </div>
+
+        <div
+          v-for="conn in selectedConnectors"
+          :key="'mcp_' + conn.id"
+          class="composer-skill-chip composer-connector-chip"
+          :title="`已选连接器：${conn.displayName} (${conn.id})`"
+        >
+          <SvgIcon name="plug" :size="13" />
+          <span>{{ conn.displayName }}</span>
+          <button
+            type="button"
+            class="composer-skill-remove"
+            title="移除该连接器"
+            @click="emit('remove-connector', conn.id)"
           >
             <SvgIcon name="x" :size="12" />
           </button>
@@ -524,7 +602,10 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="plus-menu-item"
-                @mouseenter="showSkillSubmenu = false"
+                @mouseenter="
+                  showSkillSubmenu = false;
+                  showConnectorSubmenu = false;
+                "
                 @click="
                   closePlusMenu();
                   emit('trigger-file-select', '.xlsx,.xls,.docx');
@@ -553,6 +634,25 @@ onUnmounted(() => {
                 <span class="plus-menu-item-right">
                   <span v-if="enabledSkillsCount > 0" class="plus-menu-count tabular">
                     {{ enabledSkillsCount }}
+                  </span>
+                  <SvgIcon name="chevron-right" :size="14" class="plus-menu-arrow" />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="plus-menu-item"
+                :class="{ active: showConnectorSubmenu }"
+                @mouseenter="openConnectorSubmenu(false)"
+                @click="openConnectorSubmenu(true)"
+              >
+                <span class="plus-menu-item-left">
+                  <SvgIcon name="plug" :size="15" />
+                  <span>连接器</span>
+                </span>
+                <span class="plus-menu-item-right">
+                  <span v-if="enabledConnectorsCount > 0" class="plus-menu-count tabular">
+                    {{ enabledConnectorsCount }}
                   </span>
                   <SvgIcon name="chevron-right" :size="14" class="plus-menu-arrow" />
                 </span>
@@ -619,6 +719,69 @@ onUnmounted(() => {
                   >
                     <SvgIcon name="settings" :size="14" />
                     <span>管理技能</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Cascading Searchable Connector Submenu -->
+              <div v-if="showConnectorSubmenu" class="composer-skill-submenu">
+                <div class="skill-submenu-search-wrap">
+                  <SvgIcon name="search" :size="14" class="skill-submenu-search-icon" />
+                  <input
+                    ref="connectorSearchInputEl"
+                    v-model="connectorPickerQuery"
+                    type="text"
+                    class="skill-submenu-search-input"
+                    placeholder="搜索已启用的外部连接器"
+                  />
+                </div>
+
+                <div class="skill-submenu-list">
+                  <button
+                    v-for="conn in filteredPickerConnectors"
+                    :key="conn.id"
+                    type="button"
+                    class="skill-submenu-item"
+                    :class="{ selected: isConnectorSelected(conn.id) }"
+                    @click="handleSelectConnector(conn)"
+                  >
+                    <span class="skill-avatar-badge tone-engineering">
+                      <SvgIcon name="plug" :size="14" />
+                    </span>
+                    <div class="skill-submenu-text">
+                      <div class="skill-submenu-name-row">
+                        <span class="skill-submenu-name">{{ conn.displayName }}</span>
+                      </div>
+                      <div class="skill-submenu-desc">{{ conn.description }}</div>
+                    </div>
+                    <SvgIcon
+                      v-if="isConnectorSelected(conn.id)"
+                      name="check"
+                      :size="14"
+                      class="skill-submenu-check"
+                    />
+                  </button>
+
+                  <div v-if="filteredPickerConnectors.length === 0" class="skill-submenu-empty">
+                    {{
+                      connectorPickerQuery
+                        ? '未找到匹配的已启用连接器'
+                        : '暂未接入外部 MCP 连接器，点击下方前往配置'
+                    }}
+                  </div>
+                </div>
+
+                <div class="skill-submenu-foot">
+                  <button
+                    type="button"
+                    class="skill-submenu-manage-btn"
+                    @click="
+                      closePlusMenu();
+                      emit('open-connectors-view');
+                    "
+                  >
+                    <SvgIcon name="settings" :size="14" />
+                    <span>管理连接器</span>
                   </button>
                 </div>
               </div>
@@ -698,7 +861,10 @@ onUnmounted(() => {
             title="发送消息"
             :disabled="
               isUploading ||
-              (!modelValue.trim() && pendingAttachments.length === 0 && selectedSkills.length === 0)
+              (!modelValue.trim() &&
+                pendingAttachments.length === 0 &&
+                selectedSkills.length === 0 &&
+                selectedConnectors.length === 0)
             "
             @click="emit('send')"
           >

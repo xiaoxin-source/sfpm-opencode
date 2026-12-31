@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { McpManager } from './mcp-manager.js';
 import { SkillManager } from './skill-manager.js';
 import type {
   ConversationRecord,
@@ -35,6 +36,7 @@ export class StudioStore {
   public readonly opencodeDepsSeedDir: string;
   public readonly assetsDir: string;
   public readonly skillManager: SkillManager;
+  public readonly mcpManager: McpManager;
   private readonly settingsPath: string;
   private readonly modelsPath: string;
   private readonly conversationsPath: string;
@@ -59,6 +61,7 @@ export class StudioStore {
     this.models = this.loadModels();
     this.conversations = this.loadConversations();
     this.skillManager = new SkillManager(this.dataDir, this.assetsDir);
+    this.mcpManager = new McpManager(this.dataDir, serverRootDir);
   }
 
   private loadSettings(): StudioSettings {
@@ -558,11 +561,30 @@ export class StudioStore {
     }
     const defaultModel = this.getModel();
 
-    const subagentToolPolicy = {
+    const { mcpEntries: externalMcpEntries, enabledExternalIds, orchestratorDisabledToolRules } =
+      this.mcpManager.buildOpencodeExternalMcpBundle();
+
+    // Tighten subagent tool allowlists: disable all external MCPs + wildcard sfpm-suite, then allow only each subagent's exact deterministic tools.
+    const externalMcpDenyForSubagent: Record<string, false> = {};
+    for (const extId of enabledExternalIds) {
+      externalMcpDenyForSubagent[`${extId}_*`] = false;
+    }
+
+    const baseSubagentToolPolicy: Record<string, boolean> = {
       write: false,
       edit: false,
       bash: false,
       task: false,
+      'sfpm-suite_*': false,
+      ...externalMcpDenyForSubagent,
+    };
+
+    const makeSubagentTools = (allowedSfpmTools: string[]): Record<string, boolean> => {
+      const policy: Record<string, boolean> = { ...baseSubagentToolPolicy };
+      for (const toolName of allowedSfpmTools) {
+        policy[`sfpm-suite_${toolName}`] = true;
+      }
+      return policy;
     };
 
     const opencodeConfig = {
@@ -592,53 +614,60 @@ export class StudioStore {
           enabled: true,
           timeout: 1800000,
         },
+        ...externalMcpEntries,
       },
       agent: {
         'sfpm-orchestrator': {
           mode: 'primary',
-          description: 'SFPM 项目交付主控智能体：统筹 COSMIC 度量、需求规格说明书与架构/UML图生成及跨阶段资产衔接',
+          description: 'SFPM 项目交付主控智能体：统筹 COSMIC 度量、需求规格说明书、架构/UML图及外部 MCP 连接器协作',
           prompt: this.readAgentPrompt('sfpm-orchestrator.md'),
           tools: {
             write: false,
             edit: false,
             bash: false,
+            ...orchestratorDisabledToolRules,
           },
         },
         'cosmic-architect': {
           mode: 'subagent',
           description: 'COSMIC 全局总设计师：通览全表目录树，建立全局标准数据组词表与拆解蓝图',
           prompt: this.readAgentPrompt('cosmic-architect.md'),
-          tools: subagentToolPolicy,
+          tools: makeSubagentTools(['cosmic_save_blueprint']),
         },
         'cosmic-builder': {
           mode: 'subagent',
           description: 'COSMIC 拆解工程师：专注单批或小表的高精度 E/R/W/X 子过程拆解与强校验闭环',
           prompt: this.readAgentPrompt('cosmic-builder.md'),
-          tools: subagentToolPolicy,
+          tools: makeSubagentTools(['cosmic_save_rows', 'cosmic_validate']),
         },
         'cosmic-reviewer': {
           mode: 'subagent',
           description: 'COSMIC 质检去重官：跨模块近似重复功能过程审查与同义数据组收敛',
           prompt: this.readAgentPrompt('cosmic-reviewer.md'),
-          tools: subagentToolPolicy,
+          tools: makeSubagentTools([
+            'cosmic_find_duplicates',
+            'cosmic_query_rows',
+            'cosmic_patch_rows',
+            'cosmic_validate',
+          ]),
         },
         'req-architect': {
           mode: 'subagent',
           description: '需求文档总架构师：统一全书系统定位、标准角色称呼、领域术语与写作基调',
           prompt: this.readAgentPrompt('req-architect.md'),
-          tools: subagentToolPolicy,
+          tools: makeSubagentTools(['req_save_blueprint']),
         },
         'req-writer': {
           mode: 'subagent',
           description: '需求文档撰写工程师：按批次撰写 Doc1/Doc2 专业需求规格章节正文并强校验闭环',
           prompt: this.readAgentPrompt('req-writer.md'),
-          tools: subagentToolPolicy,
+          tools: makeSubagentTools(['req_save_sections', 'req_validate']),
         },
         'diagram-designer': {
           mode: 'subagent',
           description: '系统架构与 UML 制图专家：绘制或修订 HTML 1280×720 架构图、PlantUML 用例图与时序图并防溢出强校验',
           prompt: this.readAgentPrompt('diagram-designer.md'),
-          tools: subagentToolPolicy,
+          tools: makeSubagentTools(['pic_query_diagrams', 'pic_save_diagram']),
         },
       },
       permission: {

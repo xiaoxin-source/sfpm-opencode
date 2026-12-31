@@ -158,16 +158,28 @@ onUnmounted(() => {
           </span>
         </div>
 
-        <!-- User Selected Skills & Attachments -->
-        <div v-if="msg.selectedSkills?.length" class="user-selected-skills">
+        <!-- User Selected Skills, Connectors & Attachments -->
+        <div
+          v-if="msg.selectedSkills?.length || msg.selectedConnectors?.length"
+          class="user-selected-skills"
+        >
           <div
             v-for="sk in msg.selectedSkills"
-            :key="sk.slug"
+            :key="'sk_' + sk.slug"
             class="msg-skill-chip"
             :title="sk.slug"
           >
             <SvgIcon name="skill-wand" :size="13" />
             <span>{{ sk.displayName }}</span>
+          </div>
+          <div
+            v-for="conn in msg.selectedConnectors"
+            :key="'mcp_' + conn.id"
+            class="msg-skill-chip msg-connector-chip"
+            :title="conn.id"
+          >
+            <SvgIcon name="plug" :size="13" />
+            <span>{{ conn.displayName }}</span>
           </div>
         </div>
 

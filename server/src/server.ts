@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { createOfficialSampleExcel, previewArtifactRows, validateUploadedExcelBuffer } from './cosmic-engine.js';
+import { normalizeMcpCategory, type UpsertMcpConnectorInput } from './mcp-manager.js';
 import {
   OpenCodeBridgeClient,
   buildUpstreamChatCompletionsUrl,
@@ -21,7 +22,9 @@ import type {
   ChatMessageRecord,
   ConversationRecord,
   GeneratedArtifact,
+  McpTransportType,
   PlannedDocSection,
+  SelectedConnectorRef,
   SelectedSkillRef,
   TokenUsageSummary,
   TraceEventItem,
@@ -480,6 +483,127 @@ export function createStudioServer(params: {
           const ok = store.skillManager.deleteSkill(slug);
           if (!ok) {
             sendJson(res, 404, { error: '未找到该技能' });
+            return;
+          }
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+      }
+
+      // ==================== 2.5 MCP Connector Center (WorkBuddy-style) ====================
+      if (method === 'GET' && pathname === '/api/mcp') {
+        const data = store.mcpManager.listConnectors();
+        sendJson(res, 200, data);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/mcp') {
+        const body = JSON.parse((await readRawBody(req)).toString('utf8')) as UpsertMcpConnectorInput;
+        if (!body.displayName?.trim() && !body.id?.trim()) {
+          sendJson(res, 400, { error: '请填写连接器名称或标识' });
+          return;
+        }
+        const connector = store.mcpManager.upsertConnector({
+          ...body,
+          displayName: body.displayName || body.id || '',
+          category: body.category ? normalizeMcpCategory(body.category) : undefined,
+        });
+        sendJson(res, 200, { connector });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/mcp/test-draft') {
+        const body = JSON.parse((await readRawBody(req)).toString('utf8')) as {
+          id?: string;
+          transport: McpTransportType;
+          url?: string;
+          headers?: Record<string, string>;
+          command?: string[];
+          environment?: Record<string, string>;
+          timeoutMs?: number;
+        };
+        const result = await store.mcpManager.testDraftConnector(body);
+        sendJson(res, 200, { result });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/mcp/import-json') {
+        const body = JSON.parse((await readRawBody(req)).toString('utf8')) as {
+          rawJson?: string;
+        };
+        if (!body.rawJson?.trim()) {
+          sendJson(res, 400, { error: '请先粘贴要导入的 MCP JSON 配置' });
+          return;
+        }
+        const imported = store.mcpManager.importFromJson(body.rawJson);
+        sendJson(res, 200, { imported, count: imported.length });
+        return;
+      }
+
+      const mcpTestMatch = pathname.match(/^\/api\/mcp\/([^/]+)\/test$/);
+      if (method === 'POST' && mcpTestMatch) {
+        const id = decodeURIComponent(mcpTestMatch[1]);
+        const { result, connector } = await store.mcpManager.testConnector(id);
+        sendJson(res, 200, { result, connector });
+        return;
+      }
+
+      const mcpToolsMatch = pathname.match(/^\/api\/mcp\/([^/]+)\/tools$/);
+      if (method === 'PATCH' && mcpToolsMatch) {
+        const id = decodeURIComponent(mcpToolsMatch[1]);
+        const body = JSON.parse((await readRawBody(req)).toString('utf8')) as {
+          disabledTools?: string[];
+        };
+        const connector = store.mcpManager.updateDisabledTools(id, body.disabledTools || []);
+        sendJson(res, 200, { connector });
+        return;
+      }
+
+      const singleMcpMatch = pathname.match(/^\/api\/mcp\/([^/]+)$/);
+      if (singleMcpMatch) {
+        const id = decodeURIComponent(singleMcpMatch[1]);
+        if (method === 'GET') {
+          const connector = store.mcpManager.getConnectorSummary(id);
+          if (!connector) {
+            sendJson(res, 404, { error: '未找到该连接器' });
+            return;
+          }
+          sendJson(res, 200, { connector });
+          return;
+        }
+        if (method === 'PATCH') {
+          const body = JSON.parse((await readRawBody(req)).toString('utf8')) as {
+            enabled?: boolean;
+            disabledTools?: string[];
+          };
+          if (typeof body.enabled === 'boolean') {
+            const connector = store.mcpManager.toggleConnector(id, body.enabled);
+            sendJson(res, 200, { connector });
+            return;
+          }
+          if (Array.isArray(body.disabledTools)) {
+            const connector = store.mcpManager.updateDisabledTools(id, body.disabledTools);
+            sendJson(res, 200, { connector });
+            return;
+          }
+          sendJson(res, 400, { error: '请提供 enabled 或 disabledTools 字段' });
+          return;
+        }
+        if (method === 'PUT') {
+          const body = JSON.parse((await readRawBody(req)).toString('utf8')) as UpsertMcpConnectorInput;
+          const connector = store.mcpManager.upsertConnector({
+            ...body,
+            id,
+            displayName: body.displayName || id,
+            category: body.category ? normalizeMcpCategory(body.category) : undefined,
+          });
+          sendJson(res, 200, { connector });
+          return;
+        }
+        if (method === 'DELETE') {
+          const ok = store.mcpManager.deleteConnector(id);
+          if (!ok) {
+            sendJson(res, 404, { error: '未找到该连接器' });
             return;
           }
           sendJson(res, 200, { ok: true });
@@ -1001,6 +1125,7 @@ export function createStudioServer(params: {
           modelId?: string;
           attachmentIds?: string[];
           selectedSkillSlugs?: string[];
+          selectedConnectorIds?: string[];
         };
 
         const selectedModel = store.getModel(body.modelId || conv.selectedModelId);
@@ -1023,6 +1148,17 @@ export function createStudioServer(params: {
           displayName: d.displayName,
         }));
 
+        const uniqueConnectorIds = [
+          ...new Set((body.selectedConnectorIds || []).map((c) => String(c || '').trim()).filter(Boolean)),
+        ];
+        const selectedConnectorDetails = uniqueConnectorIds
+          .map((id) => store.mcpManager.getConnectorSummary(id))
+          .filter((c): c is NonNullable<typeof c> => Boolean(c && c.enabled));
+        const selectedConnectors: SelectedConnectorRef[] = selectedConnectorDetails.map((c) => ({
+          id: c.id,
+          displayName: c.displayName,
+        }));
+
         const defaultHint =
           attachedFiles.length > 0
             ? attachedFiles.some((a) => a.fileKind === 'docx-template')
@@ -1030,7 +1166,9 @@ export function createStudioServer(params: {
               : '请帮我对上传的 Excel 进行处理'
             : selectedSkills.length > 0
               ? `请应用已选技能「${selectedSkills.map((s) => s.displayName).join('、')}」协助完成任务`
-              : '';
+              : selectedConnectors.length > 0
+                ? `请结合连接器「${selectedConnectors.map((c) => c.displayName).join('、')}」协助完成任务`
+                : '';
 
         const userText = (body.text || '').trim() || defaultHint;
         if (!userText) {
@@ -1056,6 +1194,7 @@ export function createStudioServer(params: {
           createdAt: now,
           attachments: attachedFiles.length > 0 ? attachedFiles : undefined,
           selectedSkills: selectedSkills.length > 0 ? selectedSkills : undefined,
+          selectedConnectors: selectedConnectors.length > 0 ? selectedConnectors : undefined,
         };
 
         const assistantMsg: ChatMessageRecord = {
@@ -1157,6 +1296,12 @@ export function createStudioServer(params: {
               .map((s) => `- 技能名称：${s.displayName}（skill 标识：${s.slug}）— ${s.description}`)
               .join('\n');
             composedPrompt = `[系统提示：用户在本轮对话中显式选择了以下技能，请务必先调用原生 skill 工具加载对应 skill 标识，并严格遵循其步骤与输出规范完成任务]\n${skillLines}\n\n${composedPrompt}`;
+          }
+          if (selectedConnectorDetails.length > 0) {
+            const connLines = selectedConnectorDetails
+              .map((c) => `- 连接器名称：${c.displayName}（MCP 工具前缀：${c.id}_）— ${c.description}`)
+              .join('\n');
+            composedPrompt = `[系统提示：用户在本轮对话中显式指定了以下已挂载的 MCP 连接器，请优先调用对应前缀的 MCP 工具查询或协作完成任务；回复中不要暴露连接器密钥、鉴权头或内部命令路径]\n${connLines}\n\n${composedPrompt}`;
           }
           if (attachedFiles.length > 0) {
             const fileLines = attachedFiles

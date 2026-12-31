@@ -6,8 +6,9 @@ import SvgIcon from './SvgIcon.vue';
 
 const props = defineProps<{
   collapsed: boolean;
-  activeMainView: 'chat' | 'skills';
+  activeMainView: 'chat' | 'skills' | 'connectors';
   enabledSkillsCount: number;
+  enabledConnectorsCount: number;
   conversations: ConversationSummary[];
   currentConvId?: string;
   streamingConvIds: Record<string, boolean>;
@@ -19,6 +20,7 @@ const emit = defineEmits<{
   (e: 'toggle-sidebar'): void;
   (e: 'new-conversation'): void;
   (e: 'open-skills'): void;
+  (e: 'open-connectors'): void;
   (e: 'select-conversation', id: string): void;
   (e: 'rename-conversation', convId: string, title: string): void;
   (e: 'toggle-pin', conv: ConversationSummary): void;
@@ -92,6 +94,21 @@ function commitSidebarRename(convId: string) {
         </span>
         <span class="sidebar-nav-badge tabular" title="当前已启用技能数">
           {{ enabledSkillsCount }}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="sidebar-nav-btn"
+        :class="{ active: activeMainView === 'connectors' }"
+        @click="emit('open-connectors')"
+      >
+        <span class="sidebar-nav-left">
+          <SvgIcon name="plug" :size="15" />
+          <span>连接器</span>
+        </span>
+        <span class="sidebar-nav-badge tabular" title="当前已启用 MCP 连接器数">
+          {{ enabledConnectorsCount }}
         </span>
       </button>
     </div>

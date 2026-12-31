@@ -8,8 +8,11 @@ import {
   type GeneratedArtifact,
   type HealthResponse,
   type InteractiveOptionItem,
+  type McpConnectorSummary,
   type ModelProfileDto,
+  type RecommendedMcpTemplate,
   type RecommendedSkillItem,
+  type SelectedConnectorRef,
   type SelectedSkillRef,
   type SkillRecordSummary,
   type TokenUsageSummary,
@@ -50,6 +53,15 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
   const selectedComposerSkills = ref<SelectedSkillRef[]>([]);
   const enabledSkillsCount = computed(
     () => installedSkills.value.filter((s) => s.enabled).length,
+  );
+
+  // MCP Connectors state
+  const mcpConnectors = ref<McpConnectorSummary[]>([]);
+  const recommendedMcpTemplates = ref<RecommendedMcpTemplate[]>([]);
+  const mcpLoading = ref(false);
+  const selectedComposerConnectors = ref<SelectedConnectorRef[]>([]);
+  const enabledConnectorsCount = computed(
+    () => mcpConnectors.value.filter((c) => c.enabled).length,
   );
 
   // Per-conversation streaming & background sync
@@ -169,6 +181,49 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
     } finally {
       skillsLoading.value = false;
     }
+  }
+
+  async function loadMcpConnectors() {
+    mcpLoading.value = true;
+    try {
+      const res = await studioApi.listMcpConnectors();
+      mcpConnectors.value = res.connectors;
+      recommendedMcpTemplates.value = res.recommended;
+      const enabledIds = new Set(res.connectors.filter((c) => c.enabled).map((c) => c.id));
+      selectedComposerConnectors.value = selectedComposerConnectors.value.filter((c) =>
+        enabledIds.has(c.id),
+      );
+    } catch {
+      // Non-fatal
+    } finally {
+      mcpLoading.value = false;
+    }
+  }
+
+  // ==================== MCP Connector Selection ====================
+  function toggleComposerConnector(connector: McpConnectorSummary) {
+    const idx = selectedComposerConnectors.value.findIndex((c) => c.id === connector.id);
+    if (idx >= 0) {
+      selectedComposerConnectors.value.splice(idx, 1);
+    } else {
+      selectedComposerConnectors.value.push({
+        id: connector.id,
+        displayName: connector.displayName,
+      });
+    }
+  }
+
+  function selectComposerConnector(connector: McpConnectorSummary) {
+    if (!selectedComposerConnectors.value.some((c) => c.id === connector.id)) {
+      selectedComposerConnectors.value.push({
+        id: connector.id,
+        displayName: connector.displayName,
+      });
+    }
+  }
+
+  function removeComposerConnector(id: string) {
+    selectedComposerConnectors.value = selectedComposerConnectors.value.filter((c) => c.id !== id);
   }
 
   // ==================== Skills Selection ====================
@@ -454,9 +509,17 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
     attachmentIds: string[] = [],
     hiddenContext?: string,
     selectedSkillSlugs: string[] = [],
+    selectedConnectorIds: string[] = [],
   ) {
     if (isStreaming.value || isUploading.value) return;
-    if (!text && attachmentIds.length === 0 && selectedSkillSlugs.length === 0) return;
+    if (
+      !text &&
+      attachmentIds.length === 0 &&
+      selectedSkillSlugs.length === 0 &&
+      selectedConnectorIds.length === 0
+    ) {
+      return;
+    }
     if (models.value.length === 0) {
       toast.warning('当前尚未配置可用的大模型，请先完成模型配置');
       hooks.onOpenModelModal();
@@ -490,11 +553,16 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
         convId,
         text:
           text ||
-          (attachmentIds.length > 0 ? '请处理我上传的文件' : '请使用我选择的技能协助完成任务'),
+          (attachmentIds.length > 0
+            ? '请处理我上传的文件'
+            : selectedSkillSlugs.length > 0
+              ? '请使用我选择的技能协助完成任务'
+              : '请使用我选择的连接器协助完成任务'),
         hiddenContext,
         modelId: selectedModelId.value,
         attachmentIds,
         selectedSkillSlugs,
+        selectedConnectorIds,
         onInit: ({ userMessage, assistantMessage, conversationTitle }) => {
           if (isViewingThisConv() && currentConv.value) {
             currentConv.value.title = conversationTitle;
@@ -595,15 +663,22 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
   async function handleSend() {
     if (isStreaming.value || isUploading.value) return;
     const text = inputText.value.trim();
-    if (!text && pendingAttachments.value.length === 0 && selectedComposerSkills.value.length === 0) {
+    if (
+      !text &&
+      pendingAttachments.value.length === 0 &&
+      selectedComposerSkills.value.length === 0 &&
+      selectedComposerConnectors.value.length === 0
+    ) {
       return;
     }
     const attachmentIds = pendingAttachments.value.map((a) => a.id);
     const selectedSkillSlugs = selectedComposerSkills.value.map((s) => s.slug);
+    const selectedConnectorIds = selectedComposerConnectors.value.map((c) => c.id);
     inputText.value = '';
     pendingAttachments.value = [];
     selectedComposerSkills.value = [];
-    await sendPromptTurn(text, attachmentIds, undefined, selectedSkillSlugs);
+    selectedComposerConnectors.value = [];
+    await sendPromptTurn(text, attachmentIds, undefined, selectedSkillSlugs, selectedConnectorIds);
   }
 
   async function handleAbort() {
@@ -670,8 +745,22 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
       .map((a) => a.id)
       .filter((id) => currentConv.value?.uploads.some((u) => u.id === id));
     const reselectSkillSlugs = (userMsg.selectedSkills || []).map((s) => s.slug);
-    if (!text && reattachIds.length === 0 && reselectSkillSlugs.length === 0) return;
-    await sendPromptTurn(text, reattachIds, userMsg.hiddenContext, reselectSkillSlugs);
+    const reselectConnectorIds = (userMsg.selectedConnectors || []).map((c) => c.id);
+    if (
+      !text &&
+      reattachIds.length === 0 &&
+      reselectSkillSlugs.length === 0 &&
+      reselectConnectorIds.length === 0
+    ) {
+      return;
+    }
+    await sendPromptTurn(
+      text,
+      reattachIds,
+      userMsg.hiddenContext,
+      reselectSkillSlugs,
+      reselectConnectorIds,
+    );
   }
 
   async function regenerateAssistantMessage(assistantMsg: ChatMessageRecord) {
@@ -703,6 +792,11 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
     skillsLoading,
     selectedComposerSkills,
     enabledSkillsCount,
+    mcpConnectors,
+    recommendedMcpTemplates,
+    mcpLoading,
+    selectedComposerConnectors,
+    enabledConnectorsCount,
     streamingConvIds,
     isStreaming,
     isUploading,
@@ -717,9 +811,13 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
     loadModels,
     loadConversations,
     loadSkills,
+    loadMcpConnectors,
     toggleComposerSkill,
     selectComposerSkill,
     removeComposerSkill,
+    toggleComposerConnector,
+    selectComposerConnector,
+    removeComposerConnector,
     selectConversation,
     handleNewConversation,
     handleRenameConversation,

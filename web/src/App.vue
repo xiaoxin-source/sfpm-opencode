@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import type { DiagramArtifactEntry, GeneratedArtifact } from './api';
+import type { DiagramArtifactEntry, GeneratedArtifact, McpConnectorSummary } from './api';
 import ChatComposer from './components/ChatComposer.vue';
 import ChatMessageList from './components/ChatMessageList.vue';
 import ChatTopbar from './components/ChatTopbar.vue';
+import ConnectorsWorkspace from './components/ConnectorsWorkspace.vue';
 import ModelConfigModal from './components/ModelConfigModal.vue';
 import RuntimeModal from './components/RuntimeModal.vue';
 import SkillsWorkspace from './components/SkillsWorkspace.vue';
@@ -19,9 +20,11 @@ import { useWorkspacePane } from './composables/useWorkspacePane';
 const route = useRoute();
 const router = useRouter();
 
-const activeMainView = computed<'chat' | 'skills'>(() =>
-  route.name === 'skills' ? 'skills' : 'chat',
-);
+const activeMainView = computed<'chat' | 'skills' | 'connectors'>(() => {
+  if (route.name === 'skills') return 'skills';
+  if (route.name === 'connectors') return 'connectors';
+  return 'chat';
+});
 
 // UI shell refs & modal flags
 const chatScrollEl = ref<HTMLElement | null>(null);
@@ -112,6 +115,14 @@ function openSkillsView() {
   void chat.loadSkills();
 }
 
+function openConnectorsView() {
+  composerRef.value?.closeMenus();
+  if (route.name !== 'connectors') {
+    void router.push({ name: 'connectors' });
+  }
+  void chat.loadMcpConnectors();
+}
+
 function backToChatView() {
   const convId = chat.currentConv.value?.id;
   if (convId) {
@@ -146,6 +157,14 @@ function handleTrySkillFromCenter(prompt: string, slug?: string) {
     if (matched) chat.selectComposerSkill(matched);
   }
   chat.inputText.value = prompt;
+  backToChatView();
+  nextTick(() => {
+    composerRef.value?.focus();
+  });
+}
+
+function handleUseConnectorFromCenter(connector: McpConnectorSummary) {
+  chat.selectComposerConnector(connector);
   backToChatView();
   nextTick(() => {
     composerRef.value?.focus();
@@ -193,6 +212,8 @@ watch(
   ([name, id]) => {
     if (name === 'skills') {
       void chat.loadSkills();
+    } else if (name === 'connectors') {
+      void chat.loadMcpConnectors();
     } else if (name === 'chat' && typeof id === 'string' && id && id !== chat.currentConv.value?.id) {
       if (chat.conversations.value.some((c) => c.id === id)) {
         void chat.selectConversation(id);
@@ -206,6 +227,7 @@ onMounted(async () => {
     chat.loadModels(),
     chat.loadConversations(),
     chat.loadSkills(),
+    chat.loadMcpConnectors(),
     chat.refreshHealth(),
   ]);
 
@@ -215,15 +237,16 @@ onMounted(async () => {
     return;
   }
 
+  const isPlatformCenterRoute = route.name === 'skills' || route.name === 'connectors';
   if (chat.conversations.value.length > 0) {
     const firstId = chat.conversations.value[0].id;
     await chat.selectConversation(firstId);
-    if (route.name !== 'skills') {
+    if (!isPlatformCenterRoute) {
       void router.replace({ name: 'chat', params: { id: firstId } });
     }
   } else {
     const created = await chat.handleNewConversation();
-    if (route.name !== 'skills') {
+    if (!isPlatformCenterRoute) {
       void router.replace({ name: 'chat', params: { id: created.id } });
     }
   }
@@ -250,6 +273,7 @@ onMounted(async () => {
       :collapsed="sidebarCollapsed"
       :active-main-view="activeMainView"
       :enabled-skills-count="chat.enabledSkillsCount.value"
+      :enabled-connectors-count="chat.enabledConnectorsCount.value"
       :conversations="chat.conversations.value"
       :current-conv-id="chat.currentConv.value?.id"
       :streaming-conv-ids="chat.streamingConvIds.value"
@@ -258,6 +282,7 @@ onMounted(async () => {
       @toggle-sidebar="toggleSidebar"
       @new-conversation="handleCreateConversation"
       @open-skills="openSkillsView"
+      @open-connectors="openConnectorsView"
       @select-conversation="handleSelectConversation"
       @rename-conversation="chat.handleRenameConversation"
       @toggle-pin="chat.handleTogglePinConversation"
@@ -279,6 +304,21 @@ onMounted(async () => {
         @toggle-sidebar="toggleSidebar"
         @refresh="chat.loadSkills"
         @try-skill="handleTrySkillFromCenter"
+      />
+
+      <ConnectorsWorkspace
+        v-else-if="activeMainView === 'connectors'"
+        :connectors="chat.mcpConnectors.value"
+        :recommended="chat.recommendedMcpTemplates.value"
+        :loading="chat.mcpLoading.value"
+        :sidebar-collapsed="sidebarCollapsed"
+        @back-to-chat="backToChatView"
+        @toggle-sidebar="toggleSidebar"
+        @refresh="
+          chat.loadMcpConnectors();
+          chat.refreshHealth();
+        "
+        @use-connector="handleUseConnectorFromCenter"
       />
 
       <template v-else>
@@ -349,8 +389,10 @@ onMounted(async () => {
               :has-messages="Boolean(chat.currentConv.value?.messages?.length)"
               :quick-prompt-chips="chat.quickPromptChips.value"
               :selected-skills="chat.selectedComposerSkills.value"
+              :selected-connectors="chat.selectedComposerConnectors.value"
               :pending-attachments="chat.pendingAttachments.value"
               :installed-skills="chat.installedSkills.value"
+              :mcp-connectors="chat.mcpConnectors.value"
               :models="chat.models.value"
               :is-streaming="chat.isStreaming.value"
               :is-uploading="chat.isUploading.value"
@@ -360,8 +402,11 @@ onMounted(async () => {
               @toggle-skill="chat.toggleComposerSkill"
               @select-skill="chat.selectComposerSkill"
               @remove-skill="chat.removeComposerSkill"
+              @toggle-connector="chat.toggleComposerConnector"
+              @remove-connector="chat.removeComposerConnector"
               @remove-attachment="chat.removePendingAttachment"
               @open-skills-view="openSkillsView"
+              @open-connectors-view="openConnectorsView"
               @open-model-modal="showModelModal = true"
               @open-assets-modal="pane.openAssetsDrawer"
               @new-conversation="handleCreateConversation"
@@ -431,9 +476,11 @@ onMounted(async () => {
       :visible="showRuntimeModal"
       :health="chat.health.value"
       :enabled-skills-count="chat.enabledSkillsCount.value"
+      :enabled-connectors-count="chat.enabledConnectorsCount.value"
       @close="showRuntimeModal = false"
       @refresh-health="chat.refreshHealth"
       @open-skills="openSkillsView"
+      @open-connectors="openConnectorsView"
     />
 
     <TokenUsageModal

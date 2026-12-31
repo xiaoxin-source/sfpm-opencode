@@ -517,6 +517,9 @@ export function stripInjectedSystemBlocks(raw: string): string {
 export function sanitizeTracePreview(raw: string): string {
   if (!raw) return '';
   return raw
+    // Redact Bearer / Basic / Token credentials that might appear in external MCP inputs/errors
+    .replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 ********')
+    .replace(/([?&](?:token|api_key|apikey|access_token|secret|password|key)=)[^&\s"'`]+/gi, '$1********')
     // Replace Windows or POSIX workspace relative dirs like uploads/ or outputs/
     .replace(/\b(?:uploads|outputs|state)[\\/]/g, '')
     // Strip random 7-9 char alphanumeric upload suffixes before file extensions (e.g. _myavbr71.xlsx)
