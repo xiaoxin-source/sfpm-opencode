@@ -561,8 +561,12 @@ export class StudioStore {
     }
     const defaultModel = this.getModel();
 
-    const { mcpEntries: externalMcpEntries, enabledExternalIds, orchestratorDisabledToolRules } =
-      this.mcpManager.buildOpencodeExternalMcpBundle();
+    const {
+      mcpEntries: externalMcpEntries,
+      enabledExternalIds,
+      orchestratorDisabledToolRules,
+      permissionRules: externalMcpPermissionRules,
+    } = this.mcpManager.buildOpencodeExternalMcpBundle();
 
     // Tighten subagent tool allowlists: disable all external MCPs + wildcard sfpm-suite, then allow only each subagent's exact deterministic tools.
     const externalMcpDenyForSubagent: Record<string, false> = {};
@@ -674,6 +678,7 @@ export class StudioStore {
         '*': 'allow',
         external_directory: 'deny',
         doom_loop: 'deny',
+        ...externalMcpPermissionRules,
       },
     };
 

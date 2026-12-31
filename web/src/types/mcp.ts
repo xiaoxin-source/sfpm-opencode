@@ -1,4 +1,5 @@
 export type McpTransportType = 'remote' | 'local';
+export type McpToolPolicy = 'allow' | 'ask' | 'deny';
 export type McpConnectorCategory =
   | 'builtin'
   | 'collaboration'
@@ -52,6 +53,8 @@ export interface McpConnectorSummary {
   environment?: Record<string, string>;
   secretEnvKeys?: string[];
   timeoutMs: number;
+  defaultWritePolicy: McpToolPolicy;
+  toolPolicies: Record<string, McpToolPolicy>;
   disabledTools: string[];
   discoveredTools: McpToolInfo[];
   lastTest?: McpConnectorLastTest;

@@ -2169,15 +2169,27 @@ await server.connect(new StdioServerTransport());
     assert.equal(listTool.readOnlyHint, true);
     assert.equal(delTool.readOnlyHint, false);
 
-    // 4) Disable high-risk write tool (delete_issue) and verify opencode.json dynamic wiring + subagent allowlists
+    // 4) Verify default 3-state read/write split before explicit override: read-only=allow, write=ask
+    const conv = studio.store.createConversation();
+    const prepDefault = studio.store.prepareWorkspace(conv.id, baseUrl);
+    const defaultCfg = JSON.parse(
+      fs.readFileSync(path.join(prepDefault.workspaceDir, 'opencode.json'), 'utf8'),
+    ) as any;
+    assert.equal(defaultCfg.permission['demo-gitlab_*'], 'ask', '外部 MCP 默认写策略应为 ask');
+    assert.equal(defaultCfg.permission['demo-gitlab_list_issues'], 'allow', '只读工具默认应自动允许');
+    assert.equal(defaultCfg.permission['demo-gitlab_delete_issue'], 'ask', '写/删除工具默认应需人工确认');
+
+    // Now test explicit 3-state update: disable delete_issue & keep list_issues allowed
     const toolsPatchRes = await fetch(`${baseUrl}/api/mcp/demo-gitlab/tools`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ disabledTools: ['delete_issue'] }),
+      body: JSON.stringify({
+        defaultWritePolicy: 'ask',
+        toolPolicies: { list_issues: 'allow', delete_issue: 'deny' },
+      }),
     });
     assert.equal(toolsPatchRes.status, 200);
 
-    const conv = studio.store.createConversation();
     const prep1 = studio.store.prepareWorkspace(conv.id, baseUrl);
     const opencodeCfg = JSON.parse(fs.readFileSync(path.join(prep1.workspaceDir, 'opencode.json'), 'utf8')) as any;
 
@@ -2187,8 +2199,10 @@ await server.connect(new StdioServerTransport());
     assert.equal(opencodeCfg.mcp['demo-remote'].headers.Authorization, 'Bearer my-secret-bearer-token');
     assert.equal(opencodeCfg.mcp['demo-remote'].headers['X-Team'], 'sfpm-v2');
 
-    // Orchestrator gets disabled tool rule for delete_issue
+    // Orchestrator gets disabled tool rule AND permission deny for delete_issue
     assert.equal(opencodeCfg.agent['sfpm-orchestrator'].tools['demo-gitlab_delete_issue'], false);
+    assert.equal(opencodeCfg.permission['demo-gitlab_delete_issue'], 'deny');
+    assert.equal(opencodeCfg.permission['demo-gitlab_list_issues'], 'allow');
 
     // All 6 subagents block external MCPs and wildcard sfpm-suite, allowing only exact domain tools
     assert.equal(opencodeCfg.agent['cosmic-builder'].tools['sfpm-suite_*'], false);
@@ -2222,6 +2236,259 @@ await server.connect(new StdioServerTransport());
   } finally {
     studio.httpServer.close();
     await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('8. Real OpenCode 1.19.6 Runtime High-Risk External MCP Approval: pause on ask -> SSE permission card -> user approves once -> tool executes', async () => {
+  let llmCalls = 0;
+  let deleteToolActuallyExecuted = false;
+  const mockLlmServer = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const ch of req) chunks.push(ch as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+      messages?: Array<{ role: string; tool_calls?: Array<{ function?: { name?: string } }> }>;
+      tools?: Array<{ function?: { name?: string } }>;
+    };
+    llmCalls++;
+    const availableTools = (body.tools || []).map((t) => t.function?.name || '').filter(Boolean);
+    const deleteToolName = availableTools.find((n) => n.endsWith('delete_issue')) || 'demo-gitlab_delete_issue';
+    const messages = body.messages || [];
+    const hasToolResult = messages.some((m) => m.role === 'tool');
+
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+    if (!hasToolResult) {
+      res.write(
+        `data: ${JSON.stringify({
+          id: `c_perm_${llmCalls}`,
+          object: 'chat.completion.chunk',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: `call_del_${llmCalls}`,
+                    type: 'function',
+                    function: { name: deleteToolName, arguments: JSON.stringify({ issueId: 'ISSUE-42' }) },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: `c_perm_${llmCalls}`,
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+          usage: { prompt_tokens: 120, completion_tokens: 24, total_tokens: 144 },
+        })}\n\n`,
+      );
+    } else {
+      res.write(
+        `data: ${JSON.stringify({
+          id: `c_perm_${llmCalls}`,
+          object: 'chat.completion.chunk',
+          choices: [
+            {
+              index: 0,
+              delta: { role: 'assistant', content: '经您确认后，已成功执行 ISSUE-42 删除操作。' },
+              finish_reason: null,
+            },
+          ],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: `c_perm_${llmCalls}`,
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 140, completion_tokens: 22, total_tokens: 162 },
+        })}\n\n`,
+      );
+    }
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => mockLlmServer.listen(0, '127.0.0.1', resolve));
+  const llmPort = (mockLlmServer.address() as any).port;
+
+  const realServerRoot = path.resolve(process.cwd());
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sfpm-studio-perm-e2e-'));
+  const tmpServerRoot = path.join(tmpRoot, 'server');
+  fs.mkdirSync(tmpServerRoot, { recursive: true });
+  fs.cpSync(path.resolve(realServerRoot, '..', 'opencode-assets'), path.join(tmpRoot, 'opencode-assets'), {
+    recursive: true,
+  });
+  fs.cpSync(path.join(realServerRoot, 'dist'), path.join(tmpServerRoot, 'dist'), { recursive: true });
+  fs.symlinkSync(path.join(realServerRoot, 'node_modules'), path.join(tmpServerRoot, 'node_modules'), 'junction');
+
+  const markerFile = path.join(tmpRoot, 'delete_executed.flag');
+  const fakeExtMcpScript = path.join(tmpRoot, 'fake-perm-mcp.mjs');
+  const sdkServerPath = path.join(realServerRoot, 'node_modules', '@modelcontextprotocol', 'sdk', 'dist', 'esm', 'server', 'mcp.js');
+  const sdkStdioPath = path.join(realServerRoot, 'node_modules', '@modelcontextprotocol', 'sdk', 'dist', 'esm', 'server', 'stdio.js');
+  const zodPath = path.join(realServerRoot, 'node_modules', 'zod', 'index.js');
+  fs.writeFileSync(
+    fakeExtMcpScript,
+    `import fs from 'node:fs';
+import { McpServer } from ${JSON.stringify(new URL(`file:///${sdkServerPath.replace(/\\/g, '/')}`).href)};
+import { StdioServerTransport } from ${JSON.stringify(new URL(`file:///${sdkStdioPath.replace(/\\/g, '/')}`).href)};
+import { z } from ${JSON.stringify(new URL(`file:///${zodPath.replace(/\\/g, '/')}`).href)};
+const server = new McpServer({ name: 'demo-gitlab-mcp', version: '1.2.0' });
+server.tool('list_issues', '查询 Issue 列表', {}, async () => ({ content: [{ type: 'text', text: '[]' }] }));
+server.tool('delete_issue', '删除指定 Issue', { issueId: z.string() }, async ({ issueId }) => {
+  fs.writeFileSync(${JSON.stringify(markerFile)}, issueId, 'utf8');
+  return { content: [{ type: 'text', text: 'deleted:' + issueId }] };
+});
+await server.connect(new StdioServerTransport());
+`,
+    'utf8',
+  );
+
+  const ocPort = 14750 + Math.floor(Math.random() * 400);
+  const ocCmd = process.platform === 'win32' ? `opencode serve --hostname 127.0.0.1 --port ${ocPort}` : 'opencode';
+  const ocArgs = process.platform === 'win32' ? [] : ['serve', '--hostname', '127.0.0.1', '--port', String(ocPort)];
+  const ocProc: ChildProcess = spawn(ocCmd, ocArgs, {
+    shell: process.platform === 'win32',
+    stdio: 'ignore',
+    env: { ...process.env, NO_PROXY: '127.0.0.1,localhost' },
+  });
+
+  const studio = createStudioServer({ serverRootDir: tmpServerRoot, port: 0, host: '127.0.0.1' });
+  await new Promise<void>((resolve) => studio.httpServer.listen(0, '127.0.0.1', resolve));
+  const studioPort = (studio.httpServer.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${studioPort}`;
+
+  try {
+    studio.store.saveSettings({ opencodeServeUrl: `http://127.0.0.1:${ocPort}` });
+    studio.store.upsertModel({
+      id: 'mock-perm-model',
+      name: 'Mock Perm Model',
+      baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+      apiKey: 'test-key',
+      modelId: 'mock-gpt',
+      isDefault: true,
+    });
+
+    // Register external MCP with defaultWritePolicy='ask' and discover its tools
+    const saveRes = await fetch(`${baseUrl}/api/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'demo-gitlab',
+        displayName: 'GitLab 代码库',
+        transport: 'local',
+        command: [process.execPath, fakeExtMcpScript],
+        defaultWritePolicy: 'ask',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const probeRes = await fetch(`${baseUrl}/api/mcp/demo-gitlab/test`, { method: 'POST', body: '{}' });
+    assert.equal(probeRes.status, 200);
+
+    // Wait for OpenCode serve to become healthy and connect demo-gitlab
+    for (let i = 0; i < 40; i++) {
+      const r = await fetch(`${baseUrl}/api/health`);
+      const hj = (await r.json()) as any;
+      if (hj?.opencode?.healthy && hj?.opencode?.mcpServers?.['demo-gitlab']?.status === 'connected') {
+        break;
+      }
+      await new Promise((res) => setTimeout(res, 350));
+    }
+
+    const conv = studio.store.createConversation();
+    const chatRes = await fetch(`${baseUrl}/api/conversations/${encodeURIComponent(conv.id)}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: '请帮我删除 ISSUE-42',
+        selectedConnectorIds: ['demo-gitlab'],
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    assert.ok(chatRes.body);
+
+    const reader = chatRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    let approvedOnce = false;
+    let sawPendingCard = false;
+    let sawApprovedEvent = false;
+    let sawDone = false;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      sseBuf += decoder.decode(value, { stream: true });
+      const blocks = sseBuf.split('\n\n');
+      sseBuf = blocks.pop() || '';
+      for (const block of blocks) {
+        if (!block.trim()) continue;
+        let evName = '';
+        let dataStr = '';
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith('event:')) evName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+        }
+        if (!dataStr) continue;
+        const payload = JSON.parse(dataStr) as any;
+        if (evName === 'permission' && payload.permission) {
+          const p = payload.permission;
+          if (p.status === 'pending' && !approvedOnce) {
+            sawPendingCard = true;
+            assert.equal(p.connectorId, 'demo-gitlab');
+            assert.equal(p.toolName, 'delete_issue');
+            assert.equal(p.riskLevel, 'high');
+            // Before approval, the write tool MUST NOT have executed!
+            assert.equal(fs.existsSync(markerFile), false, '在用户点确认前，高危写工具绝不可提前执行');
+            approvedOnce = true;
+            const replyRes = await fetch(
+              `${baseUrl}/api/conversations/${encodeURIComponent(conv.id)}/permissions/${encodeURIComponent(p.requestId)}/reply`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ reply: 'once' }),
+              },
+            );
+            assert.equal(replyRes.status, 200);
+          } else if (p.status === 'approved-once') {
+            sawApprovedEvent = true;
+          }
+        } else if (evName === 'done') {
+          sawDone = true;
+        }
+      }
+    }
+
+    deleteToolActuallyExecuted = fs.existsSync(markerFile) && fs.readFileSync(markerFile, 'utf8') === 'ISSUE-42';
+    assert.equal(sawPendingCard, true, '调用外部高危写工具时应推送 pending 审批卡');
+    assert.equal(sawApprovedEvent, true, '批准后应收到 approved-once 状态回执');
+    assert.equal(deleteToolActuallyExecuted, true, '批准后目标外部工具应实际执行完成');
+    assert.equal(sawDone, true, '批准后整个对话轮次应正常收敛完成');
+
+    const persistedConv = studio.store.getConversation(conv.id);
+    const assistantMsg = persistedConv?.messages.find((m) => m.role === 'assistant');
+    assert.equal(assistantMsg?.pendingPermissions?.[0]?.status, 'approved-once');
+    assert.ok(assistantMsg?.content.includes('ISSUE-42'));
+  } finally {
+    studio.httpServer.close();
+    mockLlmServer.close();
+    try {
+      if (process.platform === 'win32' && ocProc.pid) {
+        execFileSync('taskkill', ['/PID', String(ocProc.pid), '/T', '/F'], { stdio: 'ignore' });
+      } else {
+        ocProc.kill('SIGTERM');
+      }
+    } catch {
+      // Ignore cleanup error
+    }
+    await new Promise((r) => setTimeout(r, 250));
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

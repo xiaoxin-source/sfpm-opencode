@@ -6,6 +6,8 @@ import type {
   DiagramBundleStats,
   GeneratedArtifact,
   InteractiveOptionCard,
+  PermissionApprovalItem,
+  PermissionReplyDecision,
   TokenUsageSummary,
   TraceEventItem,
   UploadedAttachment,
@@ -76,6 +78,20 @@ export const chatApi = {
       body: '{}',
     }),
 
+  replyPermission: (
+    convId: string,
+    requestId: string,
+    reply: PermissionReplyDecision,
+    message?: string,
+  ) =>
+    requestJson<{ ok: boolean; permission: PermissionApprovalItem | null }>(
+      `/api/conversations/${encodeURIComponent(convId)}/permissions/${encodeURIComponent(requestId)}/reply`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reply, ...(message ? { message } : {}) }),
+      },
+    ),
+
   previewArtifact: (convId: string, artifactId: string, limit = 150) =>
     requestJson<{
       artifact: GeneratedArtifact;
@@ -122,6 +138,7 @@ export async function streamChatTurn(params: {
   onTrace: (payload: { trace: TraceEventItem }) => void;
   onArtifact: (payload: { artifact: GeneratedArtifact }) => void;
   onOptions?: (payload: { optionCard: InteractiveOptionCard }) => void;
+  onPermission?: (payload: { permission: PermissionApprovalItem }) => void;
   onUsage?: (payload: {
     messageTokenUsage: TokenUsageSummary;
     totalTokenUsage: TokenUsageSummary;
@@ -182,6 +199,7 @@ export async function streamChatTurn(params: {
         else if (eventName === 'trace') params.onTrace(parsed);
         else if (eventName === 'artifact') params.onArtifact(parsed);
         else if (eventName === 'options') params.onOptions?.(parsed);
+        else if (eventName === 'permission') params.onPermission?.(parsed);
         else if (eventName === 'usage') params.onUsage?.(parsed);
         else if (eventName === 'done') params.onDone(parsed);
         else if (eventName === 'error') params.onError(parsed);

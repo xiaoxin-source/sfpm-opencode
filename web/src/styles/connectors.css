@@ -380,3 +380,261 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* =========================================================
+   3-State Tool Permission Segmented Control
+   ========================================================= */
+
+.mcp-default-policy-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+
+.mcp-policy-seg {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: #ffffff;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.mcp-policy-btn {
+  border: none;
+  background: transparent;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.mcp-policy-btn + .mcp-policy-btn {
+  border-left: 1px solid var(--border);
+}
+
+.mcp-policy-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.mcp-policy-btn.allow.active {
+  background: var(--success-soft);
+  color: var(--success);
+  font-weight: 600;
+}
+
+.mcp-policy-btn.ask.active {
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.mcp-policy-btn.deny.active {
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.mcp-policy-summary-tag.ask {
+  background: var(--warning-soft);
+  border-color: #fde68a;
+  color: var(--warning);
+}
+
+.mcp-policy-summary-tag.deny {
+  background: var(--success-soft);
+  border-color: #bbf7d0;
+  color: var(--success);
+}
+
+/* =========================================================
+   Runtime High-Risk Permission Approval Card (In-Chat)
+   ========================================================= */
+
+.perm-card-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.perm-card {
+  border: 1px solid var(--border-strong);
+  border-radius: 11px;
+  background: #ffffff;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: var(--shadow-xs);
+}
+
+.perm-card.status-pending.risk-high {
+  border-color: #f59e0b;
+  background: #fffbeb;
+}
+
+.perm-card.status-pending.risk-medium {
+  border-color: #d4d4d8;
+  background: #fafaf9;
+}
+
+.perm-card.status-approved-once,
+.perm-card.status-approved-always {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+}
+
+.perm-card.status-rejected {
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+
+.perm-card.status-expired {
+  opacity: 0.72;
+}
+
+.perm-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.perm-card-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.perm-card.status-pending.risk-high .perm-card-title-row {
+  color: #b45309;
+}
+
+.perm-status-badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  color: var(--text-secondary);
+}
+
+.perm-status-badge.status-pending {
+  border-color: #fcd34d;
+  color: #b45309;
+}
+
+.perm-status-badge.status-approved-once,
+.perm-status-badge.status-approved-always {
+  border-color: #bbf7d0;
+  color: var(--success);
+}
+
+.perm-status-badge.status-rejected {
+  border-color: #fecaca;
+  color: var(--danger);
+}
+
+.perm-meta-grid {
+  display: flex;
+  align-items: center;
+  gap: 14px 20px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.perm-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.perm-meta-label {
+  color: var(--text-muted);
+}
+
+.perm-meta-val {
+  color: var(--text-primary);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.perm-code-tag,
+.perm-tool-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(24, 24, 27, 0.06);
+  color: var(--text-primary);
+}
+
+.perm-preview-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.perm-preview-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.perm-preview-code {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.perm-reject-note {
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.perm-reject-row {
+  display: flex;
+}
+
+.perm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.perm-reject-btn {
+  color: var(--danger);
+  border-color: #fecaca;
+  background: #ffffff;
+}
+
+.perm-reject-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+}

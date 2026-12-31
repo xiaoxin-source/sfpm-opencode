@@ -176,6 +176,24 @@ export interface TraceEventItem {
   finishedAt?: number;
 }
 
+export type PermissionReplyDecision = 'once' | 'always' | 'reject';
+
+export interface PermissionApprovalItem {
+  requestId: string;
+  sessionId: string;
+  permission: string;
+  connectorId?: string;
+  connectorName?: string;
+  toolName: string;
+  patterns: string[];
+  inputPreview?: string;
+  riskLevel: 'high' | 'medium';
+  status: 'pending' | 'approved-once' | 'approved-always' | 'rejected' | 'expired';
+  rejectReason?: string;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
 export interface ChatMessageRecord {
   id: string;
   role: 'user' | 'assistant';
@@ -190,6 +208,7 @@ export interface ChatMessageRecord {
   traces?: TraceEventItem[];
   artifacts?: GeneratedArtifact[];
   optionCard?: InteractiveOptionCard;
+  pendingPermissions?: PermissionApprovalItem[];
   tokenUsage?: TokenUsageSummary;
   status?: 'streaming' | 'completed' | 'error' | 'aborted';
   error?: string;

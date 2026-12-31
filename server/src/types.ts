@@ -302,6 +302,24 @@ export interface SelectedConnectorRef {
   displayName: string;
 }
 
+export type PermissionReplyDecision = 'once' | 'always' | 'reject';
+
+export interface PermissionApprovalItem {
+  requestId: string;
+  sessionId: string;
+  permission: string;
+  connectorId?: string;
+  connectorName?: string;
+  toolName: string;
+  patterns: string[];
+  inputPreview?: string;
+  riskLevel: 'high' | 'medium';
+  status: 'pending' | 'approved-once' | 'approved-always' | 'rejected' | 'expired';
+  rejectReason?: string;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
 export interface ChatMessageRecord {
   id: string;
   role: 'user' | 'assistant';
@@ -317,6 +335,7 @@ export interface ChatMessageRecord {
   traces?: TraceEventItem[];
   artifacts?: GeneratedArtifact[];
   optionCard?: InteractiveOptionCard;
+  pendingPermissions?: PermissionApprovalItem[];
   tokenUsage?: TokenUsageSummary;
   status?: 'streaming' | 'completed' | 'error' | 'aborted';
   error?: string;
@@ -440,6 +459,7 @@ export interface RecommendedSkillItem {
 }
 
 export type McpTransportType = 'remote' | 'local';
+export type McpToolPolicy = 'allow' | 'ask' | 'deny';
 export type McpConnectorCategory =
   | 'builtin'
   | 'collaboration'
@@ -493,6 +513,10 @@ export interface McpConnectorSummary {
   environment?: Record<string, string>;
   secretEnvKeys?: string[];
   timeoutMs: number;
+  /** 外部连接器写/未知操作默认权限策略（默认 ask：调用前人工弹窗确认） */
+  defaultWritePolicy: McpToolPolicy;
+  /** 逐工具三态权限覆盖（allow=自动允许 / ask=需人工确认 / deny=禁用） */
+  toolPolicies: Record<string, McpToolPolicy>;
   disabledTools: string[];
   discoveredTools: McpToolInfo[];
   lastTest?: McpConnectorLastTest;

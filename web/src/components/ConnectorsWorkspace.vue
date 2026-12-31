@@ -78,6 +78,13 @@ function categoryLabel(cat: string): string {
   return CATEGORY_TABS.find((t) => t.key === cat)?.label || '自定义';
 }
 
+function policyBadgeLabel(c: McpConnectorSummary): string {
+  if (c.builtIn) return '内置全自动';
+  if (c.defaultWritePolicy === 'deny') return '只读保护';
+  if (c.defaultWritePolicy === 'allow') return '自动放行';
+  return '写操作需确认';
+}
+
 function activeToolCount(c: McpConnectorSummary): number {
   const total = c.discoveredTools?.length || 0;
   if (total === 0) return 0;
@@ -370,7 +377,10 @@ function handleModalSaved(message?: string) {
                 <span class="skill-tag">
                   工具 {{ activeToolCount(c) }}/{{ c.discoveredTools?.length || 0 }}
                 </span>
-                <span v-for="t in (c.tags || []).slice(0, 3)" :key="t" class="skill-tag">
+                <span class="skill-tag mcp-policy-summary-tag" :class="c.defaultWritePolicy || 'ask'">
+                  {{ policyBadgeLabel(c) }}
+                </span>
+                <span v-for="t in (c.tags || []).slice(0, 2)" :key="t" class="skill-tag">
                   {{ t }}
                 </span>
               </div>

@@ -5,6 +5,7 @@ import type {
   DiagramArtifactEntry,
   GeneratedArtifact,
   InteractiveOptionItem,
+  PermissionReplyDecision,
   TraceEventItem,
   TraceProgressInfo,
 } from '../api';
@@ -19,6 +20,7 @@ import {
 import ArtifactCards from './ArtifactCards.vue';
 import ChatWelcomeStage from './ChatWelcomeStage.vue';
 import OptionConfigCard from './OptionConfigCard.vue';
+import PermissionApprovalCard from './PermissionApprovalCard.vue';
 import SvgIcon from './SvgIcon.vue';
 
 const props = defineProps<{
@@ -29,6 +31,7 @@ const props = defineProps<{
   isUploading: boolean;
   submittedCardIds: Record<string, boolean>;
   templateSyncMap: Record<string, number>;
+  replyingPermissionIds: Record<string, boolean>;
 }>();
 
 const emit = defineEmits<{
@@ -36,6 +39,7 @@ const emit = defineEmits<{
   (e: 'attach-sample-excel'): void;
   (e: 'submit-form', visibleText: string, hiddenContext: string, cardId: string): void;
   (e: 'option-click', opt: InteractiveOptionItem): void;
+  (e: 'reply-permission', requestId: string, decision: PermissionReplyDecision, reason?: string): void;
   (e: 'preview-artifact', art: GeneratedArtifact): void;
   (e: 'ask-revision', art: GeneratedArtifact): void;
   (e: 'quick-prompt', prompt: string, autoSend: boolean): void;
@@ -313,6 +317,17 @@ onUnmounted(() => {
         >
           <SvgIcon name="loader" :size="13" class="spin" />
           <span>正在执行：{{ getActiveRunningTrace(msg)!.title }}</span>
+        </div>
+
+        <!-- Runtime High-Risk External MCP Permission Approval Cards -->
+        <div v-if="msg.pendingPermissions?.length" class="perm-card-stack">
+          <PermissionApprovalCard
+            v-for="perm in msg.pendingPermissions"
+            :key="perm.requestId"
+            :item="perm"
+            :busy="Boolean(replyingPermissionIds[perm.requestId])"
+            @reply="(reqId, dec, reason) => emit('reply-permission', reqId, dec, reason)"
+          />
         </div>
 
         <div

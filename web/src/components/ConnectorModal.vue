@@ -6,6 +6,7 @@ import {
   type McpConnectorSummary,
   type McpConnectorTestResult,
   type McpToolInfo,
+  type McpToolPolicy,
   type McpTransportType,
   type RecommendedMcpTemplate,
 } from '../api';
@@ -61,6 +62,7 @@ const headerRows = ref<KvRow[]>([]);
 const commandLineInput = ref('');
 const envRows = ref<KvRow[]>([]);
 const timeoutMsInput = ref(20000);
+const defaultWritePolicyInput = ref<McpToolPolicy>('ask');
 const enabledInput = ref(true);
 const tagsInput = ref('');
 const setupHint = ref('');
@@ -69,6 +71,7 @@ const saving = ref(false);
 const testing = ref(false);
 const testResult = ref<McpConnectorTestResult | null>(null);
 const discoveredTools = ref<McpToolInfo[]>([]);
+const toolPolicies = ref<Record<string, McpToolPolicy>>({});
 const disabledTools = ref<string[]>([]);
 const toolSearch = ref('');
 
@@ -85,9 +88,25 @@ const filteredTools = computed(() => {
   );
 });
 
-const enabledToolCount = computed(() => {
-  const disabledSet = new Set(disabledTools.value);
-  return discoveredTools.value.filter((t) => !disabledSet.has(t.name)).length;
+function resolveToolPolicy(tool: McpToolInfo): McpToolPolicy {
+  if (isBuiltIn.value) return 'allow';
+  const explicit = toolPolicies.value[tool.name];
+  if (explicit) return explicit;
+  if (disabledTools.value.includes(tool.name)) return 'deny';
+  return tool.readOnlyHint === true ? 'allow' : defaultWritePolicyInput.value;
+}
+
+const policyStats = computed(() => {
+  let allow = 0;
+  let ask = 0;
+  let deny = 0;
+  for (const t of discoveredTools.value) {
+    const p = resolveToolPolicy(t);
+    if (p === 'allow') allow++;
+    else if (p === 'ask') ask++;
+    else deny++;
+  }
+  return { allow, ask, deny };
 });
 
 function splitCommandLine(raw: string): string[] {
@@ -162,9 +181,11 @@ function initForm() {
     commandLineInput.value = joinCommandLine(c.command);
     envRows.value = recordToRows(c.environment);
     timeoutMsInput.value = c.timeoutMs || 20000;
+    defaultWritePolicyInput.value = c.defaultWritePolicy || 'ask';
     enabledInput.value = c.enabled;
     tagsInput.value = (c.tags || []).join(', ');
     discoveredTools.value = [...(c.discoveredTools || [])];
+    toolPolicies.value = { ...(c.toolPolicies || {}) };
     disabledTools.value = [...(c.disabledTools || [])];
     return;
   }
@@ -181,9 +202,11 @@ function initForm() {
     commandLineInput.value = joinCommandLine(tpl.command);
     envRows.value = recordToRows(tpl.environment);
     timeoutMsInput.value = tpl.timeoutMs || 20000;
+    defaultWritePolicyInput.value = 'ask';
     enabledInput.value = true;
     tagsInput.value = (tpl.tags || []).join(', ');
     discoveredTools.value = [];
+    toolPolicies.value = {};
     disabledTools.value = [];
     setupHint.value = tpl.setupHint || '';
     return;
@@ -199,9 +222,11 @@ function initForm() {
   commandLineInput.value = '';
   envRows.value = [];
   timeoutMsInput.value = 20000;
+  defaultWritePolicyInput.value = 'ask';
   enabledInput.value = true;
   tagsInput.value = '';
   discoveredTools.value = [];
+  toolPolicies.value = {};
   disabledTools.value = [];
 }
 
@@ -229,29 +254,57 @@ function removeEnvRow(idx: number) {
   envRows.value.splice(idx, 1);
 }
 
-function isToolDisabled(name: string): boolean {
-  return disabledTools.value.includes(name);
+function setToolPolicy(name: string, policy: McpToolPolicy) {
+  if (isBuiltIn.value) return;
+  toolPolicies.value = { ...toolPolicies.value, [name]: policy };
+  disabledTools.value = Object.entries(toolPolicies.value)
+    .filter(([, p]) => p === 'deny')
+    .map(([k]) => k);
 }
 
-function toggleToolDisabled(name: string) {
+function applyRecommendedReadWriteSplit() {
   if (isBuiltIn.value) return;
-  const idx = disabledTools.value.indexOf(name);
-  if (idx >= 0) {
-    disabledTools.value.splice(idx, 1);
-  } else {
-    disabledTools.value.push(name);
+  defaultWritePolicyInput.value = 'ask';
+  const next: Record<string, McpToolPolicy> = {};
+  for (const t of discoveredTools.value) {
+    next[t.name] = t.readOnlyHint === true ? 'allow' : 'ask';
   }
+  toolPolicies.value = next;
+  disabledTools.value = [];
+}
+
+function applyAllAsk() {
+  if (isBuiltIn.value) return;
+  defaultWritePolicyInput.value = 'ask';
+  const next: Record<string, McpToolPolicy> = {};
+  for (const t of discoveredTools.value) {
+    next[t.name] = 'ask';
+  }
+  toolPolicies.value = next;
+  disabledTools.value = [];
 }
 
 function applyReadOnlyOnly() {
   if (isBuiltIn.value) return;
-  disabledTools.value = discoveredTools.value
-    .filter((t) => t.readOnlyHint === false)
-    .map((t) => t.name);
+  defaultWritePolicyInput.value = 'deny';
+  const next: Record<string, McpToolPolicy> = {};
+  for (const t of discoveredTools.value) {
+    next[t.name] = t.readOnlyHint === true ? 'allow' : 'deny';
+  }
+  toolPolicies.value = next;
+  disabledTools.value = Object.entries(next)
+    .filter(([, p]) => p === 'deny')
+    .map(([k]) => k);
 }
 
 function enableAllTools() {
   if (isBuiltIn.value) return;
+  defaultWritePolicyInput.value = 'allow';
+  const next: Record<string, McpToolPolicy> = {};
+  for (const t of discoveredTools.value) {
+    next[t.name] = 'allow';
+  }
+  toolPolicies.value = next;
   disabledTools.value = [];
 }
 
@@ -342,6 +395,8 @@ async function handleSaveForm() {
       command: cmd,
       environment: transportInput.value === 'local' ? rowsToRecord(envRows.value) : undefined,
       timeoutMs: Number(timeoutMsInput.value) || 20000,
+      defaultWritePolicy: defaultWritePolicyInput.value,
+      toolPolicies: toolPolicies.value,
       disabledTools: disabledTools.value,
       discoveredTools: discoveredTools.value.length > 0 ? discoveredTools.value : undefined,
     });
@@ -358,8 +413,15 @@ async function handleSaveToolsPolicy() {
   if (!props.connector || isBuiltIn.value || saving.value) return;
   saving.value = true;
   try {
-    await studioApi.updateMcpDisabledTools(props.connector.id, disabledTools.value);
-    emit('saved', `已保存「${props.connector.displayName}」的工具权限配置`);
+    const materialized: Record<string, McpToolPolicy> = { ...toolPolicies.value };
+    for (const t of discoveredTools.value) {
+      materialized[t.name] = resolveToolPolicy(t);
+    }
+    await studioApi.updateMcpToolPermissions(props.connector.id, {
+      defaultWritePolicy: defaultWritePolicyInput.value,
+      toolPolicies: materialized,
+    });
+    emit('saved', `已保存「${props.connector.displayName}」的三态工具权限策略，下轮对话生效`);
     emit('close');
   } catch (err) {
     toast.error(err instanceof Error ? err.message : String(err));
@@ -440,13 +502,15 @@ async function handleImportJson() {
         </div>
       </div>
 
-      <!-- 2. Tools Inspection & Per-Tool Permission Mode -->
+      <!-- 2. Tools Inspection & 3-State Permission Mode -->
       <div v-else-if="activeMode === 'tools'" class="modal-body mcp-modal-body">
         <div class="mcp-tools-toolbar">
           <div class="mcp-tools-stats">
             <span class="mcp-tools-count">
-              共 <strong>{{ discoveredTools.length }}</strong> 个工具 · 当前启用
-              <strong>{{ enabledToolCount }}</strong> 个
+              共 <strong>{{ discoveredTools.length }}</strong> 个工具：
+              允许 <strong>{{ policyStats.allow }}</strong> · 需确认
+              <strong>{{ policyStats.ask }}</strong> · 禁用
+              <strong>{{ policyStats.deny }}</strong>
             </span>
             <span v-if="isBuiltIn" class="mcp-readonly-pill">系统核心工具全量启用</span>
           </div>
@@ -460,12 +524,44 @@ async function handleImportJson() {
               <SvgIcon name="rotate-ccw" :size="13" />
               <span>{{ testing ? '检测中...' : '重新测试并拉取' }}</span>
             </button>
-            <template v-if="!isBuiltIn && discoveredTools.length > 0">
-              <button type="button" class="btn btn-sm" @click="applyReadOnlyOnly">
-                仅保留只读工具
+            <template v-if="!isBuiltIn">
+              <button type="button" class="btn btn-sm" @click="applyRecommendedReadWriteSplit">
+                读写分级（推荐）
               </button>
-              <button type="button" class="btn btn-sm" @click="enableAllTools">全部启用</button>
+              <button type="button" class="btn btn-sm" @click="applyAllAsk">全部需确认</button>
+              <button type="button" class="btn btn-sm" @click="applyReadOnlyOnly">仅保留只读</button>
+              <button type="button" class="btn btn-sm" @click="enableAllTools">全部允许</button>
             </template>
+          </div>
+        </div>
+
+        <div v-if="!isBuiltIn" class="mcp-default-policy-bar">
+          <span class="mcp-label">未列出 / 写入类工具默认策略：</span>
+          <div class="mcp-policy-seg">
+            <button
+              type="button"
+              class="mcp-policy-btn allow"
+              :class="{ active: defaultWritePolicyInput === 'allow' }"
+              @click="defaultWritePolicyInput = 'allow'"
+            >
+              自动允许
+            </button>
+            <button
+              type="button"
+              class="mcp-policy-btn ask"
+              :class="{ active: defaultWritePolicyInput === 'ask' }"
+              @click="defaultWritePolicyInput = 'ask'"
+            >
+              需人工确认
+            </button>
+            <button
+              type="button"
+              class="mcp-policy-btn deny"
+              :class="{ active: defaultWritePolicyInput === 'deny' }"
+              @click="defaultWritePolicyInput = 'deny'"
+            >
+              禁止调用
+            </button>
           </div>
         </div>
 
@@ -491,7 +587,7 @@ async function handleImportJson() {
         </div>
 
         <div v-if="discoveredTools.length === 0" class="mcp-tools-empty">
-          尚未拉取到工具清单，请点击上方「重新测试并拉取」握手获取该连接器的真实工具列表。
+          尚未拉取到工具清单，请点击上方「重新测试并拉取」握手获取该连接器的真实工具列表（未拉取前将按上方默认策略保护）。
         </div>
 
         <div v-else class="mcp-tools-list">
@@ -499,7 +595,7 @@ async function handleImportJson() {
             v-for="tool in filteredTools"
             :key="tool.name"
             class="mcp-tool-row"
-            :class="{ disabled: isToolDisabled(tool.name) }"
+            :class="{ disabled: resolveToolPolicy(tool) === 'deny' }"
           >
             <div class="mcp-tool-info">
               <div class="mcp-tool-name-row">
@@ -510,14 +606,32 @@ async function handleImportJson() {
               <div v-if="tool.description" class="mcp-tool-desc">{{ tool.description }}</div>
               <div v-if="tool.inputSummary" class="mcp-tool-params">参数：{{ tool.inputSummary }}</div>
             </div>
-            <label v-if="!isBuiltIn" class="skill-switch" :title="isToolDisabled(tool.name) ? '点击启用该工具' : '点击禁用该工具'">
-              <input
-                type="checkbox"
-                :checked="!isToolDisabled(tool.name)"
-                @change="toggleToolDisabled(tool.name)"
-              />
-              <span class="skill-switch-track"></span>
-            </label>
+            <div v-if="!isBuiltIn" class="mcp-policy-seg">
+              <button
+                type="button"
+                class="mcp-policy-btn allow"
+                :class="{ active: resolveToolPolicy(tool) === 'allow' }"
+                @click="setToolPolicy(tool.name, 'allow')"
+              >
+                允许
+              </button>
+              <button
+                type="button"
+                class="mcp-policy-btn ask"
+                :class="{ active: resolveToolPolicy(tool) === 'ask' }"
+                @click="setToolPolicy(tool.name, 'ask')"
+              >
+                确认
+              </button>
+              <button
+                type="button"
+                class="mcp-policy-btn deny"
+                :class="{ active: resolveToolPolicy(tool) === 'deny' }"
+                @click="setToolPolicy(tool.name, 'deny')"
+              >
+                禁用
+              </button>
+            </div>
           </div>
         </div>
 
@@ -661,6 +775,14 @@ async function handleImportJson() {
 
         <div class="mcp-form-grid">
           <div class="mcp-field">
+            <label class="mcp-label">写 / 高危操作默认策略</label>
+            <select v-model="defaultWritePolicyInput" class="mcp-input">
+              <option value="ask">需人工弹窗确认（推荐）</option>
+              <option value="deny">默认禁止写入，仅允许只读</option>
+              <option value="allow">自动放行（仅限可信内网服务）</option>
+            </select>
+          </div>
+          <div class="mcp-field">
             <label class="mcp-label">超时时间（毫秒，默认 20000）</label>
             <input
               v-model.number="timeoutMsInput"
@@ -671,15 +793,16 @@ async function handleImportJson() {
               class="mcp-input"
             />
           </div>
-          <div class="mcp-field">
-            <label class="mcp-label">标签（逗号分隔，可选）</label>
-            <input
-              v-model="tagsInput"
-              type="text"
-              class="mcp-input"
-              placeholder="例如：研发协同, 只读查询"
-            />
-          </div>
+        </div>
+
+        <div class="mcp-field">
+          <label class="mcp-label">标签（逗号分隔，可选）</label>
+          <input
+            v-model="tagsInput"
+            type="text"
+            class="mcp-input"
+            placeholder="例如：研发协同, 只读查询"
+          />
         </div>
 
         <div v-if="testResult" class="mcp-test-banner" :class="testResult.ok ? 'ok' : 'fail'">

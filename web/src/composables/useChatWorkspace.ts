@@ -10,6 +10,8 @@ import {
   type InteractiveOptionItem,
   type McpConnectorSummary,
   type ModelProfileDto,
+  type PermissionApprovalItem,
+  type PermissionReplyDecision,
   type RecommendedMcpTemplate,
   type RecommendedSkillItem,
   type SelectedConnectorRef,
@@ -80,6 +82,7 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
   const pendingAttachments = ref<UploadedAttachment[]>([]);
   const submittedCardIds = ref<Record<string, boolean>>({});
   const reqTemplateSyncMap = ref<Record<string, number>>({});
+  const replyingPermissionIds = ref<Record<string, boolean>>({});
 
   const totalSessionAssetsCount = computed(() => {
     if (!currentConv.value) return 0;
@@ -614,6 +617,16 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
             hooks.onScrollToBottom(true);
           }
         },
+        onPermission: ({ permission }: { permission: PermissionApprovalItem }) => {
+          const msg = findLiveAssistantMsg();
+          if (!msg) return;
+          const list = msg.pendingPermissions || [];
+          const idx = list.findIndex((p) => p.requestId === permission.requestId);
+          if (idx >= 0) list[idx] = permission;
+          else list.push(permission);
+          msg.pendingPermissions = [...list];
+          hooks.onScrollToBottom(true);
+        },
         onUsage: ({ messageTokenUsage, totalTokenUsage }) => {
           const msg = findLiveAssistantMsg();
           if (msg) {
@@ -687,6 +700,41 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
       await studioApi.abortTurn(currentConv.value.id);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleReplyPermission(
+    requestId: string,
+    decision: PermissionReplyDecision,
+    reason?: string,
+  ) {
+    if (!currentConv.value || replyingPermissionIds.value[requestId]) return;
+    replyingPermissionIds.value = { ...replyingPermissionIds.value, [requestId]: true };
+    try {
+      const res = await studioApi.replyPermission(currentConv.value.id, requestId, decision, reason);
+      if (res.permission && currentConv.value) {
+        for (let i = currentConv.value.messages.length - 1; i >= 0; i--) {
+          const list = currentConv.value.messages[i].pendingPermissions;
+          if (!list?.length) continue;
+          const idx = list.findIndex((p) => p.requestId === requestId);
+          if (idx >= 0) {
+            list[idx] = res.permission;
+            currentConv.value.messages[i].pendingPermissions = [...list];
+            break;
+          }
+        }
+      }
+      if (decision === 'reject') {
+        toast.info('已拒绝该外部操作，智能体将收到反馈并调整处理方式');
+      } else if (decision === 'always') {
+        toast.success('已设为本会话始终允许，正在继续执行');
+      } else {
+        toast.success('已允许本次执行，正在继续');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      replyingPermissionIds.value = { ...replyingPermissionIds.value, [requestId]: false };
     }
   }
 
@@ -804,6 +852,7 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
     pendingAttachments,
     submittedCardIds,
     reqTemplateSyncMap,
+    replyingPermissionIds,
     totalSessionAssetsCount,
     hasRequirementDoc,
     quickPromptChips,
@@ -831,6 +880,7 @@ export function useChatWorkspace(hooks: ChatWorkspaceHooks) {
     sendPromptTurn,
     handleSend,
     handleAbort,
+    handleReplyPermission,
     handleSubmitConfigForm,
     handleOptionItemClick,
     applyQuickPrompt,

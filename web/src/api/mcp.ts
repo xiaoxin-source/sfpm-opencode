@@ -4,6 +4,7 @@ import type {
   McpConnectorSummary,
   McpConnectorTestResult,
   McpToolInfo,
+  McpToolPolicy,
   McpTransportType,
   RecommendedMcpTemplate,
 } from '../types';
@@ -23,6 +24,8 @@ export interface SaveMcpConnectorPayload {
   command?: string[];
   environment?: Record<string, string>;
   timeoutMs?: number;
+  defaultWritePolicy?: McpToolPolicy;
+  toolPolicies?: Record<string, McpToolPolicy>;
   disabledTools?: string[];
   discoveredTools?: McpToolInfo[];
 }
@@ -47,6 +50,19 @@ export const mcpApi = {
     requestJson<{ connector: McpConnectorSummary }>(`/api/mcp/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
+    }),
+
+  updateMcpToolPermissions: (
+    id: string,
+    payload: {
+      disabledTools?: string[];
+      toolPolicies?: Record<string, McpToolPolicy>;
+      defaultWritePolicy?: McpToolPolicy;
+    },
+  ) =>
+    requestJson<{ connector: McpConnectorSummary }>(`/api/mcp/${encodeURIComponent(id)}/tools`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
     }),
 
   updateMcpDisabledTools: (id: string, disabledTools: string[]) =>

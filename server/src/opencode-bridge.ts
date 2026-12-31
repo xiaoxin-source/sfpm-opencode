@@ -1,7 +1,12 @@
 import http, { type ServerResponse } from 'node:http';
 import https from 'node:https';
 import type { StudioSettings } from './store.js';
-import type { ModelProfile, TokenUsageSummary, TraceEventItem } from './types.js';
+import type {
+  ModelProfile,
+  PermissionReplyDecision,
+  TokenUsageSummary,
+  TraceEventItem,
+} from './types.js';
 
 export function buildUpstreamChatCompletionsUrl(rawBaseUrl: string): string {
   const base = rawBaseUrl.trim().replace(/\/+$/, '');
@@ -535,9 +540,25 @@ export interface OpenCodeRuntimeSummary {
   skills?: Array<{ name: string; description?: string }>;
 }
 
+export interface OpenCodePermissionAskedEvent {
+  requestId: string;
+  sessionId: string;
+  permission: string;
+  patterns: string[];
+  inputPreview?: string;
+}
+
+export interface OpenCodePermissionRepliedEvent {
+  requestId: string;
+  sessionId: string;
+  reply: PermissionReplyDecision;
+}
+
 export interface StreamTurnCallbacks {
   onTextDelta: (delta: string, fullText: string) => void;
   onTraceUpsert: (trace: TraceEventItem) => void;
+  onPermissionAsked?: (evt: OpenCodePermissionAskedEvent) => void;
+  onPermissionReplied?: (evt: OpenCodePermissionRepliedEvent) => void;
 }
 
 export class OpenCodeBridgeClient {
@@ -670,6 +691,51 @@ export class OpenCodeBridgeClient {
     }
   }
 
+  async replyPermission(
+    settings: StudioSettings,
+    directory: string,
+    requestId: string,
+    reply: PermissionReplyDecision,
+    message?: string,
+    sessionId?: string,
+  ): Promise<boolean> {
+    const primaryUrl = this.buildUrl(
+      settings,
+      `/permission/${encodeURIComponent(requestId)}/reply`,
+      directory,
+    );
+    const bodyPayload: Record<string, string> = { reply };
+    if (message && message.trim()) {
+      bodyPayload.message = message.trim();
+    }
+    const res = await fetch(primaryUrl, {
+      method: 'POST',
+      headers: this.buildHeaders(settings, directory),
+      body: JSON.stringify(bodyPayload),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (res.ok) return true;
+
+    // Fallback to legacy session-scoped permission endpoint if 404
+    if (res.status === 404 && sessionId) {
+      const fallbackUrl = this.buildUrl(
+        settings,
+        `/session/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`,
+        directory,
+      );
+      const fbRes = await fetch(fallbackUrl, {
+        method: 'POST',
+        headers: this.buildHeaders(settings, directory),
+        body: JSON.stringify({ response: reply }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (fbRes.ok) return true;
+    }
+
+    const errText = await res.text().catch(() => '');
+    throw new Error(`提交审批决策失败 (${res.status}): ${errText || res.statusText}`);
+  }
+
   /**
    * 发送对话轮次到 OpenCode 主控 Agent (`cosmic-orchestrator`)，
    * 同时通过 `/event` SSE 订阅工作区内的实时文字流、MCP 工具调用状态及子智能体编排事件。
@@ -700,6 +766,7 @@ export class OpenCodeBridgeClient {
     const ignoredPartIds = new Set<string>();
     const tracesById = new Map<string, TraceEventItem>();
     const childSessionAgentMap = new Map<string, string>();
+    const toolInputByCallId = new Map<string, string>();
     const normalizedPrompt = promptText.trim();
 
     const rebuildStreamedText = (): string => {
@@ -823,6 +890,10 @@ export class OpenCodeBridgeClient {
             : `${isParent ? '主控' : `子智能体(${agentBadge})`} 调用工具 ${friendlyToolName}`;
 
           const prevTrace = tracesById.get(part.id);
+          const inputPreview = formatPreview(state.input, 360);
+          if (part.callID && inputPreview) {
+            toolInputByCallId.set(String(part.callID), inputPreview);
+          }
           const trace: TraceEventItem = {
             id: part.id,
             kind: isTaskTool ? 'subagent' : 'tool',
@@ -876,6 +947,39 @@ export class OpenCodeBridgeClient {
             callbacks.onTextDelta(delta, streamedText);
           }
         }
+      } else if (type === 'permission.asked') {
+        const evtSessionId = String(props.sessionID || '');
+        const requestId = String(props.id || '');
+        if (!requestId || (evtSessionId && evtSessionId !== sessionId && !childSessionAgentMap.has(evtSessionId))) {
+          return;
+        }
+        const callId = props.tool?.callID ? String(props.tool.callID) : '';
+        const metaPreview =
+          props.metadata && typeof props.metadata === 'object' && Object.keys(props.metadata).length > 0
+            ? formatPreview(props.metadata, 360)
+            : undefined;
+        const inputPreview = (callId && toolInputByCallId.get(callId)) || metaPreview;
+        callbacks.onPermissionAsked?.({
+          requestId,
+          sessionId: evtSessionId || sessionId,
+          permission: String(props.permission || ''),
+          patterns: Array.isArray(props.patterns) ? props.patterns.map((p: unknown) => String(p)) : [],
+          inputPreview,
+        });
+      } else if (type === 'permission.replied') {
+        const evtSessionId = String(props.sessionID || '');
+        const requestId = String(props.requestID || '');
+        const replyRaw = String(props.reply || '');
+        if (!requestId || (evtSessionId && evtSessionId !== sessionId && !childSessionAgentMap.has(evtSessionId))) {
+          return;
+        }
+        const reply: PermissionReplyDecision =
+          replyRaw === 'always' ? 'always' : replyRaw === 'reject' ? 'reject' : 'once';
+        callbacks.onPermissionReplied?.({
+          requestId,
+          sessionId: evtSessionId || sessionId,
+          reply,
+        });
       }
     };
 

@@ -22,7 +22,10 @@ import type {
   ChatMessageRecord,
   ConversationRecord,
   GeneratedArtifact,
+  McpToolPolicy,
   McpTransportType,
+  PermissionApprovalItem,
+  PermissionReplyDecision,
   PlannedDocSection,
   SelectedConnectorRef,
   SelectedSkillRef,
@@ -37,6 +40,7 @@ interface ActiveTurnContext {
   modelProfileId: string;
   abortController: AbortController;
   onLiveUsage?: (messageTokenUsage: TokenUsageSummary, totalTokenUsage: TokenUsageSummary) => void;
+  onPermissionUpdate?: (permission: PermissionApprovalItem) => void;
 }
 
 function writeWorkspaceAbortFlag(wsDir: string): void {
@@ -553,8 +557,14 @@ export function createStudioServer(params: {
         const id = decodeURIComponent(mcpToolsMatch[1]);
         const body = JSON.parse((await readRawBody(req)).toString('utf8')) as {
           disabledTools?: string[];
+          toolPolicies?: Record<string, McpToolPolicy>;
+          defaultWritePolicy?: McpToolPolicy;
         };
-        const connector = store.mcpManager.updateDisabledTools(id, body.disabledTools || []);
+        const connector = store.mcpManager.updateToolPermissions(id, {
+          disabledTools: body.disabledTools,
+          toolPolicies: body.toolPolicies,
+          defaultWritePolicy: body.defaultWritePolicy,
+        });
         sendJson(res, 200, { connector });
         return;
       }
@@ -1087,7 +1097,62 @@ export function createStudioServer(params: {
         }
       }
 
-      // ==================== 8. Abort Running Turn ====================
+      // ==================== 8. Abort Running Turn & Runtime Permission Approval ====================
+      const permReplyMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/permissions\/([^/]+)\/reply$/);
+      if (method === 'POST' && permReplyMatch) {
+        const convId = decodeURIComponent(permReplyMatch[1]);
+        const requestId = decodeURIComponent(permReplyMatch[2]);
+        const conv = store.getConversation(convId);
+        if (!conv) {
+          sendJson(res, 404, { error: '对话不存在' });
+          return;
+        }
+        const body = JSON.parse((await readRawBody(req)).toString('utf8')) as {
+          reply?: string;
+          message?: string;
+        };
+        const reply: PermissionReplyDecision =
+          body.reply === 'once' || body.reply === 'always' || body.reply === 'reject'
+            ? body.reply
+            : (() => {
+                throw new Error('无效的审批决策，仅支持 once / always / reject');
+              })();
+        const wsDir = store.getWorkspaceDir(convId);
+        await bridge.replyPermission(
+          store.getSettings(),
+          wsDir,
+          requestId,
+          reply,
+          body.message,
+          conv.opencodeSessionId,
+        );
+
+        const resolvedAt = new Date().toISOString();
+        const nextStatus: PermissionApprovalItem['status'] =
+          reply === 'always' ? 'approved-always' : reply === 'reject' ? 'rejected' : 'approved-once';
+        let updatedItem: PermissionApprovalItem | undefined;
+        for (let i = conv.messages.length - 1; i >= 0; i--) {
+          const list = conv.messages[i].pendingPermissions;
+          if (!list?.length) continue;
+          const found = list.find((p) => p.requestId === requestId);
+          if (found) {
+            found.status = nextStatus;
+            found.resolvedAt = resolvedAt;
+            if (reply === 'reject' && body.message?.trim()) {
+              found.rejectReason = body.message.trim();
+            }
+            updatedItem = found;
+            break;
+          }
+        }
+        if (updatedItem) {
+          store.saveConversations();
+          activeTurns.get(convId)?.onPermissionUpdate?.(updatedItem);
+        }
+        sendJson(res, 200, { ok: true, permission: updatedItem || null });
+        return;
+      }
+
       const abortMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/abort$/);
       if (method === 'POST' && abortMatch) {
         const convId = decodeURIComponent(abortMatch[1]);
@@ -1096,6 +1161,22 @@ export function createStudioServer(params: {
         writeWorkspaceAbortFlag(wsDir);
         const active = activeTurns.get(convId);
         if (active) {
+          for (const p of active.assistantMsg.pendingPermissions || []) {
+            if (p.status === 'pending') {
+              p.status = 'expired';
+              p.resolvedAt = new Date().toISOString();
+              void bridge
+                .replyPermission(
+                  store.getSettings(),
+                  wsDir,
+                  p.requestId,
+                  'reject',
+                  '用户已停止当前任务',
+                  conv?.opencodeSessionId,
+                )
+                .catch(() => {});
+            }
+          }
           active.abortController.abort();
         }
         if (conv?.opencodeSessionId) {
@@ -1240,6 +1321,9 @@ export function createStudioServer(params: {
           abortController: turnAbort,
           onLiveUsage: (messageTokenUsage, totalTokenUsage) => {
             sendSse('usage', { messageTokenUsage, totalTokenUsage });
+          },
+          onPermissionUpdate: (permission) => {
+            sendSse('permission', { permission });
           },
         });
 
@@ -1429,6 +1513,30 @@ export function createStudioServer(params: {
             }
           };
 
+          const redactConnectorSecrets = (raw?: string): string | undefined => {
+            if (!raw) return undefined;
+            let text = raw;
+            for (const secret of store.mcpManager.getSecretValuesForRedaction()) {
+              if (secret && text.includes(secret)) {
+                text = text.split(secret).join('********');
+              }
+            }
+            return text;
+          };
+
+          const upsertPermissionItem = (item: PermissionApprovalItem) => {
+            const list = assistantMsg.pendingPermissions || [];
+            const idx = list.findIndex((p) => p.requestId === item.requestId);
+            if (idx >= 0) {
+              list[idx] = { ...list[idx], ...item };
+            } else {
+              list.push(item);
+            }
+            assistantMsg.pendingPermissions = [...list];
+            store.saveConversations();
+            sendSse('permission', { permission: list[idx >= 0 ? idx : list.length - 1] });
+          };
+
           const batchPollTimer = setInterval(syncBatchProgressTrace, 1200);
           let finalReply = '';
           try {
@@ -1456,6 +1564,39 @@ export function createStudioServer(params: {
                     syncNewArtifactsAndCards();
                   }
                 },
+                onPermissionAsked: (evt) => {
+                  const target = store.mcpManager.resolvePermissionTarget(evt.permission);
+                  upsertPermissionItem({
+                    requestId: evt.requestId,
+                    sessionId: evt.sessionId,
+                    permission: evt.permission,
+                    connectorId: target.connectorId,
+                    connectorName: target.connectorName,
+                    toolName: target.toolName,
+                    patterns: evt.patterns,
+                    inputPreview: redactConnectorSecrets(evt.inputPreview),
+                    riskLevel: target.riskLevel,
+                    status: 'pending',
+                    createdAt: new Date().toISOString(),
+                  });
+                },
+                onPermissionReplied: (evt) => {
+                  const existing = (assistantMsg.pendingPermissions || []).find(
+                    (p) => p.requestId === evt.requestId,
+                  );
+                  if (!existing) return;
+                  const nextStatus: PermissionApprovalItem['status'] =
+                    evt.reply === 'always'
+                      ? 'approved-always'
+                      : evt.reply === 'reject'
+                        ? 'rejected'
+                        : 'approved-once';
+                  upsertPermissionItem({
+                    ...existing,
+                    status: nextStatus,
+                    resolvedAt: new Date().toISOString(),
+                  });
+                },
               },
             });
             syncBatchProgressTrace();
@@ -1464,6 +1605,15 @@ export function createStudioServer(params: {
           }
 
           syncNewArtifactsAndCards();
+
+          if (assistantMsg.pendingPermissions?.length) {
+            for (const p of assistantMsg.pendingPermissions) {
+              if (p.status === 'pending') {
+                p.status = 'expired';
+                p.resolvedAt = new Date().toISOString();
+              }
+            }
+          }
 
           assistantMsg.content = finalReply || assistantMsg.content || '任务执行完毕。';
           assistantMsg.status = 'completed';
@@ -1481,6 +1631,14 @@ export function createStudioServer(params: {
             : err instanceof Error
               ? err.message
               : String(err);
+          if (assistantMsg.pendingPermissions?.length) {
+            for (const p of assistantMsg.pendingPermissions) {
+              if (p.status === 'pending') {
+                p.status = 'expired';
+                p.resolvedAt = new Date().toISOString();
+              }
+            }
+          }
           assistantMsg.status = isAborted ? 'aborted' : 'error';
           assistantMsg.error = errMsg;
           if (!assistantMsg.content) {

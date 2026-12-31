@@ -11,6 +11,7 @@ import type {
   McpConnectorSummary,
   McpConnectorTestResult,
   McpToolInfo,
+  McpToolPolicy,
   McpTransportType,
   RecommendedMcpTemplate,
 } from './types.js';
@@ -32,6 +33,8 @@ interface PersistedMcpConnector {
   command?: string[];
   environment?: Record<string, string>;
   timeoutMs: number;
+  defaultWritePolicy?: McpToolPolicy;
+  toolPolicies?: Record<string, McpToolPolicy>;
   disabledTools: string[];
   discoveredTools: McpToolInfo[];
   lastTest?: McpConnectorLastTest;
@@ -58,6 +61,8 @@ export interface UpsertMcpConnectorInput {
   command?: string[];
   environment?: Record<string, string>;
   timeoutMs?: number;
+  defaultWritePolicy?: McpToolPolicy;
+  toolPolicies?: Record<string, McpToolPolicy>;
   disabledTools?: string[];
   discoveredTools?: McpToolInfo[];
   lastTest?: McpConnectorLastTest;
@@ -178,6 +183,47 @@ const RECOMMENDED_MCP_CATALOG: Array<Omit<RecommendedMcpTemplate, 'installed'>> 
     setupHint: '外网可直连测试，若处于纯内网环境请改为公司代理地址。',
   },
 ];
+
+export function normalizeMcpToolPolicy(raw?: string, fallback: McpToolPolicy = 'ask'): McpToolPolicy {
+  if (raw === 'allow' || raw === 'ask' || raw === 'deny') return raw;
+  return fallback;
+}
+
+function normalizeToolPoliciesMap(
+  rawPolicies?: Record<string, string>,
+  disabledTools?: string[],
+): Record<string, McpToolPolicy> {
+  const out: Record<string, McpToolPolicy> = {};
+  if (rawPolicies && typeof rawPolicies === 'object') {
+    for (const [toolName, policy] of Object.entries(rawPolicies)) {
+      const k = String(toolName || '').trim();
+      if (!k) continue;
+      if (policy === 'allow' || policy === 'ask' || policy === 'deny') {
+        out[k] = policy;
+      }
+    }
+  }
+  for (const name of disabledTools || []) {
+    const k = String(name || '').trim();
+    if (k && !out[k]) {
+      out[k] = 'deny';
+    }
+  }
+  return out;
+}
+
+export function resolveEffectiveMcpToolPolicy(
+  tool: McpToolInfo,
+  defaultWritePolicy: McpToolPolicy,
+  toolPolicies: Record<string, McpToolPolicy>,
+  disabledTools: string[],
+): McpToolPolicy {
+  const explicit = toolPolicies[tool.name];
+  if (explicit) return explicit;
+  if (disabledTools.includes(tool.name)) return 'deny';
+  if (tool.readOnlyHint === true) return 'allow';
+  return defaultWritePolicy;
+}
 
 export function isSensitiveMcpKey(key: string): boolean {
   return /token|secret|key|pass|auth|cookie|credential|private/i.test(key);
@@ -594,6 +640,8 @@ export class McpManager {
       builtIn: true,
       tags: ['系统核心', 'COSMIC', '需求文档', 'UML 2.5'],
       timeoutMs: 1800000,
+      defaultWritePolicy: 'allow',
+      toolPolicies: {},
       disabledTools: [],
       discoveredTools: BUILTIN_SFPM_TOOLS,
       lastTest: {
@@ -612,6 +660,16 @@ export class McpManager {
   private toPublicSummary(rec: PersistedMcpConnector): McpConnectorSummary {
     const { masked: maskedHeaders, secretKeys: secretHeaderKeys } = maskRecordForPublic(rec.headers);
     const { masked: maskedEnv, secretKeys: secretEnvKeys } = maskRecordForPublic(rec.environment);
+    const defaultWritePolicy = normalizeMcpToolPolicy(rec.defaultWritePolicy, 'ask');
+    const toolPolicies = normalizeToolPoliciesMap(rec.toolPolicies, rec.disabledTools);
+    const disabledTools = [
+      ...new Set([
+        ...(rec.disabledTools || []),
+        ...Object.entries(toolPolicies)
+          .filter(([, p]) => p === 'deny')
+          .map(([k]) => k),
+      ]),
+    ];
     return {
       id: rec.id,
       displayName: rec.displayName,
@@ -626,7 +684,9 @@ export class McpManager {
         ? { url: rec.url, headers: maskedHeaders, secretHeaderKeys }
         : { command: rec.command, environment: maskedEnv, secretEnvKeys }),
       timeoutMs: rec.timeoutMs,
-      disabledTools: rec.disabledTools || [],
+      defaultWritePolicy,
+      toolPolicies,
+      disabledTools,
       discoveredTools: rec.discoveredTools || [],
       lastTest: rec.lastTest,
       createdAt: rec.createdAt,
@@ -691,9 +751,21 @@ export class McpManager {
       ? [...new Set(input.tags.map((t) => String(t).trim()).filter(Boolean))].slice(0, 8)
       : existing?.tags || [transport === 'remote' ? 'HTTP/SSE' : 'Stdio'];
 
-    const disabledTools = Array.isArray(input.disabledTools)
-      ? [...new Set(input.disabledTools.map((t) => String(t).trim()).filter(Boolean))]
-      : existing?.disabledTools || [];
+    const defaultWritePolicy = normalizeMcpToolPolicy(
+      input.defaultWritePolicy ?? existing?.defaultWritePolicy,
+      'ask',
+    );
+    const incomingPolicies =
+      input.toolPolicies !== undefined
+        ? normalizeToolPoliciesMap(input.toolPolicies, input.disabledTools)
+        : normalizeToolPoliciesMap(existing?.toolPolicies, input.disabledTools ?? existing?.disabledTools);
+    const disabledTools = [
+      ...new Set(
+        Object.entries(incomingPolicies)
+          .filter(([, p]) => p === 'deny')
+          .map(([k]) => k),
+      ),
+    ];
 
     const nextRecord: PersistedMcpConnector = {
       id,
@@ -706,6 +778,8 @@ export class McpManager {
       tags,
       ...(transport === 'remote' ? { url, headers } : { command, environment }),
       timeoutMs,
+      defaultWritePolicy,
+      toolPolicies: incomingPolicies,
       disabledTools,
       discoveredTools: input.discoveredTools ?? existing?.discoveredTools ?? [],
       lastTest: input.lastTest ?? existing?.lastTest,
@@ -738,19 +812,51 @@ export class McpManager {
     return this.toPublicSummary(rec);
   }
 
-  updateDisabledTools(id: string, disabledTools: string[]): McpConnectorSummary {
+  updateToolPermissions(
+    id: string,
+    params: {
+      disabledTools?: string[];
+      toolPolicies?: Record<string, McpToolPolicy>;
+      defaultWritePolicy?: McpToolPolicy;
+    },
+  ): McpConnectorSummary {
     const norm = normalizeMcpConnectorId(id);
     if (norm === BUILTIN_SFPM_MCP_ID) {
-      throw new Error('内置核心连接器 sfpm-suite 不支持单独禁用核心工具');
+      throw new Error('内置核心连接器 sfpm-suite 不支持修改核心工具权限');
     }
     const rec = this.registry.connectors.find((c) => c.id === norm);
     if (!rec) {
       throw new Error(`未找到连接器: ${id}`);
     }
-    rec.disabledTools = [...new Set(disabledTools.map((t) => String(t).trim()).filter(Boolean))];
+    if (params.defaultWritePolicy) {
+      rec.defaultWritePolicy = normalizeMcpToolPolicy(params.defaultWritePolicy, 'ask');
+    }
+    if (params.toolPolicies !== undefined) {
+      rec.toolPolicies = normalizeToolPoliciesMap(params.toolPolicies);
+      rec.disabledTools = Object.entries(rec.toolPolicies)
+        .filter(([, p]) => p === 'deny')
+        .map(([k]) => k);
+    } else if (params.disabledTools !== undefined) {
+      const nextDisabled = [...new Set(params.disabledTools.map((t) => String(t).trim()).filter(Boolean))];
+      const nextPolicies: Record<string, McpToolPolicy> = { ...(rec.toolPolicies || {}) };
+      for (const [k, v] of Object.entries(nextPolicies)) {
+        if (v === 'deny' && !nextDisabled.includes(k)) {
+          delete nextPolicies[k];
+        }
+      }
+      for (const name of nextDisabled) {
+        nextPolicies[name] = 'deny';
+      }
+      rec.toolPolicies = nextPolicies;
+      rec.disabledTools = nextDisabled;
+    }
     rec.updatedAt = new Date().toISOString();
     this.saveRegistry();
     return this.toPublicSummary(rec);
+  }
+
+  updateDisabledTools(id: string, disabledTools: string[]): McpConnectorSummary {
+    return this.updateToolPermissions(id, { disabledTools });
   }
 
   deleteConnector(id: string): boolean {
@@ -840,16 +946,18 @@ export class McpManager {
   }
 
   /**
-   * 构造写入 opencode.json 的外部 MCP 配置映射 + 主控禁用工具策略 + 子 Agent 隔离列表。
+   * 构造写入 opencode.json 的外部 MCP 配置映射 + 主控禁用工具策略 + 运行时 permission 规则（allow / ask / deny）。
    */
   buildOpencodeExternalMcpBundle(): {
     mcpEntries: Record<string, Record<string, unknown>>;
     enabledExternalIds: string[];
     orchestratorDisabledToolRules: Record<string, false>;
+    permissionRules: Record<string, McpToolPolicy>;
   } {
     const mcpEntries: Record<string, Record<string, unknown>> = {};
     const enabledExternalIds: string[] = [];
     const orchestratorDisabledToolRules: Record<string, false> = {};
+    const permissionRules: Record<string, McpToolPolicy> = {};
 
     for (const rec of this.registry.connectors) {
       if (!rec.enabled) continue;
@@ -879,14 +987,67 @@ export class McpManager {
         mcpEntries[rec.id] = entry;
       }
 
-      for (const toolName of rec.disabledTools || []) {
-        if (toolName) {
+      const defaultWritePolicy = normalizeMcpToolPolicy(rec.defaultWritePolicy, 'ask');
+      const policies = normalizeToolPoliciesMap(rec.toolPolicies, rec.disabledTools);
+      const disabledList = rec.disabledTools || [];
+
+      // Wildcard fallback for any undiscovered tools on this external connector
+      permissionRules[`${rec.id}_*`] = defaultWritePolicy;
+
+      // Per-discovered-tool effective policy (read-only defaults to allow; write/unknown follows defaultWritePolicy)
+      const seenTools = new Set<string>();
+      for (const tool of rec.discoveredTools || []) {
+        seenTools.add(tool.name);
+        const eff = resolveEffectiveMcpToolPolicy(tool, defaultWritePolicy, policies, disabledList);
+        permissionRules[`${rec.id}_${tool.name}`] = eff;
+        if (eff === 'deny') {
+          orchestratorDisabledToolRules[`${rec.id}_${tool.name}`] = false;
+        }
+      }
+
+      // Any explicit policy override for a tool not in discoveredTools
+      for (const [toolName, policy] of Object.entries(policies)) {
+        if (seenTools.has(toolName)) continue;
+        permissionRules[`${rec.id}_${toolName}`] = policy;
+        if (policy === 'deny') {
           orchestratorDisabledToolRules[`${rec.id}_${toolName}`] = false;
         }
       }
     }
 
-    return { mcpEntries, enabledExternalIds, orchestratorDisabledToolRules };
+    return { mcpEntries, enabledExternalIds, orchestratorDisabledToolRules, permissionRules };
+  }
+
+  /**
+   * 根据 OpenCode 运行时 permission 名（如 demo-gitlab_delete_issue）解析对应的外部连接器与工具信息。
+   */
+  resolvePermissionTarget(rawPermission: string): {
+    connectorId?: string;
+    connectorName?: string;
+    toolName: string;
+    riskLevel: 'high' | 'medium';
+  } {
+    const clean = String(rawPermission || '').trim();
+    const candidates = [...this.registry.connectors].sort((a, b) => b.id.length - a.id.length);
+    for (const rec of candidates) {
+      const prefix = `${rec.id}_`;
+      if (clean.startsWith(prefix)) {
+        const toolName = clean.slice(prefix.length) || clean;
+        const found = (rec.discoveredTools || []).find((t) => t.name === toolName);
+        const readOnly = inferReadOnlyHint(toolName, found?.readOnlyHint);
+        return {
+          connectorId: rec.id,
+          connectorName: rec.displayName,
+          toolName,
+          riskLevel: readOnly === false ? 'high' : 'medium',
+        };
+      }
+    }
+    const readOnly = inferReadOnlyHint(clean);
+    return {
+      toolName: clean || 'external_action',
+      riskLevel: readOnly === false ? 'high' : 'medium',
+    };
   }
 
   /**
