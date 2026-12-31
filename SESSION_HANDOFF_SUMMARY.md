@@ -1,7 +1,7 @@
 # SFPM OpenCode Studio 会话交接总结（Session Handoff）
 
-> 更新时间：2026-12-30（15:36）  
-> 最新基线提交：`2ed0f16`（本次交接文档更新后同步推送至 `origin/main`）  
+> 更新时间：2026-12-31（09:45）  
+> 最新基线提交：`01bae43`（本次交接文档更新后同步推送至 `origin/main`）  
 > 用途：开启新会话时快速同步完整项目上下文、已交付能力、选型决策结论、关键约束、文件结构与后续演进路线。
 
 ---
@@ -47,7 +47,7 @@ G:\sfpm-opencode-studio\
 │       ├── server.ts                    # 进程1：HTTP/SSE 总路由、Skill CRUD/上传安全扫描/AI 草案/导出 API、显式选技能对话透传、静态托管、模型代理、上传内容预检、abort.flag 写入
 │       ├── store.ts                     # 进程1：原子落盘存储、会话置顶/改名、opencode.json 生成、SkillManager 集成与工作区热同步、.opencode 公共依赖种子与目录联接预置
 │       ├── skill-manager.ts             # 进程1：WorkBuddy 风格技能注册中心（内置保护、8 套推荐技能库、自定义/导入 CRUD、安全扫描、ZIP 导入导出、.opencode/skills 热同步）
-│       ├── opencode-bridge.ts           # 进程1：OpenCode :4096 通信桥梁、按模型分桶并发限流队列、流式中断安全收口、Token 统计与探活
+│       ├── opencode-bridge.ts           # 进程1：OpenCode :4096 通信桥梁、按模型分桶并发限流队列、SSE 用户角色分片隔离与提示词脱敏（防系统提示回显）、流式中断安全收口、Token 统计与探活
 │       ├── docx-template-cloner.ts      # 工具模块：零依赖原生 .docx 模板原包克隆（100% 保留 styles.xml/outlineLvl/theme/页眉页脚）
 │       ├── zip-builder.ts               # 工具模块：UTF-8 标准 ZIP 构造器（测试与技能包导出用）
 │       ├── types.ts                     # 公共：统一 TypeScript 数据结构（含 Skill 元数据与消息级 selectedSkills）
@@ -73,7 +73,7 @@ G:\sfpm-opencode-studio\
 │       ├── __tests__\                   # Vitest 单元测试（formatters.test.ts / diagram-svg.test.ts / useToast.test.ts）
 │       ├── components\SvgIcon.vue       # 零依赖 1.7px 线宽单色 SVG 图标库（全站零 Emoji）
 │       ├── components\ToastHost.vue     # 全局非阻塞 Toast 通知栈（全站替换原生 alert）
-│       ├── components\StudioSidebar.vue # 左侧单行会话栏、搜索/置顶/内联改名、工作台导航入口（技能库/后续专家与连接器）与底栏状态
+│       ├── components\StudioSidebar.vue # 左侧单行会话栏（已精简去掉鸡肋搜索框）、置顶/内联改名、工作台导航入口（技能库/后续专家与连接器）与底栏状态
 │       ├── components\ChatTopbar.vue    # 极简顶栏（侧栏切换、可编辑会话标题、Token 明细/产物区开关/模型设置入口）
 │       ├── components\ChatWelcomeStage.vue # 首屏居中欢迎态与三大业务入口卡 + 示例 Excel 入口
 │       ├── components\ChatMessageList.vue  # 消息流、消息时间戳、执行步骤折叠轨迹、双层批量进度条、错误横幅与底部操作栏
@@ -93,7 +93,7 @@ G:\sfpm-opencode-studio\
 │       ├── App.vue                      # 极简顶层布局壳（从 4,197 行精简至 ~380 行，路由与 Composables 驱动）
 │       ├── env.d.ts                     # Vite + Vue 单文件组件类型声明
 │       └── diagram-svg.ts               # 浏览器端离线 UML 2.5 时序图 / 用例图 / 架构 JSON 转 SVG 渲染器
-├── start-prod.ps1                       # 自动重编前后端 + 停旧 :3300 + 拉起 :4096 与 :3300
+├── start-prod.ps1                       # 逐项核对 package.json 缺失依赖自动补装（离线便携包自动复用预编译 dist）+ 重编前后端 + 停旧 :3300 + 拉起 :4096 与 :3300
 ├── 双击启动_公司部署版.bat                # 公司电脑双击启动入口（调用 start-prod.ps1）
 ├── pack-for-company.ps1                 # 公司电脑离线绿色版打包脚本（自动携带 opencode-deps-seed）
 ├── ARCHITECTURE_GUIDE.md                # 完整架构全景与原理手册
@@ -113,7 +113,7 @@ G:\sfpm-opencode-studio\
 
 ---
 
-## 4. 近期核心交付汇总（2026-12-29 至 2026-12-30，`649c40e` 至 `2ed0f16`）
+## 4. 近期核心交付汇总（2026-12-29 至 2026-12-31，`649c40e` 至 `01bae43`）
 
 ### 4.1 深度对比原 Java 基线并完成三大引擎质量对齐（`8f4862c`）
 * **对比背景**：逐项对比 `G:\对比\opencode` 与 `G:\对比\原java程序` 在同一输入下的 COSMIC Excel、Word 需求文档（`requirement-doc (7).docx` 模板）与 17 张设计图，补齐全部基线差距同时保持 OpenCode 编排自由度：
@@ -177,29 +177,44 @@ G:\sfpm-opencode-studio\
   * 点选技能后在输入框顶部生成圆角技能胶囊（如 `COSMIC 功能点度量规范 ×`，支持多选、点 `×` 或空框退格移除；从技能库点「试用」也会同步挂载该胶囊）；
   * 发送消息时透传 `selectedSkillSlugs` 并持久化到用户消息的 `selectedSkills`（聊天气泡同步展示胶囊），后端隐式向主控注入优先加载对应 `skill` 标识的指令，零内部路径暴露。
 
+### 4.7 前端企业级规范化重构、`/` 技能浮层、右侧分屏原生 Office 预览与 SSE 防泄漏修复（`af383ee` 至 `01bae43`）
+* **前端模块化拆分与全面工程规范化（`af383ee` / `b6404bf` / `12bd147`）**：
+  * 将原 4,197 行巨型单文件 `App.vue` 彻底拆分为 18+ 个高内聚组件、3 个领域 Composables（[useChatWorkspace.ts](file:///G:/sfpm-opencode-studio/web/src/composables/useChatWorkspace.ts)、[useWorkspacePane.ts](file:///G:/sfpm-opencode-studio/web/src/composables/useWorkspacePane.ts)、[useToast.ts](file:///G:/sfpm-opencode-studio/web/src/composables/useToast.ts)）、分层 `src/types/` 与 `src/api/`、以及 6 个分域 CSS（`src/styles/{tokens,layout,chat,skills,workspace-pane,index}.css`，移除旧 `style.css`），[App.vue](file:///G:/sfpm-opencode-studio/web/src/App.vue) 精简至 **380 行**纯布局壳；
+  * 接入 **Vue Router 4**（`/chat/:id`、`/skills`，配合后端 SPA Fallback 支持 `F5` 刷新直达与浏览器前进后退）；新增全局非阻塞 [ToastHost.vue](file:///G:/sfpm-opencode-studio/web/src/components/ToastHost.vue) 替换全站原生 `alert()`；移除侧边栏冗余会话搜索框；
+  * 补齐标准质量门禁：`vue-tsc --noEmit`（模板级全量类型检查）、ESLint 9 Flat Config + Prettier、Vitest 单元测试（3 组 9 用例，覆盖 `formatters`、`diagram-svg`、`useToast`），统一入口 `npm run check`。
+* **输入框 `/` 快捷调用技能与指令浮层 & 消息时间戳（`e355b9d` / `79ea870`）**：
+  * 在 [ChatComposer.vue](file:///G:/sfpm-opencode-studio/web/src/components/ChatComposer.vue) 实现 WorkBuddy 同款 `/` 浮层：列出「技能 (N)」与「指令 (4)」（`/skills`、`/new`、`/assets`、`/model`），支持实时模糊检索、常用技能本地持久化置顶、`↑`/`↓`/`Enter`/`Tab`/`Esc` 键盘操作，选中自动清除 `/关键词` 并挂载为技能胶囊；
+  * 在 [ChatMessageList.vue](file:///G:/sfpm-opencode-studio/web/src/components/ChatMessageList.vue) 为所有用户消息与助手回复底部加上中文时间戳（如 `12月30日 16:39`，跨年带年份，悬停显示精确到秒的完整时间）。
+* **类 OpenWork 右侧分屏产物区与原生 Word/Excel 真实预览（`49d4b75` / `fea6c41`）**：
+  * 新增 [WorkspaceSplitPane.vue](file:///G:/sfpm-opencode-studio/web/src/components/WorkspaceSplitPane.vue) 替代原遮挡对话区的 3 个弹窗，实现「左聊右看」可收起/拖宽（带 iframe 拖拽保护与宽度持久化）/一键全宽（`Esc` 还原）的三栏工作台，包含「文档预览 / 审图台 / 资产台账」三标签页，支持流式产出自动刷新与会话切换自动联动；
+  * 「文档预览」支持 **`真实文档` / `结构化修订`** 双视图切换：默认「真实文档」通过懒加载分包的 [DocxNativePreview.vue](file:///G:/sfpm-opencode-studio/web/src/components/DocxNativePreview.vue)（`docx-preview` + `jszip`，A4 纸张/模板页眉页脚/嵌入图/自适应宽度）与 [ExcelNativePreview.vue](file:///G:/sfpm-opencode-studio/web/src/components/ExcelNativePreview.vue)（`@vue-office/excel`，多 Sheet/合并单元格/原始底色列宽）渲染真实二进制文件；切到「结构化修订」保留关键词筛选与冻结「改行」/「修改本节」按钮一键回填左侧对话框。
+* **启动脚本依赖检查升级 & OpenCode SSE 内部提示防泄漏修复（`d9fe046` / `01bae43`）**：
+  * [start-prod.ps1](file:///G:/sfpm-opencode-studio/start-prod.ps1) 新增 `Get-MissingPackages`，逐项核对 `web` 与 `server` 的 `package.json` 依赖，拉代码新增依赖后双击自动 `npm install`，离线便携包则自动降级复用预编译 `dist`；
+  * 修复 [opencode-bridge.ts](file:///G:/sfpm-opencode-studio/server/src/opencode-bridge.ts) 中 OpenCode SSE 把 `role: 'user'` 文本分片误拼入助手回复正文导致 `[系统提示：用户在本轮对话上传了以下文件...]` 泄漏的问题：新增 `message.updated` 角色跟踪、`isUserOrIgnoredPart` 过滤、`stripInjectedSystemBlocks` 兜底清洗及 `sanitizeTracePreview` 执行步骤路径脱敏，并在真实 OpenCode 1.19.6 E2E 中新增回归断言。
+
 ---
 
 ## 5. 环境事实与最新验证结果
 
 * **本机环境**：Windows、Node `v24.12.0`、`opencode` `1.19.6`、Microsoft Edge、PowerPoint（支持 Python `win32com.client` COM 导出验证）；另已安装 OpenWork `v0.18.84` 公开版供对照体验（`C:\Users\85119\AppData\Local\Programs\@openworkdesktop\OpenWork.exe`，安装包在 `Downloads\openwork-win-x64-0.18.84.exe`，随时可卸载）。
 * **最新验证结果**：
-  * `G:\sfpm-opencode-studio\web`：`npm run build` → **exit 0**（1.18s，20 modules），并经无头 Edge 实机渲染截图验视觉（覆盖技能库全页、添加菜单、详情弹窗、AI 创建弹窗、对话框 `+` 级联技能菜单与输入框胶囊标签）；
-  * `G:\sfpm-opencode-studio\server`：`npm test` → **exit 0（6/6 PASS）**（新增第 6 组 Skill 技能库全生命周期与 `selectedSkillSlugs` 持久化回归测试）；
-  * PPT 与选型文档均已完成校验并推送至 `origin/main`。
+  * `G:\sfpm-opencode-studio\web`：`npm run check` → **exit 0**（`vue-tsc --noEmit` 0 错误、`eslint .` 0 错误 0 警告、`vitest run` **3 文件 9/9 PASS**、`vite build` 103 modules 懒加载分包正常），并经无头 Edge 实机验证 `/chat/:id` 与 `/skills` 路由及 `F5` 硬刷新、`/` 技能浮层、右侧分屏、真实 `.docx`/`.xlsx` 原生渲染与消息时间戳均 0 报错通过；
+  * `G:\sfpm-opencode-studio\server`：`npm test` → **exit 0（6/6 PASS）**（含真实 OpenCode 1.19.6 SSE 防内部提示泄漏断言、Skill 技能库全生命周期测试）；
+  * `start-prod.ps1` 已通过 PowerShell 5.1 语法与依赖检查实测，PPT 与选型文档均已完成校验并推送至 `origin/main`。
 
 ---
 
 ## 6. 后续演进规划与待办（已与选型报告对齐）
 
 1. **阶段 1：打地基与降本**
-   * ✅ **前端组件化拆分**：已将原 4,197 行单文件 [App.vue](file:///G:/sfpm-opencode-studio/web/src/App.vue) 拆分为 15 个职责单一的业务组件 + `utils/formatters.ts`（`App.vue` 缩减至 1,009 行，模板仅 176 行），并为后续挂载「专家中心 / 技能库 / 连接器」预留清晰主视图与 `+` 菜单扩展位；
+   * ✅ **前端组件化拆分与企业级规范化**：已完成全部组件拆分、Vue Router 4、Composables、全局 Toast、分层 API/Types/CSS、`vue-tsc`/ESLint/Prettier/Vitest 门禁；
    * ⏳ **按 Agent 收紧 OpenCode MCP 工具白名单**：将 [store.ts](file:///G:/sfpm-opencode-studio/server/src/store.ts#L565-L645) 中 6 个子 Agent 共用的 `subagentToolPolicy` 升级为 `"sfpm-suite_*": false` + 单工具白名单，显著减少无效输入 Token 并防跨领域误调。
 2. **阶段 2：WorkBuddy 式平台化管理中心（进度：Skill 技能库已完成 ✅）**
-   * ✅ **技能库（Skills）**：已完成动态注册表、全页管理中心、推荐技能市场、AI 草案、ZIP 上传安全扫描、OpenCode 热同步与对话 `+` 级联选技能胶囊；
-   * ⏳ **连接器（MCP）**：将 `opencode.json` 中的 `mcp` 配置抽为注册表与 CRUD API，前端新增「连接器」管理页（含外部 MCP 连通测试）并在对话框 `+` 菜单接入「连接器 >」；
-   * ⏳ **单兵专家 / 专家团队**：将 `agent` 装配抽离为可视化「专家团队中心」（支持复制扩展售前/测试/评审专家团、会话级锁定专家团、子专家独立绑定模型），并在对话框 `+` 菜单接入「专家 >」。
+   * ✅ **技能库（Skills）**：已完成动态注册表、全页管理中心、推荐技能市场、AI 草案、ZIP 上传安全扫描、OpenCode 热同步、对话 `+` 级联选技能与 `/` 快捷浮层；
+   * ⏳ **连接器（MCP）**：将 `opencode.json` 中的 `mcp` 配置抽为注册表与 CRUD API，前端新增「连接器」管理页（`/connectors`，含外部 MCP 连通测试）并在对话框 `+` 菜单接入「连接器 >」；
+   * ⏳ **单兵专家 / 专家团队**：将 `agent` 装配抽离为可视化「专家团队中心」（`/experts`，支持复制扩展售前/测试/评审专家团、会话级锁定专家团、子专家独立绑定模型），并在对话框 `+` 菜单接入「专家 >」。
 3. **阶段 3：分屏产物工作区与安全分级**
-   * ✅ 吸收 OpenWork 交互长板，已将 Excel/Word 预览、审图与会话资产台账升级为右侧可收起/拖宽/一键全宽的分屏产物工作区（左聊右看、流式产出自动刷新、行级/节级/图级一键回填左侧输入框修订）；
+   * ✅ 吸收 OpenWork 交互长板，已完成右侧可收起/拖宽/全宽分屏产物区（左聊右看、流式自动刷新、行级/节级/图级回填修订）与 `docx-preview` / `@vue-office/excel` 真实文档双视图预览；
    * ⏳ 审图台支持直接编辑单张图表源码并实时预览保存；
    * ⏳ 外部写操作 MCP 支持在前端弹出轻量确认卡片（复用现有 `optionCard` 交互样式）。
 4. **阶段 4：企业级协同与运维增强**
